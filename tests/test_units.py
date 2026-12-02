@@ -1058,6 +1058,55 @@ def test_parse_announcement_due_items_recognizes_exams() -> None:
     ]
 
 
+def test_parse_announcement_due_items_ignores_exam_mentioned_as_context() -> None:
+    """考场调整公告里顺带提到 CET 考试，不该被当成一场考试待办。"""
+    from datetime import date
+
+    from bb_sync.blackboard.models import Course
+    from bb_sync.blackboard.scraper import parse_announcement_due_items
+
+    course = Course(bb_id="_18443_1", title="DDA5002:Optimization_L02")
+    entries = [
+        {
+            "title": "Classroom Change on Dec 11",
+            "posted_on": "Posted on: Tuesday, December 1, 2026 5:47:55 PM CST",
+            "body_markdown": (
+                "Dear students,\n\n"
+                "Due to the university's preparations for the CET-4 and CET-6 exams, "
+                "our DDA5002 class on Friday, December 11, will be moved from TB103 to TB102. "
+                "The class time remains unchanged.\n\nBest,\n\nJ.Y"
+            ),
+        }
+    ]
+
+    items = parse_announcement_due_items(entries, course, today=date(2026, 12, 2))
+
+    assert items == []
+
+
+def test_parse_announcement_due_items_keeps_body_only_exam() -> None:
+    """标题很泛但正文明确写考试日期时仍然收录，避免修过头。"""
+    from datetime import date
+
+    from bb_sync.blackboard.models import Course
+    from bb_sync.blackboard.scraper import parse_announcement_due_items
+
+    course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    entries = [
+        {
+            "title": "Important notice",
+            "posted_on": "Posted on: Monday, November 2, 2026 10:00:00 AM CST",
+            "body_markdown": "The final exam will be held on **December 15, 2026** in LT-1.",
+        }
+    ]
+
+    items = parse_announcement_due_items(entries, course, today=date(2026, 11, 2))
+
+    assert [
+        (item.kind, item.due_date.isoformat() if item.due_date else None) for item in items
+    ] == [("exam", "2026-12-15")]
+
+
 def test_parse_announcement_due_items_prefers_exam_over_quiz() -> None:
     """一条公告同时提到考试和测验时归为考试：覆盖测验内容的期末考不该被当成测验。"""
     from datetime import date
@@ -1526,6 +1575,114 @@ def test_write_due_markdown_preserves_checked_items(tmp_path: Path) -> None:
     assert changed is False
     assert path.read_text(encoding="utf-8") == checked
     assert "- [x] **2026-10-31**" in checked
+
+
+def test_write_due_markdown_preserves_manual_sections(tmp_path: Path) -> None:
+    """同步只改生成区；手写章节、备注和旧的完成记录都要原样保留。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import write_due_markdown
+
+    path = tmp_path / "due.md"
+    path.write_text(
+        "# 课程待办\n\n"
+        "## 现在优先做\n\n"
+        "- [ ] **12/10 — CEC 期末论文**\n"
+        "  - 先交电子版。\n\n"
+        "## 已完成\n\n"
+        "- [x] **2026-12-02 截止项** — CSC5010 Homework 5（已提前完成）。\n",
+        encoding="utf-8",
+    )
+    course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    item = DueItem("_1_1", "CSC5010", course.title, "Homework 5", date(2026, 12, 2))
+
+    changed = write_due_markdown(
+        path,
+        [course],
+        [item],
+        today=date(2026, 12, 2),
+        generated_at=datetime(2026, 12, 2, 21, 0),
+    )
+
+    text = path.read_text(encoding="utf-8")
+    assert changed is True
+    assert "## 现在优先做" in text
+    assert "先交电子版。" in text
+    assert "- [x] **2026-12-02 截止项** — CSC5010 Homework 5" in text
+    # 手写的完成记录能认回本次待办，生成区不能又冒出一条未完成。
+    assert "- [x] **2026-12-02**（今天）" in text
+    assert text.count("CSC5010 Homework 5") == 1
+
+
+def test_write_due_markdown_replaces_only_managed_block(tmp_path: Path) -> None:
+    """第二次同步只替换标记之间的内容，标记之外新增的笔记不会丢。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import write_due_markdown
+
+    path = tmp_path / "due.md"
+    course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    first = DueItem("_1_1", "CSC5010", course.title, "Homework 1", date(2026, 10, 31))
+    second = DueItem("_1_1", "CSC5010", course.title, "Homework 2", date(2026, 11, 8))
+
+    write_due_markdown(
+        path, [course], [first], today=date(2026, 10, 31), generated_at=datetime(2026, 10, 31)
+    )
+    path.write_text(
+        path.read_text(encoding="utf-8") + "\n## 我的笔记\n\n- 手动加一条。\n",
+        encoding="utf-8",
+    )
+
+    write_due_markdown(
+        path,
+        [course],
+        [first, second],
+        today=date(2026, 10, 31),
+        generated_at=datetime(2026, 10, 31, 20, 0),
+    )
+
+    text = path.read_text(encoding="utf-8")
+    assert text.count("<!-- bb-sync:begin -->") == 1
+    assert text.count("<!-- bb-sync:end -->") == 1
+    assert "## 我的笔记" in text
+    assert "手动加一条。" in text
+    assert "Homework 2" in text
+
+
+def test_write_due_markdown_migrates_legacy_file_without_duplicates(tmp_path: Path) -> None:
+    """旧版没有标记的 due.md 迁移时，只保留手写内容，不复制旧的生成行。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import write_due_markdown
+
+    path = tmp_path / "due.md"
+    path.write_text(
+        "# Blackboard 待办\n\n"
+        "> 更新时间：2026-10-31 09:00（本地时间）\n"
+        "> 已检查 1 门课程，发现 1 项待办；按优先级和截止日期排列。\n\n"
+        "## 今天（1）\n\n"
+        "- [ ] **2026-10-31**（今天） — "
+        "[CSC5010](https://bb.cuhk.edu.cn/webapps/blackboard/execute/launcher"
+        "?type=Course&id=_1_1) — Homework 1\n\n"
+        "## 我的笔记\n\n"
+        "- 这条要留着。\n",
+        encoding="utf-8",
+    )
+    course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    item = DueItem("_1_1", "CSC5010", course.title, "Homework 1", date(2026, 10, 31))
+
+    write_due_markdown(
+        path, [course], [item], today=date(2026, 10, 31), generated_at=datetime(2026, 10, 31)
+    )
+
+    text = path.read_text(encoding="utf-8")
+    assert text.count("## 今天（1）") == 1
+    assert "## 我的笔记" in text
+    assert text.count("这条要留着。") == 1
+    assert "# Blackboard 待办" in text
 
 
 def test_write_due_markdown_keeps_check_when_relative_text_changes(tmp_path: Path) -> None:

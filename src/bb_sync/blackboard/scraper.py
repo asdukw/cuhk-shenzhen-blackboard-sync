@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Iterator
 from contextlib import suppress
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -409,6 +410,17 @@ _KEYWORD_DATE_WINDOW = 240
 #: 公告页会列出整学期的公告，没有这条限制的话考完的测验会一直堆在 due.md 里。
 _PAST_EVENT_RETENTION_DAYS = 7
 
+#: 关键词出现在这些语境里只是背景说明（考场调整、CET 考试准备等），不是这场考试本身。
+#: 例如：「Due to the university's preparations for the CET-4 and CET-6 exams, our
+#: DDA5002 class on Friday, December 11, will be moved…」不该生成一条考试待办。
+_KIND_META_CONTEXT_RE = re.compile(
+    r"(?:preparations?|prep)\s+for\b|CET-[46]\b|conflict\s+with\b|because\s+of\b",
+    re.IGNORECASE,
+)
+
+#: 只看关键词前这么多个字符，足够覆盖「preparations for the CET-4 and CET-6」这类定语。
+_KIND_CONTEXT_WINDOW = 80
+
 
 def _month_number(word: str) -> int | None:
     """按前三字母识别月份，返回月号；不是月份返回 None。"""
@@ -498,9 +510,18 @@ def _pick_future_date(candidates: list[tuple[int, date]], posted: date | None) -
 def _announcement_kind(text: str) -> tuple[str, re.Pattern[str]] | None:
     """判断公告属于哪类待办，返回 ``(kind, 关键词正则)``；都不命中返回 None。"""
     for kind, pattern in _ANNOUNCEMENT_KIND_PATTERNS:
-        if pattern.search(text):
+        if any(_event_matches(pattern, text)):
             return kind, pattern
     return None
+
+
+def _event_matches(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """逐个返回像「事件本身」的关键词命中，跳过背景说明里的泛泛提及。"""
+    for match in pattern.finditer(text):
+        context = text[max(0, match.start() - _KIND_CONTEXT_WINDOW) : match.start()]
+        if _KIND_META_CONTEXT_RE.search(context):
+            continue
+        yield match
 
 
 def _extract_keyword_date(
@@ -515,12 +536,12 @@ def _extract_keyword_date(
     截断到第一段会把紧跟着的考试日期丢掉——DDA5002 / MDS5020 的期中就是这样漏报的。
     """
     reference = posted or date.today()
-    if pattern.search(title):
+    if any(_event_matches(pattern, title)):
         chosen = _pick_future_date(_find_dates(title, reference), posted)
         if chosen:
             return chosen
     text = f"{title}\n{body}" if body else title
-    for match in pattern.finditer(text):
+    for match in _event_matches(pattern, text):
         window = text[match.end() : match.end() + _KEYWORD_DATE_WINDOW]
         chosen = _pick_future_date(_find_dates(window, reference), posted)
         if chosen:
@@ -531,7 +552,7 @@ def _extract_keyword_date(
 def _announcement_label_from_body(body: str, pattern: re.Pattern[str]) -> str:
     """标题为空时，用正文里带关键词的那一行兜底做条目标题。"""
     for line in body.splitlines():
-        if pattern.search(line):
+        if any(_event_matches(pattern, line)):
             return line.strip()[:120]
     return ""
 

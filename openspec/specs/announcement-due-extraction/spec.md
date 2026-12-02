@@ -56,3 +56,20 @@
 
 - **WHEN** 同一公告的正文和标题各出现一次 `Homework 4`、`Due Nov 2, 2026`
 - **THEN** 只产生一条 `assignment` 待办
+
+### Requirement: 背景提及的考试不算考试待办
+
+系统 SHALL 忽略「preparations for … exams」「CET-4 / CET-6 exams」「conflict with … exam」
+等背景说明里的关键词；只有关键词本身指向一场具体考试或测验时，才生成 `exam` / `quiz` 待办。
+
+#### Scenario: 考场调整公告不生成考试待办
+
+- **WHEN** 公告标题为 `Classroom Change on Dec 11`，正文为
+  `Due to the university's preparations for the CET-4 and CET-6 exams, our class on December 11 will be moved…`
+- **THEN** 该公告不产生 `exam` 待办
+
+#### Scenario: 正文明确写考试日期仍然收录
+
+- **WHEN** 公告标题为 `Important notice`，正文为
+  `The final exam will be held on December 15, 2026.`
+- **THEN** 产生一条 `exam` 待办，日期为 `2026-12-15`

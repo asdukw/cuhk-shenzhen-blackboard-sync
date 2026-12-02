@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Collection
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -259,6 +259,11 @@ _RELATIVE_TIME_RE = re.compile(r"（[^）]*）")
 #: 不参与勾选签名，否则公告措辞一变，已勾选的条目就会复位。
 _ALIAS_NOTE_RE = re.compile(r"（公告称 [^）]*）")
 
+#: 生成区边界。同步只替换这两个标记之间的内容，标记之外的笔记和手动待办原样保留。
+_BLOCK_BEGIN = "<!-- bb-sync:begin -->"
+_BLOCK_END = "<!-- bb-sync:end -->"
+_MANUAL_NOTE = "<!-- 以下为手动维护内容，bb-sync 同步时不会覆盖 -->"
+
 
 def _item_signature(item: DueItem) -> str:
     """条目的稳定签名：日期 + 课程 + 标题，不含随日期变化的相对时间。
@@ -275,16 +280,92 @@ def _item_signature(item: DueItem) -> str:
     )
 
 
-def _checked_signatures(markdown: str) -> set[str]:
-    """从现有 due.md 读出已勾选条目的签名。"""
+@dataclass(frozen=True)
+class _CheckedEntries:
+    """上一版 due.md 里的完成状态：精确签名 + 可用于模糊匹配的「课程 + 标题」。"""
+
+    signatures: frozenset[str]
+    tasks: tuple[tuple[str, str], ...]
+
+
+#: 手写完成项里的课程代码（MDS5110、DDA5002…）。
+_COURSE_CODE_RE = re.compile(r"\b[A-Z]{3,4}\d{4}[A-Z]?\b")
+
+#: 行尾的补充说明（「已提前完成」「12-11 截止」），匹配标题时去掉。
+_TRAILING_NOTE_RE = re.compile(r"\s*（[^）]*）\s*$")
+
+#: 类型徽标（【作业】【考试】）。
+_BADGE_RE = re.compile(r"^\s*【[^】]*】\s*")
+
+#: 事件类词；用来避免「Quiz 2」和「Homework 2」因为编号相同被误认成同一件事。
+_QUIZ_EXAM_WORD_RE = re.compile(r"\b(?:quiz|exam|midterm|final)\w*|测验|考试", re.IGNORECASE)
+
+
+def _checked_task(body: str) -> tuple[str, str] | None:
+    """从一条已勾选行里抽出「课程 + 标题」，供旧版/手写格式的完成项匹配。"""
+    course_match = _COURSE_CODE_RE.search(body)
+    if not course_match:
+        return None
+    course = course_match.group(0).upper()
+    title = body.rsplit(" — ", 1)[-1] if " — " in body else body
+    title = _BADGE_RE.sub("", title)
+    title = re.sub(r"\*\*(.*?)\*\*", r"\1", title)
+    title = _COURSE_CODE_RE.sub("", title)
+    while True:
+        stripped = _TRAILING_NOTE_RE.sub("", title).strip(" —-:：;；,，。.")
+        if stripped == title:
+            break
+        title = stripped
+    title = title.strip(" —-:：;；,，。.")
+    if not title:
+        return None
+    return course, title
+
+
+def _checked_entries(markdown: str) -> _CheckedEntries:
+    """从现有 due.md 读出已勾选条目，同时保留可模糊匹配的手写完成记录。"""
     done: set[str] = set()
+    tasks: list[tuple[str, str]] = []
     for line in markdown.splitlines():
         match = _CHECKBOX_LINE_RE.match(line)
         if not match or match.group("mark").lower() != "x":
             continue
         body = _RELATIVE_TIME_RE.sub("", match.group("body"), count=1)
-        done.add(_ALIAS_NOTE_RE.sub("", body))
-    return done
+        body = _ALIAS_NOTE_RE.sub("", body)
+        done.add(body)
+        task = _checked_task(body)
+        if task is not None:
+            tasks.append(task)
+    return _CheckedEntries(frozenset(done), tuple(dict.fromkeys(tasks)))
+
+
+def _same_checked_task(course: str, title: str, item: DueItem) -> bool:
+    """手写完成项与本次待办是否指同一件事（课程 + 编号 / 主题词）。"""
+    if item.course_code and course.upper() != item.course_code.upper():
+        return False
+    left_assignment = bool(_ASSIGNMENT_WORD_RE.search(title))
+    right_assignment = bool(_ASSIGNMENT_WORD_RE.search(item.title))
+    left_event = bool(_QUIZ_EXAM_WORD_RE.search(title))
+    right_event = bool(_QUIZ_EXAM_WORD_RE.search(item.title))
+    if (left_assignment and right_event) or (left_event and right_assignment):
+        return False
+    left_number, left_tokens = _title_identity(title)
+    right_number, right_tokens = _title_identity(item.title)
+    if left_number is not None and right_number is not None:
+        return left_number == right_number
+    compact_left, compact_right = _compact(title), _compact(item.title)
+    if (
+        compact_left
+        and compact_right
+        and (compact_left in compact_right or compact_right in compact_left)
+    ):
+        return True
+    return bool(left_tokens & right_tokens)
+
+
+def _matches_checked(item: DueItem, tasks: Collection[tuple[str, str]]) -> bool:
+    """本次待办是否在上一版里被手写标记为完成。"""
+    return any(_same_checked_task(course, title, item) for course, title in tasks)
 
 
 def build_due_markdown(
@@ -295,14 +376,16 @@ def build_due_markdown(
     today: date | None = None,
     generated_at: datetime | None = None,
     done: Collection[str] = (),
+    completed: Collection[tuple[str, str]] = (),
 ) -> str:
     """生成全局 ``due.md`` 文本。
 
     输出按「已逾期 → 今天 → 明天 → 未来 7 天 → 之后 → 日期未知 → 已过期事件」排序；
     同一分组内再按日期、课程和任务名稳定排序。
 
-    ``done`` 是已勾选条目的签名集合（见 :func:`_item_signature`），命中的条目会渲染成
-    ``- [x]``；调用方通常从上一版 due.md 里读出它，从而跨次同步保留完成状态。
+    ``done`` 是已勾选条目的签名集合（见 :func:`_item_signature`），``completed`` 是从
+    手写完成项里抽出的「课程 + 标题」。两者任一命中都会渲染成 ``- [x]``；调用方通常
+    从上一版 due.md 里读出它们，从而跨次同步保留完成状态。
     """
     day = today or date.today()
     generated = generated_at or datetime.now().astimezone()
@@ -361,7 +444,11 @@ def build_due_markdown(
             )
             label = kind_label(item.kind)
             badge = f"【{label}】" if label else ""
-            box = "[x]" if _item_signature(item) in done else "[ ]"
+            box = (
+                "[x]"
+                if _item_signature(item) in done or _matches_checked(item, completed)
+                else "[ ]"
+            )
             title = _escape_markdown(display_title(item))
             lines.append(
                 f"- {box} **{due}**（{relative_due(item, day)}） — "
@@ -379,6 +466,63 @@ _UPDATE_LINE_PREFIX = "> 更新时间："
 def _without_timestamp(text: str) -> str:
     """去掉头部的更新时间行，用于判断待办内容本身有没有变化。"""
     return "\n".join(line for line in text.splitlines() if not line.startswith(_UPDATE_LINE_PREFIX))
+
+
+_LEGACY_MANAGED_LINE_RE = re.compile(
+    r"^- \[[ xX]\] \*\*(?:\d{4}-\d{2}-\d{2}|日期未知)\*\*（[^）]*） — \[[^\]]*\]\([^)]*\) — "
+)
+_LEGACY_BUCKET_RE = re.compile(
+    r"^## (?:已逾期|今天|明天|未来 7 天|之后|日期未知|已过期事件)（\d+）$"
+)
+_LEGACY_MANAGED_PREFIXES = (
+    "# Blackboard 待办",
+    "# 课程待办",
+    "> 更新时间：",
+    "> 已检查 ",
+    "> 其中公告里的",
+    "> 另有 ",
+    "> 注意：",
+    "> 完成一项就在前面打勾",
+    "> 括号里的「公告称",
+)
+
+
+def _legacy_manual_content(previous: str) -> str:
+    """从没有生成区标记的旧版 due.md 里挑出用户手写内容。
+
+    旧版文件没有标记，只能按生成格式逐行剔除：标题、摘要行、分组标题和标准待办行
+    丢掉，其余内容（手写章节、排期、完成记录）全部保留。迁移只发生一次，之后靠
+    生成区标记精确切分。
+    """
+    kept: list[str] = []
+    for line in previous.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(_LEGACY_MANAGED_PREFIXES):
+            continue
+        if _LEGACY_BUCKET_RE.match(stripped):
+            continue
+        if stripped == "## Congratulations! 🎉":
+            continue
+        if _LEGACY_MANAGED_LINE_RE.match(stripped):
+            continue
+        kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def _manual_content(previous: str) -> str:
+    """取出上一版 due.md 里生成区之外、需要原样保留的内容。"""
+    if not previous.strip():
+        return ""
+    begin = previous.find(_BLOCK_BEGIN)
+    end = previous.find(_BLOCK_END)
+    if begin != -1 and end > begin:
+        before = previous[:begin].rstrip()
+        after = previous[end + len(_BLOCK_END) :].strip()
+        manual = f"{before}\n\n{after}".strip()
+    else:
+        manual = _legacy_manual_content(previous)
+    manual = manual.replace(_MANUAL_NOTE, "").strip()
+    return manual
 
 
 def write_due_markdown(
@@ -401,6 +545,7 @@ def write_due_markdown(
             previous = path.read_text(encoding="utf-8")
         except OSError:
             previous = ""
+    checked = _checked_entries(previous)
     content = build_due_markdown(
         courses,
         items,
@@ -408,12 +553,18 @@ def write_due_markdown(
         today=today,
         generated_at=generated_at,
         # 用户在上一版里勾选的条目，重新生成时保持 [x]
-        done=_checked_signatures(previous),
+        done=checked.signatures,
+        completed=checked.tasks,
     )
-    if previous and _without_timestamp(previous) == _without_timestamp(content):
+    managed = f"{_BLOCK_BEGIN}\n{content.rstrip()}\n{_BLOCK_END}"
+    manual = _manual_content(previous)
+    if manual:
+        managed = f"{managed}\n\n{_MANUAL_NOTE}\n\n{manual}"
+    managed += "\n"
+    if previous and _without_timestamp(previous) == _without_timestamp(managed):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_text(managed, encoding="utf-8")
     return True
 
 
