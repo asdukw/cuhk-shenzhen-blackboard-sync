@@ -2674,13 +2674,19 @@ def test_build_index_ignores_part_files(tmp_path: Path) -> None:
 
 
 def test_download_skips_existing_without_fetching_body(tmp_path: Path) -> None:
-    """已存在时只做一次 HEAD 就跳过，绝不下载文件体。"""
+    """已验证过的版本未变化时，下一轮只做 HEAD 就跳过。"""
     from bb_sync.blackboard.downloader import DownloadSession
 
-    lectures = tmp_path / "lectures"
-    lectures.mkdir()
-    (lectures / "Topic1.pdf").write_bytes(b"x" * 10)
-    request = _FakeRequestContext(head=_head_response(10))
+    body = b"%PDF-1.7\nverified lecture\n"
+    head = _head_response(len(body))
+    head.headers["etag"] = '"version-1"'
+    request = _FakeRequestContext(head=head)
+    first_page = _FakePage(download=_FakeDownload(body))
+    first_session = DownloadSession(first_page, request)
+    first_status, _ = first_session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=False)
+    assert first_status == "downloaded"
+    request.calls.clear()
+
     page = _FakePage(download=_FakeDownload(b"should-not-be-used"))
     session = DownloadSession(page, request)
 
@@ -2690,6 +2696,237 @@ def test_download_skips_existing_without_fetching_body(tmp_path: Path) -> None:
     assert page.expect_calls == 0
     assert page.evaluated == []
     assert [call[0] for call in request.calls] == ["fetch"]  # 只有 HEAD，没有 GET
+
+
+@pytest.mark.parametrize("use_index", [False, True])
+def test_download_replaces_changed_same_name_file(tmp_path: Path, use_index: bool) -> None:
+    """老师用同名文件更新课件时，完整下载新版本后才替换本地旧文件。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+
+    old_body = b"%PDF-1.7\nold lecture\n"
+    new_body = b"%PDF-1.7\nexpanded lecture\n" + b"new page\n" * 80
+    target = tmp_path / "lectures" / "TOPIC 10.pdf"
+    target.parent.mkdir()
+    target.write_bytes(old_body)
+    index = build_index(tmp_path) if use_index else None
+
+    class ReplacementDownload(_FakeDownload):
+        def save_as(self, path: str) -> None:
+            assert target.read_bytes() == old_body
+            super().save_as(path)
+            assert target.read_bytes() == old_body
+
+    request = _FakeRequestContext(head=_head_response(len(new_body)))
+    page = _FakePage(download=ReplacementDownload(new_body))
+    session = DownloadSession(page, request)
+
+    status, _ = session.download_item(
+        _file_item("TOPIC 10.pdf"), tmp_path, dry_run=False, index=index
+    )
+
+    assert status == "downloaded"
+    assert target.read_bytes() == new_body
+    assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize(
+    ("validator", "old_value", "new_value"),
+    [
+        ("etag", '"version-1"', '"version-2"'),
+        (
+            "last-modified",
+            "Mon, 30 Nov 2026 08:00:00 GMT",
+            "Fri, 04 Dec 2026 08:00:00 GMT",
+        ),
+    ],
+)
+def test_download_replaces_same_size_file_when_validator_changes(
+    tmp_path: Path, validator: str, old_value: str, new_value: str
+) -> None:
+    """远端版本标识变化时，即使文件大小相同也更新到新内容。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+
+    old_body = b"%PDF-1.7\nlecture version A\n"
+    new_body = b"%PDF-1.7\nlecture version B\n"
+    first_head = _head_response(len(old_body))
+    first_head.headers[validator] = old_value
+    first_session = DownloadSession(
+        _FakePage(download=_FakeDownload(old_body)), _FakeRequestContext(head=first_head)
+    )
+    first_session.download_item(_file_item("TOPIC 10.pdf"), tmp_path, dry_run=False)
+    updated_head = _head_response(len(new_body))
+    updated_head.headers[validator] = new_value
+    updated_session = DownloadSession(
+        _FakePage(download=_FakeDownload(new_body)), _FakeRequestContext(head=updated_head)
+    )
+
+    status, _ = updated_session.download_item(
+        _file_item("TOPIC 10.pdf"), tmp_path, dry_run=False, index=build_index(tmp_path)
+    )
+
+    assert status == "downloaded"
+    assert (tmp_path / "lectures" / "TOPIC 10.pdf").read_bytes() == new_body
+
+
+def test_download_verifies_legacy_same_size_file_before_skipping(tmp_path: Path) -> None:
+    """升级前没有版本记录的同名文件，必须核对内容后才能跳过。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+
+    old_body = b"%PDF-1.7\nlecture version A\n"
+    new_body = b"%PDF-1.7\nlecture version B\n"
+    target = tmp_path / "lectures" / "TOPIC 10.pdf"
+    target.parent.mkdir()
+    target.write_bytes(old_body)
+    head = _head_response(len(new_body))
+    head.headers["etag"] = '"current-version"'
+    page = _FakePage(download=_FakeDownload(new_body))
+    session = DownloadSession(page, _FakeRequestContext(head=head))
+
+    status, _ = session.download_item(
+        _file_item("TOPIC 10.pdf"), tmp_path, dry_run=False, index=build_index(tmp_path)
+    )
+
+    assert status == "downloaded"
+    assert target.read_bytes() == new_body
+
+
+def test_download_failed_same_name_update_preserves_old_file(tmp_path: Path) -> None:
+    """同名课件的新版本未下载完整时，保留旧文件并允许下一轮重试。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+    from bb_sync.core.errors import NetworkError
+
+    old_body = b"%PDF-1.7\nold lecture\n"
+    new_body = b"%PDF-1.7\nexpanded lecture\n" + b"new page\n" * 80
+    target = tmp_path / "lectures" / "TOPIC 10.pdf"
+    target.parent.mkdir()
+    target.write_bytes(old_body)
+    request = _FakeRequestContext(head=_head_response(len(new_body)))
+    page = _FakePage(download=_FakeDownload(new_body[:30]))
+    session = DownloadSession(page, request)
+
+    with pytest.raises(NetworkError):
+        session.download_item(
+            _file_item("TOPIC 10.pdf"), tmp_path, dry_run=False, index=build_index(tmp_path)
+        )
+
+    assert target.read_bytes() == old_body
+    assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize(
+    ("status_code", "content_type", "body"),
+    [
+        (404, "application/pdf", b"%PDF-1.7\nmissing remote file\n"),
+        (200, "text/html", b"<!doctype html><html>Login required</html>"),
+        (200, "text/html", b"\xef\xbb\xbf<!doctype html><html>Login required</html>"),
+    ],
+)
+def test_download_failed_update_response_preserves_old_file(
+    tmp_path: Path, status_code: int, content_type: str, body: bytes
+) -> None:
+    """错误响应或登录网页不能覆盖已有的课件。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+    from bb_sync.core.errors import NetworkError
+
+    old_body = b"%PDF-1.7\nold lecture\n"
+    target = tmp_path / "lectures" / "TOPIC 10.pdf"
+    target.parent.mkdir()
+    target.write_bytes(old_body)
+    request = _FakeRequestContext(
+        head=_head_response(len(body)),
+        get=_FakeAPIResponse(status=status_code, headers={"content-type": content_type}, body=body),
+    )
+    session = DownloadSession(_FakePage(error=RuntimeError("浏览器下载不可用")), request)
+
+    with pytest.raises(NetworkError):
+        session.download_item(
+            _file_item("TOPIC 10.pdf"), tmp_path, dry_run=False, index=build_index(tmp_path)
+        )
+
+    assert target.read_bytes() == old_body
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_download_login_html_preserves_extensionless_file(tmp_path: Path) -> None:
+    """HEAD 失效且附件没有扩展名时，登录网页也不能替换已有二进制文件。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+    from bb_sync.core.errors import NetworkError
+
+    old_body = b"Rar!\x1a\x07\x01\x00old archive"
+    target = tmp_path / "lectures" / "Supplementary File"
+    target.parent.mkdir()
+    target.write_bytes(old_body)
+    request = _FakeRequestContext(
+        head=_FakeAPIResponse(status=401),
+        get=_FakeAPIResponse(
+            status=200,
+            headers={"content-type": "text/html"},
+            body=b"<!doctype html><html>Login required</html>",
+        ),
+    )
+    session = DownloadSession(_FakePage(error=RuntimeError("浏览器下载不可用")), request)
+
+    with pytest.raises(NetworkError):
+        session.download_item(
+            _file_item("Supplementary File"),
+            tmp_path,
+            dry_run=False,
+            index=build_index(tmp_path),
+        )
+
+    assert target.read_bytes() == old_body
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_download_locked_update_preserves_old_file_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧课件被占用时报告可重试的下载错误，解除占用后仍能更新。"""
+    from bb_sync.blackboard import downloader
+    from bb_sync.core.errors import NetworkError
+
+    old_body = b"%PDF-1.7\nold lecture\n"
+    new_body = b"%PDF-1.7\nexpanded lecture\n" + b"new page\n" * 80
+    old_head = _head_response(len(old_body))
+    old_head.headers["etag"] = '"version-1"'
+    first_session = downloader.DownloadSession(
+        _FakePage(download=_FakeDownload(old_body)), _FakeRequestContext(head=old_head)
+    )
+    first_session.download_item(_file_item("TOPIC 10.pdf"), tmp_path, dry_run=False)
+    target = tmp_path / "lectures" / "TOPIC 10.pdf"
+    new_head = _head_response(len(new_body))
+    new_head.headers["etag"] = '"version-2"'
+    page = _FakePage(download=_FakeDownload(new_body))
+    session = downloader.DownloadSession(page, _FakeRequestContext(head=new_head))
+    original_replace = downloader.os.replace
+
+    def replace_with_locked_target(source: str | Path, destination: str | Path) -> None:
+        if Path(destination) == target:
+            raise PermissionError("课件正被其他程序占用")
+        original_replace(source, destination)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(downloader.os, "replace", replace_with_locked_target)
+        with pytest.raises(NetworkError):
+            session.download_item(
+                _file_item("TOPIC 10.pdf"),
+                tmp_path,
+                dry_run=False,
+                index=downloader.build_index(tmp_path),
+            )
+
+    assert target.read_bytes() == old_body
+    assert not list(tmp_path.rglob("*.part"))
+    status, _ = session.download_item(
+        _file_item("TOPIC 10.pdf"),
+        tmp_path,
+        dry_run=False,
+        index=downloader.build_index(tmp_path),
+    )
+    assert status == "downloaded"
+    assert target.read_bytes() == new_body
+    assert page.expect_calls == 2
+    assert not list(tmp_path.rglob("*.part"))
 
 
 def test_download_uses_browser_channel_and_atomic_write(tmp_path: Path) -> None:
@@ -2785,24 +3022,31 @@ def test_download_rejects_incomplete_file(tmp_path: Path) -> None:
     assert not (tmp_path / "lectures" / "doc.pdf.part").exists()
 
 
-def test_download_updates_index_for_same_run(tmp_path: Path) -> None:
-    """同一轮里新落盘的文件要写入索引，供后续不同名同内容的大文件去重。"""
+def test_download_does_not_skip_distinct_same_size_files(tmp_path: Path) -> None:
+    """不同链接的文件即使大小和后缀相同，也必须分别核对内容。"""
     from bb_sync.blackboard.downloader import SIZE_DEDUP_THRESHOLD, DownloadSession
 
     size = SIZE_DEDUP_THRESHOLD + 100
-    body = b"q" * size
+    first_body = b"q" * size
+    second_body = b"r" * size
     request = _FakeRequestContext(head=_head_response(size))
-    page = _FakePage(download=_FakeDownload(body))
-    session = DownloadSession(page, request)
+    first_session = DownloadSession(_FakePage(download=_FakeDownload(first_body)), request)
+    second_session = DownloadSession(_FakePage(download=_FakeDownload(second_body)), request)
     index: dict = {}
+    second_item = _file_item("b.pdf")
+    second_item.url = "https://bb.cuhk.edu.cn/bbcswebdav/another-file"
 
-    status1, _ = session.download_item(_file_item("a.pdf"), tmp_path, dry_run=False, index=index)
-    status2, name2 = session.download_item(
-        _file_item("b.pdf"), tmp_path, dry_run=False, index=index
+    first_status, _ = first_session.download_item(
+        _file_item("a.pdf"), tmp_path, dry_run=False, index=index
+    )
+    second_status, _ = second_session.download_item(
+        second_item, tmp_path, dry_run=False, index=index
     )
 
-    assert status1 == "downloaded"
-    assert (status2, name2) == ("exists", "lectures/a.pdf")
+    assert first_status == "downloaded"
+    assert second_status == "downloaded"
+    assert (tmp_path / "lectures" / "a.pdf").read_bytes() == first_body
+    assert (tmp_path / "lectures" / "b.pdf").read_bytes() == second_body
 
 
 # ---------------------------------------------------------------- 等待策略
