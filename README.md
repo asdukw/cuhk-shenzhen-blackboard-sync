@@ -130,7 +130,7 @@ bb-sync doctor
 bb-sync skill install
 ```
 
-`bb-sync skill install` 会把随包分发的 agent skill 复制到 `~/.agents/skills/bb-sync`。Python wheel 安装不会执行 post-install 脚本，所以这一步需要显式运行；升级 bb-sync 后用 `bb-sync skill update` 同步技能内容。
+`bb-sync skill install` 会把随包分发的 agent skill 复制到 `~/.agents/skills/bb-sync`。Python wheel 安装不会执行 post-install 脚本，所以实际落盘发生在第一次运行普通 `bb-sync` 命令时（自动安装）；也可以提前显式运行 `bb-sync skill install`。升级 bb-sync 后，下一次普通命令会自动更新已安装且未被手改的技能，也可以手动运行 `bb-sync skill update`。
 
 也可以直接从 GitHub 安装（跟随 `main` 上的最新代码）：
 
@@ -275,7 +275,7 @@ bb-sync skill update
 bb-sync skill install --dir ~/.codex/skills
 ```
 
-`skill status` 会区分「已是最新」「有更新」「已修改」「非 bb-sync 管理」。手动改过技能后，更新会拒绝覆盖；确认不需要保留修改时加 `--force`。
+首次安装 bb-sync 后，第一次运行普通命令会自动安装技能；`skill` 子命令本身不会触发自动安装 / 更新，方便先用 `skill status` 检查。`skill status` 会区分「已是最新」「有更新」「已修改」「非 bb-sync 管理」。已安装且未被手改的技能会在下次普通命令时自动更新；手动改过技能后，更新会拒绝覆盖，确认不需要保留修改时加 `--force`。
 
 ## 遇到问题
 

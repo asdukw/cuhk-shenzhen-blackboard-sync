@@ -15,8 +15,10 @@
   `bb-sync skill install` / `status` / `update`，默认安装到
   `~/.agents/skills/bb-sync`。manifest 记录内容哈希，能识别包升级后的
   `outdated`、被手改的 `modified` 和非 bb-sync 管理的目录；`--force` 才覆盖。
-  因为 Python wheel 没有可靠的 post-install 钩子，安装和升级后需要显式运行
-  `skill install` / `skill update`。
+  因为 Python wheel 没有可靠的 post-install 钩子，实际落盘发生在首次运行普通
+  `bb-sync` 命令时（自动安装）；升级后普通命令会自动更新已安装且未被手改的技能，
+  也可手动运行 `skill install` / `skill update`。`skill` 子命令本身不会触发自动
+  安装或更新，方便先用 `skill status` 检查。
 
 ## [2.5.0] — 2026-12-06
 

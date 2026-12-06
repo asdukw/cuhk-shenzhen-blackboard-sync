@@ -238,12 +238,25 @@ def update_skill(skills_dir: Path | None = None, *, force: bool = False) -> Skil
     return install_skill(skills_dir, force=force)
 
 
+def ensure_skill(skills_dir: Path | None = None) -> bool:
+    """确保技能已安装且与包内版本一致；失败时不覆盖手改或非管理目录。"""
+    current = inspect_skill(skills_dir)
+    if not current.installed:
+        install_skill(skills_dir)
+        return True
+    if current.managed and current.state == "outdated":
+        update_skill(skills_dir)
+        return True
+    return False
+
+
 __all__ = [
     "MANIFEST_NAME",
     "SKILL_NAME",
     "SkillStatus",
     "bundled_skill_dir",
     "default_skills_dir",
+    "ensure_skill",
     "hash_tree",
     "inspect_skill",
     "install_skill",

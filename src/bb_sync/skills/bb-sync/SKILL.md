@@ -116,4 +116,4 @@ bb-sync skill status
 bb-sync skill update
 ```
 
-`skill install` 在首次安装或内容变化时复制最新版本；`skill update` 只更新已安装的技能。若技能目录被手动改过，更新会拒绝覆盖，除非用户明确同意加 `--force`。
+首次运行普通 `bb-sync` 命令会自动安装这份技能；升级 bb-sync 后，普通命令会在下次运行时自动更新已安装且未被手改的技能，也可以手动运行 `skill install` / `skill update`。若技能目录被手动改过，更新会拒绝覆盖，除非用户明确同意加 `--force`。

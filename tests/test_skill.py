@@ -89,6 +89,32 @@ def test_status_detects_outdated_and_update_refreshes(tmp_path, monkeypatch) -> 
     assert "更新标记" in (updated.path / "SKILL.md").read_text(encoding="utf-8")
 
 
+def test_ensure_skill_installs_when_missing(tmp_path) -> None:
+    skills_dir = tmp_path / "skills"
+
+    assert skill.ensure_skill(skills_dir) is True
+    assert skill.inspect_skill(skills_dir).state == "up_to_date"
+    assert skill.ensure_skill(skills_dir) is False
+
+
+def test_ensure_skill_updates_outdated_managed_copy(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "bundled" / "bb-sync"
+    shutil.copytree(skill.bundled_skill_dir(), source)
+    monkeypatch.setattr(skill, "bundled_skill_dir", lambda: source)
+    skills_dir = tmp_path / "skills"
+    skill.install_skill(skills_dir)
+
+    assert skill.ensure_skill(skills_dir) is False
+    skill_file = source / "SKILL.md"
+    skill_file.write_text(
+        skill_file.read_text(encoding="utf-8") + "\n自动更新标记\n", encoding="utf-8"
+    )
+
+    assert skill.ensure_skill(skills_dir) is True
+    assert skill.inspect_skill(skills_dir).state == "up_to_date"
+    assert skill.ensure_skill(skills_dir) is False
+
+
 def test_skill_cli_install_status_update(tmp_path, cli) -> None:
     skills_dir = tmp_path / "skills"
     base = ["--json", "skill"]
@@ -124,3 +150,27 @@ def test_skill_cli_update_missing_exits_six(tmp_path, cli) -> None:
 
     assert result.exit_code == 6
     assert "skill install" in result.stderr
+
+
+def test_non_skill_command_auto_syncs_skill(tmp_path, cli, monkeypatch) -> None:
+    from bb_sync.core import skill as skill_module
+
+    calls: list[bool] = []
+    monkeypatch.setattr(skill_module, "ensure_skill", lambda: calls.append(True) or True)
+
+    result = cli(["config", "path"])
+
+    assert result.exit_code == 0
+    assert calls == [True]
+
+
+def test_skill_command_does_not_auto_sync(tmp_path, cli, monkeypatch) -> None:
+    from bb_sync.core import skill as skill_module
+
+    calls: list[bool] = []
+    monkeypatch.setattr(skill_module, "ensure_skill", lambda: calls.append(True) or True)
+
+    result = cli(["skill", "status", "--dir", str(tmp_path / "skills")])
+
+    assert result.exit_code == 0
+    assert calls == []

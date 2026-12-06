@@ -54,6 +54,16 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
 FLAT_COMMANDS = frozenset({"run", "due", "doctor", "submit", "status"})
 
 
+def _ensure_skill_silently() -> None:
+    """首次运行普通命令时自动安装技能，后续自动更新；失败不影响命令结果。"""
+    try:
+        from bb_sync.core.skill import ensure_skill
+
+        ensure_skill()
+    except Exception:
+        pass
+
+
 def _notify_update_after_command(result: Any, **_: Any) -> Any:
     """普通命令成功后检查更新；提示失败绝不改变命令结果。"""
     ctx = click.get_current_context(silent=True)
@@ -257,6 +267,8 @@ def _build_cli() -> LazyGroup:
             verbose=verbose,
             config_file=config_file,
         )
+        if ctx.invoked_subcommand not in {None, "skill"}:
+            _ensure_skill_silently()
         if ctx.invoked_subcommand is None:
             click.echo(ctx.get_help())
             ctx.exit(ExitCode.SUCCESS)
