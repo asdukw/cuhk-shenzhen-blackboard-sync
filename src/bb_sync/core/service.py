@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 
 from playwright.sync_api import sync_playwright
 
-from bb_sync.blackboard import downloader, scraper
+from bb_sync.blackboard import downloader, scraper, submitter
 from bb_sync.blackboard.login import ensure_login
 from bb_sync.blackboard.models import (
     Course,
@@ -85,6 +85,19 @@ class DueScan:
     def incomplete(self) -> int:
         """至少一个来源失败的课程数，用于提示 due.md 可能不完整。"""
         return self.todo_failed + self.announcement_failed - self.both_failed
+
+
+@dataclass
+class SubmitOptions:
+    """``bb-sync submit`` 的运行时选项。"""
+
+    target: submitter.AssignmentTarget
+    files: list[Path]
+    console: Console
+    comment: str = ""
+    headed: bool = False
+    #: 跑完保留后台浏览器（默认跑完就关）
+    keep_open: bool = False
 
 
 def plan_root(settings: Settings, config_path: Path, cli_root: str | None) -> Path:
@@ -549,14 +562,44 @@ def run_due(options: DueOptions) -> DueStats:
     return stats
 
 
+def submit_assignment(options: SubmitOptions) -> submitter.SubmitResult:
+    """上传并提交一次作业。
+
+    复用 ``browser_session`` 的浏览器实例与 profile：登录态、代理、cookie 都跟
+    ``bb-sync run`` 完全一致，不需要第二次登录。
+    """
+    console = options.console
+    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
+
+    with scope as session, sync_playwright() as p:
+        _pw_browser, _ctx, page = launcher.connect(p, session)
+        ensure_login(page, console, headed=options.headed)
+        result = submitter.submit_assignment(
+            page,
+            options.target,
+            options.files,
+            console,
+            comment=options.comment,
+        )
+
+    console.line(
+        ("[submit] ", STYLE_ACCENT),
+        (f"已提交 {len(result.files)} 个文件 → ", STYLE_TEXT),
+        (result.target.upload_url, STYLE_MUTED),
+    )
+    return result
+
+
 __all__ = [
     "SyncOptions",
     "DueOptions",
+    "SubmitOptions",
     "ensure_root_directory",
     "folder_name",
     "list_courses",
     "plan_root",
     "run_sync",
     "run_due",
+    "submit_assignment",
     "sync_course",
 ]

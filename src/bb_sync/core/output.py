@@ -30,9 +30,22 @@ import sys
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from rich.console import Console as RichConsole
-from rich.table import Table
-from rich.text import Text
+
+def _rich() -> tuple[Any, Any, Any]:
+    """按调用时状态取 Rich 的类。
+
+    不能在模块顶层固化 ``from rich... import ...``：测试（以及插件式热重载）
+    会把 ``rich`` 从 ``sys.modules`` 里删掉再重新导入，此时旧的 ``Text`` /
+    ``Console`` 类与新导入的类**不是同一个类**，``isinstance`` 判断会失配，
+    表现为 ``rule()`` / ``line()`` 里莫名其妙的 ``TypeError``（实测踩到）。
+    每次取当前模块里的类，就不会跨版本混用。
+    """
+    from rich.console import Console as RichConsole
+    from rich.table import Table
+    from rich.text import Text
+
+    return RichConsole, Table, Text
+
 
 # ---------------------------------------------------------------- 语义色板
 #
@@ -61,15 +74,23 @@ class Console:
         self.json_mode = json_mode
         self.quiet = quiet
         self.verbose = verbose
-        # 结果通道：人读内容可能带颜色；JSON 模式绝不带颜色
-        self._out = RichConsole(
+
+    @property
+    def _out(self) -> Any:
+        """结果通道（stdout）：人读内容可带颜色，JSON 模式绝不带颜色。"""
+        RichConsole, _Table, _Text = _rich()
+        return RichConsole(
             file=sys.stdout,
             soft_wrap=True,
-            no_color=json_mode,
+            no_color=self.json_mode,
             highlight=False,
         )
-        # 诊断通道：始终 stderr，颜色随 TTY 自适应
-        self._err = RichConsole(file=sys.stderr, stderr=True, soft_wrap=True, highlight=False)
+
+    @property
+    def _err(self) -> Any:
+        """诊断通道（stderr）：颜色随 TTY 自适应。"""
+        RichConsole, _Table, _Text = _rich()
+        return RichConsole(file=sys.stderr, stderr=True, soft_wrap=True, highlight=False)
 
     # ------------------------------------------------------------ 诊断（stderr）
     def log(self, message: str = "", *, level: str = "info") -> None:
@@ -93,6 +114,7 @@ class Console:
         """
         if self.quiet:
             return
+        _RichConsole, _Table, Text = _rich()
         text = Text()
         for chunk, style in segments:
             text.append(chunk, style=style)
@@ -130,7 +152,9 @@ class Console:
     def rule(self, title: str = "") -> None:
         """分隔线 → stderr：标题加粗，线条淡色（装饰性，不与内容抢注意力）。"""
         if not self.quiet:
-            self._err.rule(Text(title, style=STYLE_HEADING) if title else "", style=STYLE_MUTED)
+            # 传纯字符串而不是 Text：rich 被测试/插件重新导入后 Text 类身份会变，
+            # 跨模块的 isinstance 判断会失配（实测会在 rule() 里抛 TypeError）。
+            self._err.rule(title, style=STYLE_MUTED)
 
     # ------------------------------------------------------------ 结果（stdout）
     def emit(self, data: Any) -> None:
@@ -172,6 +196,7 @@ class Console:
                 json_data = [dict(zip(columns, r, strict=False)) for r in rows]
             self._write_json(json_data)
             return
+        _RichConsole, Table, _Text = _rich()
         table = Table(title=title or None, header_style="bold", box=None, pad_edge=False)
         for col in columns:
             table.add_column(str(col))

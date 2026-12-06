@@ -1,0 +1,334 @@
+"""作业代提交：把本地文件上传到 Blackboard 作业提交页。
+
+与同步流程复用同一套浏览器 profile（登录态）和 ADFS 登录逻辑，区别只在方向：
+同步是「下载」到本地，这里是「上传」到站点。
+
+提交是不可逆动作，所以真正的提交动作由命令层的 ``--yes`` 控制；本模块只负责
+「打开页面 → 挂文件 → 点提交 → 确认回执」。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from playwright.sync_api import Page
+from playwright.sync_api import TimeoutError as PWTimeout
+
+from bb_sync import ISSUES_URL
+from bb_sync.blackboard.models import BASE
+from bb_sync.core.errors import BbSyncError, NotFoundError, UsageError
+from bb_sync.core.output import Console
+
+#: 作业提交页路径
+UPLOAD_PATH = "/webapps/assignment/uploadAssignment"
+
+#: Blackboard 内部 ID 形如 ``_18482_1``
+_ID_RE = re.compile(r"^_[0-9A-Za-z]+_1$")
+
+#: 文件选择框
+_FILE_INPUT = "input[type='file']"
+
+#: 「浏览我的电脑」按钮的候选选择器（中英文界面都覆盖）
+_BROWSE_SELECTORS = (
+    "text=Browse My Computer",
+    "text=Browse",
+    "text=浏览我的电脑",
+    "text=浏览",
+)
+
+#: 提交按钮的候选选择器
+_SUBMIT_SELECTORS = (
+    "#bottom_Submit",
+    "input[name='bottom_Submit']",
+    "input[type='submit'][value*='Submit' i]",
+    "button:has-text('Submit')",
+    "button:has-text('提交')",
+)
+
+#: 备注输入框
+_COMMENT_SELECTORS = (
+    "#commentsText",
+    "textarea[name='student_comment']",
+    "textarea#student_comment",
+)
+
+#: 提交成功后页面会出现的字样（全部按小写比较）
+_SUCCESS_MARKERS = (
+    "submission receipt",
+    "review submission history",
+    "has been submitted",
+    "was submitted",
+    "已提交",
+    "提交成功",
+    "已收到",
+)
+
+#: 命中这些字样说明提交被站点拒绝，需要原样报给用户
+_FAILURE_MARKERS = (
+    "file is too large",
+    "exceeded the maximum",
+    "file type is not allowed",
+    "not permitted",
+    "access denied",
+    "文件过大",
+    "不允许的文件类型",
+    "无权限",
+)
+
+
+@dataclass(frozen=True)
+class AssignmentTarget:
+    """一次提交的定位信息：课程 + 作业内容 ID。"""
+
+    course_id: str
+    content_id: str
+
+    @property
+    def upload_url(self) -> str:
+        """作业提交页地址（mode=view 打开可编辑的提交表单）。"""
+        return (
+            f"{BASE}{UPLOAD_PATH}?content_id={self.content_id}"
+            f"&course_id={self.course_id}&group_id=&mode=view"
+        )
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "course_id": self.course_id,
+            "content_id": self.content_id,
+            "url": self.upload_url,
+        }
+
+
+@dataclass(frozen=True)
+class SubmitResult:
+    """一次提交的结果。"""
+
+    target: AssignmentTarget
+    files: list[Path]
+    page_url: str
+    message: str = ""
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            **self.target.as_dict(),
+            "files": [str(p) for p in self.files],
+            "submitted": True,
+            "page_url": self.page_url,
+            "message": self.message,
+        }
+
+
+def build_target(course_id: str, content_id: str) -> AssignmentTarget:
+    """校验并组装 :class:`AssignmentTarget`。"""
+    for name, value in (("course_id", course_id), ("content_id", content_id)):
+        if not _ID_RE.match((value or "").strip()):
+            raise UsageError(
+                f"{name} 格式不对：{value or '(空)'}",
+                "Blackboard 的内部 ID 形如 _18482_1；也可以整条粘贴作业页 URL 用 --url",
+            )
+    return AssignmentTarget(course_id.strip(), content_id.strip())
+
+
+def parse_assignment_url(url: str) -> AssignmentTarget:
+    """从作业页 URL 里解析出课程 / 作业 ID。"""
+    parsed = urlparse(url.strip())
+    if "bb.cuhk.edu.cn" not in parsed.netloc.lower():
+        raise UsageError(
+            f"不是 Blackboard 链接：{url}",
+            "请粘贴 bb.cuhk.edu.cn 的作业提交页地址（浏览器地址栏整条复制）",
+        )
+    query = parse_qs(parsed.query)
+    course_id = (query.get("course_id") or [""])[0]
+    content_id = (query.get("content_id") or [""])[0]
+    if not course_id or not content_id:
+        raise UsageError(
+            "链接里缺少 course_id / content_id",
+            "打开的是作业列表页？请在具体作业的提交页复制地址，或改用 --course / --content",
+        )
+    return build_target(course_id, content_id)
+
+
+def resolve_files(raw: list[str]) -> list[Path]:
+    """把命令行传入的路径展开成绝对路径，并校验可读。"""
+    files: list[Path] = []
+    for item in raw:
+        path = Path(item).expanduser()
+        if not path.is_absolute():
+            path = (Path.cwd() / path).resolve()
+        if not path.exists():
+            raise NotFoundError(
+                f"文件不存在：{path}",
+                "检查路径拼写；路径含空格时用引号包起来",
+            )
+        if not path.is_file():
+            raise UsageError(f"不是普通文件：{path}", "作业提交只接受单个文件，不支持目录")
+        files.append(path)
+    if not files:
+        raise UsageError("至少要给一个 --file", "例如 --file submission.zip")
+    return files
+
+
+def _first_present(page: Page, selectors: tuple[str, ...]) -> str | None:
+    """返回第一个存在且可见的选择器。"""
+    for selector in selectors:
+        locator = page.locator(selector).first
+        with contextlib.suppress(Exception):
+            if locator.count() and locator.is_visible():
+                return selector
+    return None
+
+
+def _body_text(page: Page) -> str:
+    """取页面正文；页面正在跳转等情况下返回空串。"""
+    with contextlib.suppress(Exception):
+        return page.inner_text("body")
+    return ""
+
+
+def existing_submission(page: Page) -> str | None:
+    """页面是「提交历史」时，返回已有提交的时间（解析不到就给占位文本）。
+
+    Blackboard 在作业已提交后会直接打开 ``Review Submission History``，页面里
+    没有文件输入框。此时**不能**继续找上传控件、更不能重试提交，否则要么报一个
+    看不懂的错，要么把「已经有提交」误当成失败。
+    """
+    url = page.url.lower()
+    text = _body_text(page)
+    if "reviewsubmission" not in url and "review submission history" not in text.lower():
+        return None
+
+    match = re.search(r"\d{1,2}/\d{1,2}/\d{2,4}\s+\d{1,2}:\d{2}\s*(?:AM|PM)?", text, re.I)
+    return match.group(0) if match else "（页面未显示时间）"
+
+
+def _attach_files(page: Page, files: list[Path]) -> None:
+    """把文件挂到页面的文件输入框上。"""
+    inputs = page.locator(_FILE_INPUT)
+    if inputs.count():
+        inputs.first.set_input_files([str(p) for p in files])
+        return
+
+    selector = _first_present(page, _BROWSE_SELECTORS)
+    if selector is None:
+        raise BbSyncError(
+            "页面上找不到文件上传控件",
+            "可能打开的不是提交页，或站点结构已改版；用 --headed 打开页面确认，"
+            f"也可以到 {ISSUES_URL} 反馈",
+        )
+
+    with page.expect_file_chooser(timeout=15000) as chooser_info:
+        page.click(selector)
+    chooser_info.value.set_files([str(p) for p in files])
+
+
+def _fill_comment(page: Page, comment: str) -> None:
+    """填写提交备注（页面没有备注框时忽略）。"""
+    if not comment:
+        return
+    selector = _first_present(page, _COMMENT_SELECTORS)
+    if selector is None:
+        return
+    page.fill(selector, comment)
+
+
+def _click_submit(page: Page) -> None:
+    """点提交；站点弹确认框时直接确认。"""
+    selector = _first_present(page, _SUBMIT_SELECTORS)
+    if selector is None:
+        raise BbSyncError(
+            "找不到提交按钮",
+            "页面可能已提交过（只显示回执），或布局改版；用 --headed 打开页面确认",
+        )
+
+    page.on("dialog", lambda dialog: dialog.accept())
+    with (
+        contextlib.suppress(PWTimeout),
+        page.expect_navigation(wait_until="domcontentloaded", timeout=60000),
+    ):
+        page.click(selector)
+        return
+    # 没有触发整页跳转时（AJAX 提交），退化为普通点击并等待页面稳定
+    page.click(selector)
+    page.wait_for_load_state("domcontentloaded", timeout=30000)
+
+
+def _wait_confirmation(page: Page, console: Console) -> str:
+    """等待并返回提交成功的页面证据；等不到就报错。"""
+    for attempt in range(12):
+        if attempt == 6:
+            with contextlib.suppress(Exception):
+                page.reload(wait_until="domcontentloaded", timeout=30000)
+
+        text = _body_text(page)
+        lowered = text.lower()
+        for marker in _FAILURE_MARKERS:
+            if marker in lowered:
+                detail = " ".join(text.split())[:300]
+                raise BbSyncError(
+                    f"站点拒绝了这次提交（命中「{marker}」）：{detail}",
+                    "用 --headed 重新运行，在浏览器里看清具体提示（文件大小 / 类型 / 权限）",
+                )
+        for marker in _SUCCESS_MARKERS:
+            if marker in lowered:
+                console.success("站点已返回提交回执")
+                return " ".join(text.split())[:400]
+
+        page.wait_for_timeout(1000)
+
+    raise BbSyncError(
+        "点击提交后没有等到回执页",
+        "提交结果未知，请到 Blackboard 作业页确认，避免重复提交；"
+        "若页面停在确认框，可加 --headed 观察",
+    )
+
+
+def submit_assignment(
+    page: Page,
+    target: AssignmentTarget,
+    files: list[Path],
+    console: Console,
+    *,
+    comment: str = "",
+) -> SubmitResult:
+    """在已登录的页面上完成一次作业提交。"""
+    console.step(f"[submit] 打开作业页 {target.upload_url}")
+    page.goto(target.upload_url, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(1500)
+
+    if "adfs" in page.url.lower() or "/webapps/login" in page.url.lower():
+        raise BbSyncError(
+            "打开作业页时被退回登录页",
+            "登录态已失效；重跑一次让 bb-sync 重新登录（必要时加 --headed）",
+        )
+
+    if (when := existing_submission(page)) is not None:
+        raise BbSyncError(
+            f"该作业已有提交记录（{when}），本次没有重复提交",
+            "先去 Blackboard 页面确认那份提交是不是你要的；"
+            "如果确实要换文件，请在该页面确认作业是否允许多次提交后再操作",
+        )
+
+    console.step(f"[submit] 挂载 {len(files)} 个文件")
+    _attach_files(page, files)
+    _fill_comment(page, comment)
+    page.wait_for_timeout(500)
+
+    console.step("[submit] 点击提交")
+    _click_submit(page)
+    message = _wait_confirmation(page, console)
+
+    return SubmitResult(target=target, files=files, page_url=page.url, message=message)
+
+
+__all__ = [
+    "AssignmentTarget",
+    "SubmitResult",
+    "build_target",
+    "parse_assignment_url",
+    "resolve_files",
+    "submit_assignment",
+]

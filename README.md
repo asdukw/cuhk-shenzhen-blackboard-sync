@@ -213,6 +213,8 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync due --course CSC5010` | 只整理指定课程的待办（`due.md` 也只保留这些课程） |
 | `bb-sync due --root <目录>` | 本次把 `due.md` 写到指定目录（临时覆盖配置里的 `root`） |
 | `bb-sync course list` | 列出账号下的课程 |
+| `bb-sync submit --url "<作业页地址>" --file <文件>` | 预览作业提交计划（不上传） |
+| `bb-sync submit --url "<作业页地址>" --file <文件> --yes` | 复用已有登录态，把文件提交到该作业 |
 | `bb-sync auth login` / `logout` / `status` | 录入、删除、查看已保存的凭据 |
 | `bb-sync config show` | 显示配置文件内容 |
 | `bb-sync config set <键> <值>` | 修改配置；另有 `get` / `unset` / `edit` / `path` / `init` |
@@ -222,6 +224,20 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync --help` | 查看完整帮助 |
 
 `--headed` / `--keep-open` 对 `bb-sync due` 同样适用。用 `--course` 时，`due.md` 的生成区只保留所选课程的待办；标记之外的手动内容仍原样保留。
+
+### 代提交作业
+
+`submit` 用 `run` 已经建好的浏览器登录态，不需要再登一次：
+
+```shell
+# 1. 先预览：只有目标地址、文件名与体积，不会上传
+bb-sync submit --url "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment?content_id=_691169_1&course_id=_18482_1&mode=view" --file submission.zip
+
+# 2. 确认无误后加 --yes 真正提交
+bb-sync submit --url "<同上>" --file submission.zip --yes
+```
+
+也可以不给整条 URL，直接用内部 ID：`--course _18482_1 --content _691169_1`。`--file` 可重复，一次挂多个附件；提交后以站点回执为准，没等到回执会报错提示你到页面确认，不会假装成功。
 
 ## 遇到问题
 

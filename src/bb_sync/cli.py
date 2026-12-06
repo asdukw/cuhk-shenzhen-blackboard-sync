@@ -16,6 +16,7 @@
     bb-sync run                    # 增量同步全部课程
     bb-sync run --course CSC5010   # 只同步一门课
     bb-sync course list --json     # 机器可读地列出课程
+    bb-sync submit --url <作业页> --file <文件> --yes   # 代提交作业
     bb-sync config set root ~/University/courses
     bb-sync doctor
     bb-sync auth login / logout / status
@@ -42,12 +43,13 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "config": ("config", "查看 / 修改配置（如默认下载目录）"),
     "auth": ("auth", "凭据管理：登录录入 / 退出 / 查看状态"),
     "course": ("course", "课程操作（列出可同步的课程）"),
+    "submit": ("submit", "代提交作业（复用已有登录态）"),
     "browser": ("browser", "浏览器后端：查看状态 / 关闭后台实例"),
 }
 
 #: 扁平命令（无下级子命令）：模块里直接定义 ``<name>_cmd`` 函数，
 #: 其余模块用 ``app = typer.Typer(...)`` 声明为命令组
-FLAT_COMMANDS = frozenset({"run", "due", "doctor"})
+FLAT_COMMANDS = frozenset({"run", "due", "doctor", "submit"})
 
 
 def _notify_update_after_command(result: Any, **_: Any) -> Any:

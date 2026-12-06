@@ -11,9 +11,9 @@
 | `src/bb_sync/context.py` | 全局 Context（`--json` / `--quiet` / `--verbose` / `--config`），惰性导入 |
 | `src/bb_sync/paths.py` | `BB_SYNC_HOME`（默认 `~/.bb-sync`）与配置文件查找 |
 | `src/bb_sync/creds.py` | keyring 凭据读写 |
-| `src/bb_sync/commands/` | 子命令，一个命令一个模块：run / due / doctor / config / auth / course / browser |
+| `src/bb_sync/commands/` | 子命令，一个命令一个模块：run / due / doctor / config / auth / course / submit / browser |
 | `src/bb_sync/core/` | config（分层加载）、config_store（行级 YAML 编辑）、service（同步编排）、due（待办生成）、doctor、output（Console 与语义色板）、errors（退出码）、help（help 样式）、update（版本检查） |
-| `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（列表 / 内容抓取）、downloader、models |
+| `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（列表 / 内容抓取）、downloader、submitter（作业代提交）、models |
 | `src/bb_sync/browser/launcher.py` | 本机浏览器探测 / 分离启动 / CDP 接入、持久 profile |
 | `tests/` | 全部离线：`test_units.py`（纯逻辑）、`test_cli_e2e.py`（进程内 CLI 契约）、`test_update_e2e.py`（更新提示通道） |
 | `scripts/debug_*.py` | 手工调试脚本，会真实登录 / 访问站点；不属于测试，不要在 CI 或非必要时运行 |
