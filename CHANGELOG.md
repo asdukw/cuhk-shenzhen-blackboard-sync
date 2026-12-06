@@ -11,6 +11,12 @@
   `Review Submission History` 里的回执时间和文件名。默认只列已提交 / 已评分 /
   评分中的项目，`--all` 才包含未提交项；支持 `--course` 过滤和 `--json` 输出。
   整条命令只做页面读取，不上传、不点击提交，也不修改任何站点内容。
+- **随包分发的 agent skill**：wheel 内包含 `bb-sync` 技能，新增
+  `bb-sync skill install` / `status` / `update`，默认安装到
+  `~/.agents/skills/bb-sync`。manifest 记录内容哈希，能识别包升级后的
+  `outdated`、被手改的 `modified` 和非 bb-sync 管理的目录；`--force` 才覆盖。
+  因为 Python wheel 没有可靠的 post-install 钩子，安装和升级后需要显式运行
+  `skill install` / `skill update`。
 
 ## [2.5.0] — 2026-12-06
 

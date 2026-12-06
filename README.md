@@ -127,7 +127,10 @@ brew install --cask google-chrome
 ```bash
 uv tool install bb-sync
 bb-sync doctor
+bb-sync skill install
 ```
+
+`bb-sync skill install` 会把随包分发的 agent skill 复制到 `~/.agents/skills/bb-sync`。Python wheel 安装不会执行 post-install 脚本，所以这一步需要显式运行；升级 bb-sync 后用 `bb-sync skill update` 同步技能内容。
 
 也可以直接从 GitHub 安装（跟随 `main` 上的最新代码）：
 
@@ -213,8 +216,11 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync due --course CSC5010` | 只整理指定课程的待办（`due.md` 也只保留这些课程） |
 | `bb-sync due --root <目录>` | 本次把 `due.md` 写到指定目录（临时覆盖配置里的 `root`） |
 | `bb-sync course list` | 列出账号下的课程 |
-| `bb-sync status` | 只读查询已提交 / 已评分的作业，显示回执时间与文件名 |
+| `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业，显示回执时间与文件名 |
 | `bb-sync status --all` | 连未提交 / Upcoming 项一起显示 |
+| `bb-sync skill install` | 安装随包的 agent skill 到 `~/.agents/skills/bb-sync` |
+| `bb-sync skill status` | 查看已安装技能是否最新 |
+| `bb-sync skill update` | bb-sync 升级后更新已安装技能 |
 | `bb-sync submit --url "<作业页地址>" --file <文件>` | 预览作业提交计划（不上传） |
 | `bb-sync submit --url "<作业页地址>" --file <文件> --yes` | 复用已有登录态，把文件提交到该作业 |
 | `bb-sync auth login` / `logout` / `status` | 录入、删除、查看已保存的凭据 |
@@ -252,6 +258,24 @@ bb-sync --json status --course CSC5010
 ```
 
 默认只列已提交、已评分和评分中的项目；`--all` 连未提交项一起显示。输出里的「回执」来自 Blackboard 的提交历史，「文件」是该次提交的文件名。像 `Project 4` 显示「评分中」但仍有回执，说明提交已经收到，当前只是评分状态。
+
+### 给 Agent 安装技能
+
+bb-sync 包内带一份 `bb-sync` agent skill，指导 Codex / Claude Code 等 agent 正确使用本 CLI：
+
+```shell
+bb-sync skill install
+bb-sync skill status
+bb-sync skill update
+```
+
+默认安装到 `~/.agents/skills/bb-sync`；需要装到别的技能根目录时用 `--dir`：
+
+```shell
+bb-sync skill install --dir ~/.codex/skills
+```
+
+`skill status` 会区分「已是最新」「有更新」「已修改」「非 bb-sync 管理」。手动改过技能后，更新会拒绝覆盖；确认不需要保留修改时加 `--force`。
 
 ## 遇到问题
 

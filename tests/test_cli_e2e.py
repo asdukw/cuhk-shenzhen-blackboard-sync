@@ -48,6 +48,7 @@ def test_no_args_prints_help_and_exit_zero(cli) -> None:
         "course",
         "submit",
         "status",
+        "skill",
         "browser",
     ):
         assert name in result.stdout

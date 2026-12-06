@@ -1,0 +1,3 @@
+interface:
+  display_name: "bb-sync"
+  short_description: "操作港中深 Blackboard 课程同步、待办与作业提交"

@@ -45,6 +45,7 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "course": ("course", "课程操作（列出可同步的课程）"),
     "submit": ("submit", "代提交作业（复用已有登录态）"),
     "status": ("status", "只读查询作业提交状态与成绩"),
+    "skill": ("skill", "管理随包分发的 agent skill"),
     "browser": ("browser", "浏览器后端：查看状态 / 关闭后台实例"),
 }
 

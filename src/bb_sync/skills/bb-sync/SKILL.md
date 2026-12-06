@@ -1,0 +1,119 @@
+---
+name: bb-sync
+description: 用于通过 bb-sync CLI 操作港中深 Blackboard（bb.cuhk.edu.cn）：同步课程文件、整理公告与待办、查询作业提交状态、预览或提交带附件的作业。用户提到 bb-sync、Blackboard、课程同步、due.md、提交作业或 CSC 课程任务时使用。
+---
+
+# bb-sync
+
+用 `bb-sync` 处理 `bb.cuhk.edu.cn` 的课程任务。它复用本机已保存的 ADFS 凭据和隔离的 Chrome/Edge profile；不要把密码、cookie 或课程文件内容输出到聊天或日志。
+
+## 先确认
+
+- 环境不确定时先运行 `bb-sync doctor`。
+- 脚本化读取一律用全局 `--json`，并先看退出码再看 stdout：
+
+```shell
+bb-sync --json <命令> ...
+```
+
+- stdout 只放结果，诊断在 stderr。`--json` 失败时 stdout 保持为空。
+
+## 安全边界
+
+- `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
+- `status` 是只读查询，不会提交或修改成绩。
+- `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
+- 已有提交记录时 `submit` 会停止，不要绕过或重复提交；先让用户确认是否允许在网页上手动重交。
+- 不要主动运行 `auth logout`、`browser stop` 或删除课程目录，除非用户明确要求。
+- 不要让用户把密码贴进聊天；需要登录时让用户在终端运行 `bb-sync auth login`。
+
+## 命令地图
+
+| 目标 | 命令 |
+| --- | --- |
+| 同步全部课程 | `bb-sync run` |
+| 只同步一门课 | `bb-sync run --course CSC5010` |
+| 预览同步 | `bb-sync run --course CSC5010 --dry-run` |
+| 指定本地目录 | `bb-sync run --root <目录>` |
+| 生成待办 | `bb-sync due --course CSC5010` |
+| 列出课程 | `bb-sync course list` |
+| 查询提交状态 | `bb-sync --json status --course CSC5010` |
+| 包含未提交项 | `bb-sync status --course CSC5010 --all` |
+| 预览提交 | `bb-sync submit --url "<作业页>" --file report.pdf` |
+| 真正提交 | `bb-sync submit --url "<作业页>" --file report.pdf --yes` |
+| 查看登录状态 | `bb-sync auth status` |
+| 录入 / 更新凭据 | `bb-sync auth login` |
+| 环境体检 | `bb-sync doctor` |
+
+`--headed` 用于首次登录、MFA 或观察页面；`--keep-open` 会保留后台浏览器，之后用 `bb-sync browser stop` 关闭。
+
+## 常见工作流
+
+### 同步一门课程
+
+先预览，再实际同步：
+
+```shell
+bb-sync run --course CSC5010 --dry-run
+bb-sync run --course CSC5010
+```
+
+`run` 会增量下载课件/作业/指导，并更新 `announcements.md` 与 `due.md`。不要删除用户已有的课程文件；`due.md` 的生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，手动区要保留。
+
+### 看截止日期和待办
+
+```shell
+bb-sync --json due --course CSC5010
+```
+
+读取 `.items[]` 的 `title`、`due_date`、`kind` 和 `aliases`。`kind` 可能是 `task`、`quiz`、`exam`；作业截止也可能来自公告，别只看 To Do。
+
+### 查询是否提交成功
+
+```shell
+bb-sync --json status --course CSC5010
+```
+
+默认只返回 `submitted` / `graded` / `grading` 项；加 `--all` 才包含 `upcoming`。关键字段：
+
+- `status`：`submitted`（已提交）、`graded`（已评分）、`grading`（评分中）、`upcoming`（未提交）、`unknown`。
+- `submitted_at`：`Review Submission History` 里的回执时间。
+- `files`：该次提交的文件名。
+- `content_id`：作业提交页的内部 ID。
+
+如果状态是 `grading` 但仍有 `submitted_at` 和 `files`，说明提交已经存在，当前只是评分状态，不要据此判断“没交”。
+
+### 提交带附件的作业
+
+`--file` 可重复，一次挂多个本地文件；不接受目录。先预览：
+
+```shell
+bb-sync submit --url "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment?content_id=_691169_1&course_id=_18482_1&mode=view" --file report.pdf --file code.zip
+```
+
+确认目标、文件名和大小无误，并且用户明确说“可以提交”后，再加 `--yes`：
+
+```shell
+bb-sync submit --url "<同上>" --file report.pdf --file code.zip --yes
+```
+
+也可以用 `--course _18482_1 --content _691169_1` 代替整条 URL。可选 `--comment "备注"`。命令只有在站点返回回执后才输出 `submitted: true`；等不到回执会报错，不要把它当成成功。
+
+## 故障排查
+
+- 登录失败或需要 MFA：`bb-sync auth status`，再用 `bb-sync run --headed` 或 `bb-sync auth login`。
+- 浏览器状态异常：`bb-sync browser status` / `bb-sync browser stop`。
+- 网络或代理异常：先 `bb-sync doctor`，不要盲目重装。
+- 版本更新：`uv tool upgrade bb-sync`，然后运行 `bb-sync skill update` 更新这份技能。
+
+## 技能自身
+
+这份技能随 bb-sync 包分发，默认安装到 `~/.agents/skills/bb-sync`：
+
+```shell
+bb-sync skill install
+bb-sync skill status
+bb-sync skill update
+```
+
+`skill install` 在首次安装或内容变化时复制最新版本；`skill update` 只更新已安装的技能。若技能目录被手动改过，更新会拒绝覆盖，除非用户明确同意加 `--force`。
