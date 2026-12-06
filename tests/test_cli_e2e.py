@@ -39,7 +39,17 @@ def test_no_args_prints_help_and_exit_zero(cli) -> None:
     result = cli([])
     assert result.exit_code == 0
     assert "Usage" in result.stdout or "用法" in result.stdout
-    for name in ("run", "due", "doctor", "config", "auth", "course", "browser"):
+    for name in (
+        "run",
+        "due",
+        "doctor",
+        "config",
+        "auth",
+        "course",
+        "submit",
+        "status",
+        "browser",
+    ):
         assert name in result.stdout
 
 

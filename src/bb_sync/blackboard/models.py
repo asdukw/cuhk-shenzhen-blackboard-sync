@@ -84,6 +84,77 @@ class DueItem:
 
 
 @dataclass(frozen=True)
+class AssignmentLink:
+    """课程内容区里的一个作业提交入口。"""
+
+    title: str
+    url: str
+    content_id: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"title": self.title, "url": self.url, "content_id": self.content_id}
+
+
+@dataclass(frozen=True)
+class SubmissionItem:
+    """My Grades 里的一行作业 / 评分项，按需补上提交回执。"""
+
+    course_id: str
+    course_code: str
+    course_title: str
+    title: str
+    status: str = "unknown"  # submitted / graded / grading / upcoming / unknown
+    due_text: str = ""
+    last_activity: str = ""
+    grade: str = ""
+    points_possible: str = ""
+    content_id: str = ""
+    submitted_at: str = ""
+    files: tuple[str, ...] = ()
+
+    @property
+    def course_label(self) -> str:
+        return self.course_code or self.course_title or self.course_id
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "course_id": self.course_id,
+            "course_code": self.course_code,
+            "course_title": self.course_title,
+            "title": self.title,
+            "status": self.status,
+            "due_text": self.due_text,
+            "last_activity": self.last_activity,
+            "grade": self.grade,
+            "points_possible": self.points_possible,
+            "content_id": self.content_id,
+            "submitted_at": self.submitted_at,
+            "files": list(self.files),
+        }
+
+
+@dataclass
+class StatusStats:
+    """一次 ``bb-sync status`` 的汇总。"""
+
+    courses: list[str] = field(default_factory=list)
+    items: list[SubmissionItem] = field(default_factory=list)
+    failed: int = 0  # My Grades 读取失败的课程数
+
+    @property
+    def total(self) -> int:
+        return len(self.items)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "courses": self.courses,
+            "failed": self.failed,
+            "total": self.total,
+            "items": [item.as_dict() for item in self.items],
+        }
+
+
+@dataclass(frozen=True)
 class SavedFile:
     """本次同步新落盘的一个文件。"""
 
@@ -161,6 +232,7 @@ __all__ = [
     "ADFS_PASS",
     "ADFS_SUBMIT",
     "ADFS_USER",
+    "AssignmentLink",
     "BASE",
     "LOGIN_URL",
     "Course",
@@ -168,5 +240,7 @@ __all__ = [
     "DueStats",
     "FileItem",
     "SavedFile",
+    "StatusStats",
+    "SubmissionItem",
     "SyncStats",
 ]

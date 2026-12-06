@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from playwright.sync_api import sync_playwright
 
 from bb_sync.blackboard import downloader, scraper, submitter
+from bb_sync.blackboard import status as status_scraper
 from bb_sync.blackboard.login import ensure_login
 from bb_sync.blackboard.models import (
     Course,
@@ -25,12 +26,13 @@ from bb_sync.blackboard.models import (
     DueStats,
     FileItem,
     SavedFile,
+    StatusStats,
     SyncStats,
 )
 from bb_sync.browser import launcher
 from bb_sync.core import due
 from bb_sync.core.config import Settings
-from bb_sync.core.errors import ConfigError, NetworkError, NotFoundError
+from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
 from bb_sync.core.output import (
     STYLE_ACCENT,
     STYLE_BADGE,
@@ -95,6 +97,17 @@ class SubmitOptions:
     files: list[Path]
     console: Console
     comment: str = ""
+    headed: bool = False
+    #: 跑完保留后台浏览器（默认跑完就关）
+    keep_open: bool = False
+
+
+@dataclass
+class StatusOptions:
+    """``bb-sync status`` 的运行时选项。"""
+
+    console: Console
+    courses: list[str] | None = None
     headed: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
@@ -590,10 +603,52 @@ def submit_assignment(options: SubmitOptions) -> submitter.SubmitResult:
     return result
 
 
+def collect_status(options: StatusOptions) -> StatusStats:
+    """只读收集作业提交状态；单门课失败不影响其他课程。"""
+    console = options.console
+    stats = StatusStats()
+    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
+
+    with scope as session, sync_playwright() as p:
+        _pw_browser, _ctx, page = launcher.connect(p, session)
+        ensure_login(page, console, headed=options.headed)
+
+        include = options.courses if options.courses else "all"
+        courses = scraper.scrape_courses(page, include, console)
+        if not courses:
+            raise NotFoundError(
+                "未发现课程",
+                "确认课程代码拼写；也可用 bb-sync course list 先看看账号下有哪些课",
+            )
+
+        stats.courses = [course.code or course.title for course in courses]
+        for course in courses:
+            label = course.code or course.title
+            console.step(f"[status] {label} 读取 My Grades")
+            try:
+                stats.items.extend(status_scraper.scrape_course_status(page, course, console))
+            except AuthError:
+                raise
+            except Exception as exc:
+                stats.failed += 1
+                console.warn(f"{label} 读取提交状态失败: {exc}")
+
+        if stats.failed == len(courses):
+            raise NetworkError(
+                "所有课程的 My Grades 都读取失败",
+                "检查网络与登录状态；也可先运行 bb-sync run --headed 刷新登录态",
+            )
+
+    console.log(f"[status] 扫描到 {stats.total} 个作业 / 评分项")
+    return stats
+
+
 __all__ = [
     "SyncOptions",
     "DueOptions",
     "SubmitOptions",
+    "StatusOptions",
+    "collect_status",
     "ensure_root_directory",
     "folder_name",
     "list_courses",

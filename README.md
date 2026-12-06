@@ -24,7 +24,7 @@ Blackboard 上的东西散在「课程内容」「作业」「公告」几个入
 - 全部课程的待办汇总成一份 `due.md`，按「已逾期 → 今天 → 明天 → 未来 7 天 → 之后 → 日期未知 → 已过期事件」排好序。公告里带日期的课堂测验、考试和作业截止时间也一并计入。每条待办都是可勾选的任务列表（`- [ ]`），做完勾上 `- [x]`，下次同步保留完成状态。生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，标记之外你自己加的待办、笔记和完成记录会原样保留。
 - To Do 名称与公告写法对不上时（例如教务把 HW4 的作业容器命名成 `Assignment 5`），条目会渲染成 `Assignment 5（公告称 Homework assignment 4）`，两个来源的名字都保留，不静默二选一。
 
-它不回传作业、不代签到、不抓成绩，也绕不过任何权限。看到的就是你账号里本来能看到的。
+它不回传作业、不代签到；`status` 只读展示你本来就能看到的成绩与提交状态，不会修改站点内容，也绕不过任何权限。
 
 ## 长什么样
 
@@ -213,6 +213,8 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync due --course CSC5010` | 只整理指定课程的待办（`due.md` 也只保留这些课程） |
 | `bb-sync due --root <目录>` | 本次把 `due.md` 写到指定目录（临时覆盖配置里的 `root`） |
 | `bb-sync course list` | 列出账号下的课程 |
+| `bb-sync status` | 只读查询已提交 / 已评分的作业，显示回执时间与文件名 |
+| `bb-sync status --all` | 连未提交 / Upcoming 项一起显示 |
 | `bb-sync submit --url "<作业页地址>" --file <文件>` | 预览作业提交计划（不上传） |
 | `bb-sync submit --url "<作业页地址>" --file <文件> --yes` | 复用已有登录态，把文件提交到该作业 |
 | `bb-sync auth login` / `logout` / `status` | 录入、删除、查看已保存的凭据 |
@@ -223,7 +225,7 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync doctor` | 检查环境是否就绪（`--skip-network` 跳过网络检查） |
 | `bb-sync --help` | 查看完整帮助 |
 
-`--headed` / `--keep-open` 对 `bb-sync due` 同样适用。用 `--course` 时，`due.md` 的生成区只保留所选课程的待办；标记之外的手动内容仍原样保留。
+`--headed` / `--keep-open` 对 `bb-sync due` / `bb-sync status` 同样适用。用 `--course` 时，`due.md` 的生成区只保留所选课程的待办；标记之外的手动内容仍原样保留。
 
 ### 代提交作业
 
@@ -238,6 +240,18 @@ bb-sync submit --url "<同上>" --file submission.zip --yes
 ```
 
 也可以不给整条 URL，直接用内部 ID：`--course _18482_1 --content _691169_1`。`--file` 可重复，一次挂多个附件；提交后以站点回执为准，没等到回执会报错提示你到页面确认，不会假装成功。
+
+### 查询提交状态
+
+`status` 读取 My Grades 和作业的 Review Submission History，只做只读访问：
+
+```shell
+bb-sync status --course CSC5010
+bb-sync status --course CSC5010 --all
+bb-sync --json status --course CSC5010
+```
+
+默认只列已提交、已评分和评分中的项目；`--all` 连未提交项一起显示。输出里的「回执」来自 Blackboard 的提交历史，「文件」是该次提交的文件名。像 `Project 4` 显示「评分中」但仍有回执，说明提交已经收到，当前只是评分状态。
 
 ## 遇到问题
 
