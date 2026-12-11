@@ -1,11 +1,11 @@
 ---
 name: bb-sync
-description: 用于通过 bb-sync CLI 操作港中深 Blackboard（bb.cuhk.edu.cn）：同步课程文件、整理公告与待办、查询作业提交状态、预览或提交带附件的作业。用户提到 bb-sync、Blackboard、课程同步、due.md、提交作业或 CSC 课程任务时使用。
+description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态、预览或提交带附件的作业，以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、课程同步、due.md、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
 ---
 
 # bb-sync
 
-用 `bb-sync` 处理 `bb.cuhk.edu.cn` 的课程任务。它复用本机已保存的 ADFS 凭据和隔离的 Chrome/Edge profile；不要把密码、cookie 或课程文件内容输出到聊天或日志。
+用 `bb-sync` 处理 `bb.cuhk.edu.cn` 的课程任务和 `octe.cuhk.edu.cn` 的评教。它复用本机已保存的 ADFS 凭据和隔离的 Chrome/Edge profile；不要把密码、cookie 或课程文件内容输出到聊天或日志。
 
 ## 先确认
 
@@ -100,6 +100,24 @@ bb-sync submit --url "<同上>" --file report.pdf --file code.zip --yes
 ```
 
 也可以用 `--course _18482_1 --content _691169_1` 代替整条 URL。可选 `--comment "备注"`。命令只有在站点返回回执后才输出 `submitted: true`；等不到回执会报错，不要把它当成成功。
+
+### 完成 OCTE 评教
+
+`cte` 复用同一个浏览器 profile（OCTE 与 Blackboard 共用 ADFS SSO），把所有待评教问卷提交掉；
+满意度题 `q1-q18` 默认全选 `6`，背景题有内置默认值。**先预览，再让用户确认**：
+
+```shell
+bb-sync cte --dry-run
+bb-sync cte --dry-run --course MDS5122
+bb-sync cte
+```
+
+需要改背景题时传同名参数（`--school` / `--level` / `--year` / `--course-type` / `--gender` /
+`--language` / `--attendance` / `--hours` / `--grade`），满意度档位用 `--satisfaction 5`。
+提交后用 `bb-sync --json cte --dry-run` 复查，`pending` 应为 `0`。
+
+注意：`cte` 直接走 `/admin-api/cte/**` 接口，评教页面本身有反调试拦截，不要退回去用浏览器点页面；
+提交不可撤回，多教师小班课（问卷含 `composite_list`）会先取 SIS 教师名单再逐人填。
 
 ## 故障排查
 
