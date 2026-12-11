@@ -46,3 +46,6 @@ jobs:
       # 前置条件：PyPI 上已为该仓库配置 pending publisher（见 README / 发布说明）。
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # sigstore Rekor 故障期间临时关闭；恢复后删除 with 块
+          attestations: false
