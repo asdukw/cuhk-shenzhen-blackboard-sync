@@ -23,6 +23,7 @@ bb-sync --json <命令> ...
 - `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
 - `status` 是只读查询，不会提交或修改成绩。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
+- `cte` 会直接提交评教问卷，提交后不能撤回；先跑 `--dry-run` 让用户核对背景题与满意度取值。
 - 已有提交记录时 `submit` 会停止，不要绕过或重复提交；先让用户确认是否允许在网页上手动重交。
 - 不要主动运行 `auth logout`、`browser stop` 或删除课程目录，除非用户明确要求。
 - 不要让用户把密码贴进聊天；需要登录时让用户在终端运行 `bb-sync auth login`。
@@ -38,6 +39,7 @@ bb-sync --json <命令> ...
 | 生成待办 | `bb-sync due --course CSC5010` |
 | 列出课程 | `bb-sync course list` |
 | 查询提交状态 | `bb-sync --json status --course CSC5010` |
+| 一键完成评教 | `bb-sync cte`（先 `--dry-run` 预览作答） |
 | 包含未提交项 | `bb-sync status --course CSC5010 --all` |
 | 预览提交 | `bb-sync submit --url "<作业页>" --file report.pdf` |
 | 真正提交 | `bb-sync submit --url "<作业页>" --file report.pdf --yes` |

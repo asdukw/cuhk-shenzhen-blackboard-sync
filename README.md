@@ -12,7 +12,8 @@
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey)](#安装)
 
-> **适用边界**：只适配香港中文大学（深圳）的 `bb.cuhk.edu.cn` 和它的 ADFS SSO 登录流程。
+> **适用边界**：只适配香港中文大学（深圳）的 `bb.cuhk.edu.cn`（课程同步）与
+> `octe.cuhk.edu.cn`（OCTE 评教），两者共用 ADFS SSO 登录流程。
 > 其他学校、其他 Blackboard 站点请勿安装。支持 Windows 10/11（PowerShell）与 macOS（Intel / Apple Silicon，zsh / bash）。
 
 ## 它解决什么问题
@@ -218,6 +219,9 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync course list` | 列出账号下的课程 |
 | `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业，显示回执时间与文件名 |
 | `bb-sync status --all` | 连未提交 / Upcoming 项一起显示 |
+| `bb-sync cte` | 一键完成 OCTE 待评教问卷（满意度题全选最高档，背景题用默认值） |
+| `bb-sync cte --dry-run` | 只预览每门课的作答，不提交 |
+| `bb-sync cte --course MDS5122` | 只提交指定课程（可重复） |
 | `bb-sync skill install` | 安装随包的 agent skill 到 `~/.agents/skills/bb-sync` |
 | `bb-sync skill status` | 查看已安装技能是否最新 |
 | `bb-sync skill update` | bb-sync 升级后更新已安装技能 |
