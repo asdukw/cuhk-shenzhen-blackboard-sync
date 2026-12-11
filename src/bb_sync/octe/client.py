@@ -71,9 +71,9 @@ class CteClient:
     ) -> Any:
         if self._token is None:
             self._token = self._read_token()
-        query = dict(_AJAX)
+        query: dict[str, str | float | bool] = dict(_AJAX)
         if params:
-            query.update({k: v for k, v in params.items() if v is not None})
+            query.update({k: str(v) for k, v in params.items() if v is not None})
         resp = self._page.request.fetch(
             f"{CTE_BASE}/admin-api{path}",
             method=method,
