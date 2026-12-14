@@ -97,6 +97,7 @@ class SubmitOptions:
     files: list[Path]
     console: Console
     comment: str = ""
+    resubmit: bool = False
     headed: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
@@ -593,6 +594,7 @@ def submit_assignment(options: SubmitOptions) -> submitter.SubmitResult:
             options.files,
             console,
             comment=options.comment,
+            resubmit=options.resubmit,
         )
 
     console.line(

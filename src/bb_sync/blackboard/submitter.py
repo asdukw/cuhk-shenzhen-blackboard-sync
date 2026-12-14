@@ -49,6 +49,16 @@ _SUBMIT_SELECTORS = (
     "button:has-text('提交')",
 )
 
+#: 已有提交页上的「Start New」按钮
+_START_NEW_SELECTORS = (
+    "input[name='bottom_Start New']",
+    "input[value='Start New']",
+    "button:has-text('Start New')",
+)
+
+#: 首次访问站点时可能出现的隐私 / 条款遮罩确认按钮
+_TERMS_OK_SELECTOR = "#agree_button"
+
 #: 备注输入框
 _COMMENT_SELECTORS = (
     "#commentsText",
@@ -111,11 +121,13 @@ class SubmitResult:
     files: list[Path]
     page_url: str
     message: str = ""
+    resubmit: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
             **self.target.as_dict(),
             "files": [str(p) for p in self.files],
+            "resubmit": self.resubmit,
             "submitted": True,
             "page_url": self.page_url,
             "message": self.message,
@@ -203,6 +215,49 @@ def existing_submission(page: Page) -> str | None:
 
     match = re.search(r"\d{1,2}/\d{1,2}/\d{2,4}\s+\d{1,2}:\d{2}\s*(?:AM|PM)?", text, re.I)
     return match.group(0) if match else "（页面未显示时间）"
+
+
+def _accept_terms_if_needed(page: Page) -> bool:
+    """关闭首次访问时可能挡住表单的隐私 / 条款遮罩。"""
+    with contextlib.suppress(Exception):
+        button = page.locator(_TERMS_OK_SELECTOR).first
+        if button.count() and button.is_visible():
+            button.click()
+            page.wait_for_timeout(300)
+            return True
+    return False
+
+
+def _start_new_attempt(page: Page, console: Console) -> None:
+    """在已有提交的回执页点击 Start New，并确认已进入新的上传表单。"""
+    selector = _first_present(page, _START_NEW_SELECTORS)
+    if selector is None:
+        raise BbSyncError(
+            "已有提交，但页面上找不到 Start New 按钮",
+            "可能该作业不允许追加提交，或站点布局已改版；可加 --headed 打开页面确认",
+        )
+
+    console.step("[submit] 已有提交，点击 Start New 创建追加提交")
+    try:
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+            page.click(selector)
+    except PWTimeout:
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+
+    page.wait_for_timeout(800)
+    _accept_terms_if_needed(page)
+    try:
+        page.wait_for_selector(_FILE_INPUT, state="attached", timeout=15000)
+    except PWTimeout as exc:
+        raise BbSyncError(
+            "点击 Start New 后没有进入新的上传表单",
+            "可能该作业不允许追加提交；可加 --headed 打开页面确认",
+        ) from exc
+    if existing_submission(page) is not None:
+        raise BbSyncError(
+            "点击 Start New 后仍停留在提交历史页，本次没有上传",
+            "可能该作业不允许追加提交；可加 --headed 打开页面确认",
+        )
 
 
 def _attach_files(page: Page, files: list[Path]) -> None:
@@ -293,11 +348,13 @@ def submit_assignment(
     console: Console,
     *,
     comment: str = "",
+    resubmit: bool = False,
 ) -> SubmitResult:
     """在已登录的页面上完成一次作业提交。"""
     console.step(f"[submit] 打开作业页 {target.upload_url}")
     page.goto(target.upload_url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(1500)
+    _accept_terms_if_needed(page)
 
     if "adfs" in page.url.lower() or "/webapps/login" in page.url.lower():
         raise BbSyncError(
@@ -306,11 +363,13 @@ def submit_assignment(
         )
 
     if (when := existing_submission(page)) is not None:
-        raise BbSyncError(
-            f"该作业已有提交记录（{when}），本次没有重复提交",
-            "先去 Blackboard 页面确认那份提交是不是你要的；"
-            "如果确实要换文件，请在该页面确认作业是否允许多次提交后再操作",
-        )
+        if not resubmit:
+            raise BbSyncError(
+                f"该作业已有提交记录（{when}），本次没有追加提交",
+                "确认该作业允许追加提交后，重新运行并加 --resubmit；真正追加时仍需同时加 --yes",
+            )
+        console.log(f"[submit] 检测到已有提交（{when}），将保留旧记录并创建新 attempt")
+        _start_new_attempt(page, console)
 
     console.step(f"[submit] 挂载 {len(files)} 个文件")
     _attach_files(page, files)
@@ -321,7 +380,13 @@ def submit_assignment(
     _click_submit(page)
     message = _wait_confirmation(page, console)
 
-    return SubmitResult(target=target, files=files, page_url=page.url, message=message)
+    return SubmitResult(
+        target=target,
+        files=files,
+        page_url=page.url,
+        message=message,
+        resubmit=resubmit,
+    )
 
 
 __all__ = [

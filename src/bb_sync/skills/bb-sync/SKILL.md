@@ -24,7 +24,7 @@ bb-sync --json <命令> ...
 - `status` 是只读查询，不会提交或修改成绩。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
 - `cte` 会直接提交评教问卷，提交后不能撤回；先跑 `--dry-run` 让用户核对背景题与满意度取值。
-- 已有提交记录时 `submit` 会停止，不要绕过或重复提交；先让用户确认是否允许在网页上手动重交。
+- 已有提交记录时 `submit` 默认会停止。只有用户明确确认“追加提交 / 重交”后才允许使用 `--resubmit`；仍须先预览，再由用户确认 `--yes`，不要擅自重交。
 - 不要主动运行 `auth logout`、`browser stop` 或删除课程目录，除非用户明确要求。
 - 不要让用户把密码贴进聊天；需要登录时让用户在终端运行 `bb-sync auth login`。
 
@@ -43,6 +43,8 @@ bb-sync --json <命令> ...
 | 包含未提交项 | `bb-sync status --course CSC5010 --all` |
 | 预览提交 | `bb-sync submit --url "<作业页>" --file report.pdf` |
 | 真正提交 | `bb-sync submit --url "<作业页>" --file report.pdf --yes` |
+| 预览追加提交 | `bb-sync submit --url "<作业页>" --file revised.pdf --resubmit` |
+| 真正追加提交 | `bb-sync submit --url "<作业页>" --file revised.pdf --resubmit --yes` |
 | 查看登录状态 | `bb-sync auth status` |
 | 录入 / 更新凭据 | `bb-sync auth login` |
 | 环境体检 | `bb-sync doctor` |
@@ -100,6 +102,8 @@ bb-sync submit --url "<同上>" --file report.pdf --file code.zip --yes
 ```
 
 也可以用 `--course _18482_1 --content _691169_1` 代替整条 URL。可选 `--comment "备注"`。命令只有在站点返回回执后才输出 `submitted: true`；等不到回执会报错，不要把它当成成功。
+
+已有提交时，默认不要重复提交。用户明确确认要重交且作业允许追加后，先加 `--resubmit` 预览，再在确认目标与附件无误后运行 `--resubmit --yes`。该流程会在回执页点击 `Start New` 创建新 attempt，并保留旧 attempt；它不是覆盖或删除历史提交。
 
 ### 完成 OCTE 评教
 

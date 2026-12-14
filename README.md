@@ -227,6 +227,7 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync skill update` | bb-sync 升级后更新已安装技能 |
 | `bb-sync submit --url "<作业页地址>" --file <文件>` | 预览作业提交计划（不上传） |
 | `bb-sync submit --url "<作业页地址>" --file <文件> --yes` | 复用已有登录态，把文件提交到该作业 |
+| `bb-sync submit --url "<作业页地址>" --file <文件> --resubmit --yes` | 已有提交时点击 Start New 追加一次提交，保留旧 attempt |
 | `bb-sync auth login` / `logout` / `status` | 录入、删除、查看已保存的凭据 |
 | `bb-sync config show` | 显示配置文件内容 |
 | `bb-sync config set <键> <值>` | 修改配置；另有 `get` / `unset` / `edit` / `path` / `init` |
@@ -250,6 +251,15 @@ bb-sync submit --url "<同上>" --file submission.zip --yes
 ```
 
 也可以不给整条 URL，直接用内部 ID：`--course _18482_1 --content _691169_1`。`--file` 可重复，一次挂多个附件；提交后以站点回执为准，没等到回执会报错提示你到页面确认，不会假装成功。
+
+已有提交记录时，普通 `submit` 会停止，不会重复提交。确认该作业允许追加提交后，先加 `--resubmit` 预览追加计划，核对目标、附件和“追加提交”模式无误后，再加 `--resubmit --yes`：
+
+```shell
+bb-sync submit --url "<同上>" --file revised.pdf --resubmit
+bb-sync submit --url "<同上>" --file revised.pdf --resubmit --yes
+```
+
+`--resubmit` 会在提交历史页点击 `Start New`，确认进入新的 attempt 上传表单后再提交；此前 attempt 仍保留在 Blackboard 历史中。作业尚未提交过时，直接按首次提交流程处理。
 
 ### 查询提交状态
 

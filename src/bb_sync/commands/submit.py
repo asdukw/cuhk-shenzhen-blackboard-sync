@@ -24,6 +24,7 @@ HELP = """把本地文件提交到 Blackboard 作业页（复用 bb-sync 的浏�
   bb-sync submit --url "<作业页地址>" --file submission.zip
   bb-sync submit --url "<作业页地址>" --file submission.zip --yes
   bb-sync submit --course _18482_1 --content _691169_1 --file report.pdf --file code.zip --yes
+  bb-sync submit --url "<作业页地址>" --file submission.zip --resubmit --yes
   bb-sync submit --url "<作业页地址>" --file submission.zip --yes --headed
 """
 
@@ -67,6 +68,11 @@ def submit(
     course: str = typer.Option(None, "--course", help="课程 ID，如 _18482_1"),
     content: str = typer.Option(None, "--content", help="作业内容 ID，如 _691169_1"),
     comment: str = typer.Option("", "--comment", help="提交备注（可选）"),
+    resubmit: bool = typer.Option(
+        False,
+        "--resubmit",
+        help="已有提交时点击 Start New 追加一次提交；仍需 --yes 才会真正提交",
+    ),
     yes: bool = typer.Option(False, "--yes", help="确认提交；不加只打印计划"),
     headed: bool = typer.Option(False, "--headed", help="有头模式（观察提交过程 / 处理 MFA）"),
     keep_open: bool = typer.Option(
@@ -82,6 +88,8 @@ def submit(
 
     console.rule("提交计划")
     console.line(("[提交目标] ", STYLE_ACCENT), (target.upload_url, STYLE_MUTED))
+    mode = "追加提交（已有提交时点击 Start New）" if resubmit else "普通提交（已有提交会停止）"
+    console.line(("[提交方式] ", STYLE_ACCENT), (mode, STYLE_TEXT))
     for path in files:
         console.line(
             ("[文件] ", STYLE_ACCENT),
@@ -94,6 +102,7 @@ def submit(
             {
                 **target.as_dict(),
                 "files": [str(p) for p in files],
+                "resubmit": resubmit,
                 "submitted": False,
             }
         )
@@ -104,6 +113,7 @@ def submit(
         files=files,
         console=console,
         comment=comment,
+        resubmit=resubmit,
         headed=headed,
         keep_open=keep_open,
     )

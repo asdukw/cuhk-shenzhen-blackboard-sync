@@ -2,6 +2,15 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- **`bb-sync submit --resubmit`：通过 Start New 追加提交**：已有提交记录时，显式加
+  `--resubmit` 会在 Blackboard 回执页点击 `Start New`，确认进入新的 attempt 表单后再上传，
+  旧 attempt 仍保留在提交历史中。默认仍只预览且拒绝重复提交；真正追加仍需 `--yes`，
+  未提交过的作业则按首次提交流程处理。
+
 ## [2.7.1] — 2026-12-11
 
 ### 文档

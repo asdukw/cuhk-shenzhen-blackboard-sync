@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from bb_sync.blackboard import submitter
-from bb_sync.core.errors import UsageError
+from bb_sync.core.errors import BbSyncError, UsageError
 
 UPLOAD_URL = (
     "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment"
@@ -87,6 +87,183 @@ def test_existing_submission_none_on_upload_page() -> None:
     assert submitter.existing_submission(page) is None  # type: ignore[arg-type]
 
 
+def test_accept_terms_clicks_visible_agree_button() -> None:
+    class _Button:
+        clicked = False
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            return True
+
+        def click(self) -> None:
+            self.clicked = True
+
+    class _Locator:
+        def __init__(self, button: _Button) -> None:
+            self.first = button
+
+    class _Page:
+        def __init__(self) -> None:
+            self.button = _Button()
+            self.selector = ""
+
+        def locator(self, selector: str) -> _Locator:
+            self.selector = selector
+            return _Locator(self.button)
+
+        def wait_for_timeout(self, _milliseconds: int) -> None:
+            pass
+
+    page = _Page()
+    assert submitter._accept_terms_if_needed(page) is True  # type: ignore[arg-type]
+    assert page.selector == "#agree_button"
+    assert page.button.clicked is True
+
+
+class _FakeNavigation:
+    def __enter__(self) -> _FakeNavigation:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+
+class _StartNewPage:
+    def __init__(self) -> None:
+        self.events: list[tuple[object, ...]] = []
+
+    def expect_navigation(self, **kwargs: object) -> _FakeNavigation:
+        self.events.append(("expect", kwargs.get("wait_until")))
+        return _FakeNavigation()
+
+    def click(self, selector: str) -> None:
+        self.events.append(("click", selector))
+
+    def wait_for_timeout(self, milliseconds: int) -> None:
+        self.events.append(("wait", milliseconds))
+
+    def wait_for_selector(self, selector: str, **kwargs: object) -> None:
+        self.events.append(("selector", selector, kwargs.get("state")))
+
+
+def test_start_new_attempt_clicks_start_new_and_confirms_form(monkeypatch) -> None:
+    from bb_sync.core.output import Console
+
+    page = _StartNewPage()
+    monkeypatch.setattr(
+        submitter,
+        "_first_present",
+        lambda _page, _selectors: submitter._START_NEW_SELECTORS[0],
+    )
+    monkeypatch.setattr(
+        submitter,
+        "_accept_terms_if_needed",
+        lambda _page: page.events.append(("terms",)) or True,
+    )
+    monkeypatch.setattr(submitter, "existing_submission", lambda _page: None)
+
+    submitter._start_new_attempt(page, Console(quiet=True))  # type: ignore[arg-type]
+
+    click_at = page.events.index(("click", submitter._START_NEW_SELECTORS[0]))
+    terms_at = page.events.index(("terms",))
+    selector_at = page.events.index(("selector", "input[type='file']", "attached"))
+    assert click_at < terms_at < selector_at
+
+
+def test_start_new_attempt_rejects_missing_button(monkeypatch) -> None:
+    from bb_sync.core.output import Console
+
+    monkeypatch.setattr(submitter, "_first_present", lambda _page, _selectors: None)
+    with pytest.raises(BbSyncError, match="Start New"):
+        submitter._start_new_attempt(object(), Console(quiet=True))  # type: ignore[arg-type]
+
+
+def test_start_new_attempt_rejects_still_on_history(monkeypatch) -> None:
+    from bb_sync.core.output import Console
+
+    page = _StartNewPage()
+    monkeypatch.setattr(
+        submitter,
+        "_first_present",
+        lambda _page, _selectors: submitter._START_NEW_SELECTORS[0],
+    )
+    monkeypatch.setattr(submitter, "_accept_terms_if_needed", lambda _page: False)
+    monkeypatch.setattr(submitter, "existing_submission", lambda _page: "12/6/26 9:10 PM")
+
+    with pytest.raises(BbSyncError, match="仍停留在提交历史"):
+        submitter._start_new_attempt(page, Console(quiet=True))  # type: ignore[arg-type]
+
+
+class _FlowPage:
+    def __init__(self) -> None:
+        self.url = UPLOAD_URL
+        self.events: list[tuple[object, ...]] = []
+
+    def goto(self, url: str, **kwargs: object) -> None:
+        self.events.append(("goto", url, kwargs.get("wait_until")))
+
+    def wait_for_timeout(self, milliseconds: int) -> None:
+        self.events.append(("wait", milliseconds))
+
+
+def test_submit_existing_is_refused_without_resubmit(monkeypatch, tmp_path: Path) -> None:
+    from bb_sync.core.output import Console
+
+    page = _FlowPage()
+    upload = tmp_path / "revised.pdf"
+    upload.write_bytes(b"%PDF")
+    monkeypatch.setattr(submitter, "_accept_terms_if_needed", lambda _page: False)
+    monkeypatch.setattr(submitter, "existing_submission", lambda _page: "12/6/26 9:10 PM")
+    monkeypatch.setattr(
+        submitter,
+        "_start_new_attempt",
+        lambda *_args: pytest.fail("未加 --resubmit 时不应点击 Start New"),
+    )
+
+    with pytest.raises(BbSyncError) as excinfo:
+        submitter.submit_assignment(
+            page,  # type: ignore[arg-type]
+            submitter.build_target("_18482_1", "_691169_1"),
+            [upload],
+            Console(quiet=True),
+        )
+
+    assert "--resubmit" in (excinfo.value.hint or "")
+
+
+def test_submit_resubmit_uses_start_new_then_uploads(monkeypatch, tmp_path: Path) -> None:
+    from bb_sync.core.output import Console
+
+    page = _FlowPage()
+    upload = tmp_path / "revised.pdf"
+    upload.write_bytes(b"%PDF")
+    monkeypatch.setattr(submitter, "_accept_terms_if_needed", lambda _page: False)
+    monkeypatch.setattr(submitter, "existing_submission", lambda _page: "12/6/26 9:10 PM")
+    monkeypatch.setattr(
+        submitter, "_start_new_attempt", lambda _page, _console: page.events.append(("start-new",))
+    )
+    monkeypatch.setattr(
+        submitter, "_attach_files", lambda _page, _files: page.events.append(("attach",))
+    )
+    monkeypatch.setattr(submitter, "_fill_comment", lambda *_args: None)
+    monkeypatch.setattr(submitter, "_click_submit", lambda _page: page.events.append(("submit",)))
+    monkeypatch.setattr(submitter, "_wait_confirmation", lambda *_args: "Submission receipt")
+
+    result = submitter.submit_assignment(
+        page,  # type: ignore[arg-type]
+        submitter.build_target("_18482_1", "_691169_1"),
+        [upload],
+        Console(quiet=True),
+        resubmit=True,
+    )
+
+    flow = [event[0] for event in page.events if event[0] in {"start-new", "attach", "submit"}]
+    assert flow == ["start-new", "attach", "submit"]
+    assert result.resubmit is True
+
+
 def test_submit_preview_does_not_touch_service(cli, tmp_path: Path, monkeypatch) -> None:
     """不加 --yes 时只打印计划，绝不能调用提交服务。"""
     from bb_sync.core import service
@@ -103,6 +280,29 @@ def test_submit_preview_does_not_touch_service(cli, tmp_path: Path, monkeypatch)
     assert result.exit_code == 0
     assert "proj4.zip" in result.stderr
     assert "--yes" in result.stderr
+    assert "普通提交" in result.stderr
+
+
+def test_submit_resubmit_preview_emits_flag_without_service(
+    cli, tmp_path: Path, monkeypatch
+) -> None:
+    from bb_sync.core import service
+
+    upload = tmp_path / "proj4.zip"
+    upload.write_bytes(b"PK\x03\x04demo")
+    monkeypatch.setattr(
+        service,
+        "submit_assignment",
+        lambda _options: pytest.fail("预览模式不应调用提交服务"),
+    )
+
+    result = cli(["--json", "submit", "--url", UPLOAD_URL, "--file", str(upload), "--resubmit"])
+
+    assert result.exit_code == 0
+    payload = result.json()
+    assert payload["submitted"] is False
+    assert payload["resubmit"] is True
+    assert "Start New" in result.stderr
 
 
 def test_submit_yes_calls_service_and_emits_json(cli, tmp_path: Path, monkeypatch) -> None:
@@ -135,6 +335,111 @@ def test_submit_yes_calls_service_and_emits_json(cli, tmp_path: Path, monkeypatc
     options = captured["options"]
     assert options.target == target
     assert options.comment == "hi"
+    assert options.resubmit is False
+
+
+def test_submit_resubmit_yes_passes_option_and_emits_json(cli, tmp_path: Path, monkeypatch) -> None:
+    from bb_sync.core import service
+
+    upload = tmp_path / "proj4.zip"
+    upload.write_bytes(b"PK\x03\x04demo")
+    captured: dict[str, service.SubmitOptions] = {}
+
+    def _fake(options: service.SubmitOptions) -> submitter.SubmitResult:
+        captured["options"] = options
+        return submitter.SubmitResult(
+            target=options.target,
+            files=options.files,
+            page_url="https://bb.cuhk.edu.cn/reviewSubmission",
+            message="Submission receipt",
+            resubmit=options.resubmit,
+        )
+
+    monkeypatch.setattr(service, "submit_assignment", _fake)
+    result = cli(
+        [
+            "--json",
+            "submit",
+            "--url",
+            UPLOAD_URL,
+            "--file",
+            str(upload),
+            "--resubmit",
+            "--yes",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.json()["resubmit"] is True
+    assert captured["options"].resubmit is True
+
+
+def test_service_submit_forwards_resubmit(monkeypatch, tmp_path: Path) -> None:
+    from bb_sync.core import service
+    from bb_sync.core.output import Console
+
+    upload = tmp_path / "proj4.zip"
+    upload.write_bytes(b"PK\x03\x04demo")
+    captured: dict[str, bool] = {}
+
+    class _NullContext:
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    target = submitter.build_target("_18482_1", "_691169_1")
+    monkeypatch.setattr(
+        service.launcher,
+        "browser_session",
+        lambda *_args, **_kwargs: _NullContext(),
+    )
+    monkeypatch.setattr(service, "sync_playwright", lambda: _NullContext())
+    monkeypatch.setattr(
+        service.launcher,
+        "connect",
+        lambda *_args, **_kwargs: (object(), object(), object()),
+    )
+    monkeypatch.setattr(service, "ensure_login", lambda *_args, **_kwargs: None)
+
+    def _fake_submit(
+        page: object,
+        got_target: submitter.AssignmentTarget,
+        files: list[Path],
+        console: object,
+        *,
+        comment: str = "",
+        resubmit: bool = False,
+    ) -> submitter.SubmitResult:
+        captured["resubmit"] = resubmit
+        return submitter.SubmitResult(
+            target=got_target,
+            files=files,
+            page_url=target.upload_url,
+            message="receipt",
+            resubmit=resubmit,
+        )
+
+    monkeypatch.setattr(service.submitter, "submit_assignment", _fake_submit)
+    result = service.submit_assignment(
+        service.SubmitOptions(
+            target=target,
+            files=[upload],
+            console=Console(quiet=True),
+            resubmit=True,
+        )
+    )
+
+    assert captured == {"resubmit": True}
+    assert result.resubmit is True
+
+
+def test_submit_help_documents_resubmit(cli) -> None:
+    result = cli(["submit", "--help"])
+    assert result.exit_code == 0
+    assert "--resubmit" in result.stdout
+    assert "Start New" in result.stdout
 
 
 def test_submit_requires_target(cli, tmp_path: Path) -> None:
