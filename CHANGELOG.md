@@ -4,21 +4,35 @@
 
 ## [未发布]
 
+暂无。
+
+## [2.8.0] — 2026-12-17
+
 ### 新增
 
-- **`bb-sync sis cart` / `sis add` / `sis remove`：操作 SIS 购物车**：复用同一 VPN +
-  ADFS 登录态读取 Shopping Cart，按 Class Nbr 把教学班加入或移出购物车。`add` 只写购物车，
-  不会点最终的 Enroll；`remove` 只影响购物车，不动已正式选上的课。SIS 的拒绝原因
-  （课号不属于当前学期、选课已截止等）会原样作为 `message` 返回，不当作成功。
-- **`bb-sync sis course`：只读查询 SIS 课程信息**：使用系统钥匙串中的学号和密码
-  登录 `vpn.cuhk.edu.cn`，经 ADFS 进入 `sis.cuhk.edu.cn` 的 Class Search，按学期和
-  career 查询课程的教学班、教师、时间地点、容量、学分、Grading basis、简介、教材与
-  选课限制。`--term` 支持 `current`、`next` 或 `2026-27-2` 这类简写；命令只读，不会
-  选课、退课或修改 SIS 数据。
+- **`bb-sync sis`：经学校 VPN 查询 SIS 课程与购物车**：使用系统钥匙串中的学号和密码
+  登录 `vpn.cuhk.edu.cn`，经 ADFS 进入 `sis.cuhk.edu.cn`。`sis course` 按学期和 career
+  查询教学班、教师、时间地点、容量、学分、Grading basis、简介、教材与选课限制；
+  `sis cart` 读取 Shopping Cart，`sis add` / `sis remove` 按 Class Nbr 加入或移出购物车。
+  `--term` 支持 `current`、`next` 或 `2026-27-2` 这类简写。`add` 只写购物车，不点最终的
+  Enroll；`remove` 只影响购物车，不动已正式选上的课。SIS 的拒绝原因会原样作为
+  `message` 返回，不当作成功。
 - **`bb-sync submit --resubmit`：通过 Start New 追加提交**：已有提交记录时，显式加
   `--resubmit` 会在 Blackboard 回执页点击 `Start New`，确认进入新的 attempt 表单后再上传，
   旧 attempt 仍保留在提交历史中。默认仍只预览且拒绝重复提交；真正追加仍需 `--yes`，
   未提交过的作业则按首次提交流程处理。
+
+### 修复
+
+- **SIS 购物车操作不再被 VPN 占位页吞掉**：PeopleSoft 页面 `form.action` 里的 VPN 重写
+  token 常常是过期的一份，直接点按钮会落到空白占位页。改为用当前帧 URL 提交同一份表单
+  数据，能拿到正常响应。
+
+### 改进
+
+- **购物车被拒时给出可操作提示**：SIS 拒绝加入购物车时，除保留英文原文（`message`）外，
+  新增 `hint` 说明购物车当前学期、该学期选课窗口（从 Enrollment Dates 实时读取）和下一步
+  怎么做；命令以退出码 1 结束、stdout 保持为空，便于脚本判断。
 
 ## [2.7.1] — 2026-12-11
 
