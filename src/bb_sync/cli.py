@@ -43,6 +43,7 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "config": ("config", "查看 / 修改配置（如默认下载目录）"),
     "auth": ("auth", "凭据管理：登录录入 / 退出 / 查看状态"),
     "course": ("course", "课程操作（列出可同步的课程）"),
+    "sis": ("sis", "只读查询 SIS 课程信息（经学校 VPN）"),
     "submit": ("submit", "代提交作业（支持 Start New 追加提交）"),
     "status": ("status", "只读查询作业提交状态与成绩"),
     "cte": ("cte", "一键完成 OCTE 课程评教"),

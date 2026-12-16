@@ -6,10 +6,12 @@
 
 ## 项目速览
 
-- Blackboard 课程资源同步 CLI：登录港中深 `bb.cuhk.edu.cn`（ADFS SSO），把课件 / 作业 / 指导
-  增量下载到课程目录，公告存 `announcements.md`，全部待办汇总到 `due.md`。
-- **只适配** 港中深自有站点（`bb.cuhk.edu.cn` 的课程同步、`octe.cuhk.edu.cn` 的
-  OCTE 评教）及其 ADFS SSO 登录流程；不要为其他站点引入通用化假设。
+- 港中深课程工具 CLI：登录 `bb.cuhk.edu.cn`（ADFS SSO）同步课程资源，经
+  `vpn.cuhk.edu.cn` 只读查询 `sis.cuhk.edu.cn` 的课程信息，以及完成 `octe.cuhk.edu.cn`
+  的 OCTE 评教。
+- **只适配** 港中深自有站点：`bb.cuhk.edu.cn`（课程同步）、`vpn.cuhk.edu.cn` +
+  `sis.cuhk.edu.cn`（SIS 课程查询，VPN 登录后走 ADFS SSO）、`octe.cuhk.edu.cn`（OCTE 评教）；
+  不要为其他站点引入通用化假设。
 - 目标平台 Windows 10/11（PowerShell）与 macOS（Intel / Apple Silicon，zsh / bash）；
   Python ≥3.11，技术栈 Typer + Click、pydantic v2、PyYAML、rich、keyring、Playwright。
 - 代码注释、docstring、提交信息、文档一律中文；命令与路径示例同时覆盖 PowerShell 与 zsh / bash。

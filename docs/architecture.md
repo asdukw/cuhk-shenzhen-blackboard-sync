@@ -11,12 +11,13 @@
 | `src/bb_sync/context.py` | 全局 Context（`--json` / `--quiet` / `--verbose` / `--config`），惰性导入 |
 | `src/bb_sync/paths.py` | `BB_SYNC_HOME`（默认 `~/.bb-sync`）与配置文件查找 |
 | `src/bb_sync/creds.py` | keyring 凭据读写 |
-| `src/bb_sync/commands/` | 子命令，一个命令一个模块：run / due / doctor / config / auth / course / submit / status / skill / browser |
+| `src/bb_sync/commands/` | 子命令，一个命令一个模块：run / due / doctor / config / auth / course / sis / submit / status / skill / browser |
 | `src/bb_sync/core/` | config（分层加载）、config_store（行级 YAML 编辑）、service（同步编排）、due（待办生成）、status（提交状态纯解析）、skill（随包技能安装 / 更新）、doctor、output（Console 与语义色板）、errors（退出码）、help（help 样式）、update（版本检查） |
 | `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（列表 / 内容抓取）、downloader、submitter（作业代提交）、status（提交状态 / 回执只读查询）、models |
+| `src/bb_sync/sis/` | SIS 课程查询：VPN + ADFS 登录、Class Search / Class Detail 只读抓取、结果模型与纯解析 |
 | `src/bb_sync/skills/` | 随 wheel 分发的 agent skill；`bb-sync skill install` 复制到用户技能目录 |
 | `src/bb_sync/browser/launcher.py` | 本机浏览器探测 / 分离启动 / CDP 接入、持久 profile |
-| `tests/` | 全部离线：`test_units.py`（纯逻辑）、`test_cli_e2e.py`（进程内 CLI 契约）、`test_update_e2e.py`（更新提示通道） |
+| `tests/` | 全部离线：`test_units.py`（纯逻辑）、`test_cli_e2e.py`（进程内 CLI 契约）、`test_sis.py`（SIS 解析与 CLI）、`test_update_e2e.py`（更新提示通道） |
 | `scripts/debug_*.py` | 手工调试脚本，会真实登录 / 访问站点；不属于测试，不要在 CI 或非必要时运行 |
 | `docs/` | 用户与开发者文档：`config.md`、`scripting.md`、`architecture.md`（本文）、`testing.md` |
 
@@ -71,6 +72,8 @@
 - **跑完自动关**：默认命令结束（成功或失败）就关掉浏览器，不留后台进程。
   `browser_session` 的 finally 负责收尾，`--keep-open` 才保留实例供手动过 MFA
   或连续多次运行——不要在命令里留下没人管的浏览器。
+- **只读的 SIS 查询**：`sis course` 复用同一隔离 profile 登录 VPN 与 SIS，只读取
+  Class Search / Class Detail，不进入选课购物车，也不提交或修改任何 SIS 数据。
 - **分离**：进程独立于 CLI 存活（Windows 用 `CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP`，
   POSIX 用 `start_new_session`），命令跑到一半终端被关掉也不会把它带走，
   `--keep-open` 保留下来的实例下次运行直接复用。

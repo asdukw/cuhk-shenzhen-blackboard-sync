@@ -26,9 +26,12 @@ Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
   异常与退出码映射等。
 - `tests/test_cli_e2e.py`：把完整命令链跑在进程内，覆盖命令行契约、退出码、stdout / stderr
   分流、配置读写、冷启动与 help 样式。
+- `tests/test_sis.py`：SIS 查询的纯解析与 CLI 契约（课程代码、学期 / career 解析、教学班标题、
+  课程详情 JSON 结构和错误分支）。
 - `tests/test_update_e2e.py`：自动更新提示的通道行为（提示走 stderr，stdout 保持干净）。
 
-新行为要带测试：纯逻辑进 `test_units.py`，CLI 契约 / 退出码 / 输出分流进 `test_cli_e2e.py`。
+新行为要带测试：纯逻辑进 `test_units.py` 或对应模块的测试文件，CLI 契约 / 退出码 / 输出分流进
+`test_cli_e2e.py` 或对应命令的测试文件。
 
 ## 提交前门禁（改动必须全绿）
 
@@ -57,6 +60,10 @@ uv run pyright
 登录、抓取、下载这类逻辑无法离线覆盖，改动时在提交信息或 PR 里写清**可重复的手工验证步骤**
 （用哪门课、敲什么命令、期望看到什么）。`scripts/debug_*.py` 是为此准备的手工脚本，
 会真实登录并访问站点，不要放进测试、也不要在 CI 里跑。
+
+SIS 查询的真实站点验证使用只读命令，例如
+`bb-sync --json sis course MDS5111 --term 2026-27-2`，期望退出码为 0，JSON 中
+`courses[0].code` 为 `MDS5111` 且包含至少一个 `sections` 项；不要用真实命令执行选课或退课。
 
 ## 测试相关常见坑
 

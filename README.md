@@ -12,8 +12,9 @@
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey)](#安装)
 
-> **适用边界**：只适配香港中文大学（深圳）的 `bb.cuhk.edu.cn`（课程同步）与
-> `octe.cuhk.edu.cn`（OCTE 评教），两者共用 ADFS SSO 登录流程。
+> **适用边界**：只适配香港中文大学（深圳）的 `bb.cuhk.edu.cn`（课程同步）、
+> `vpn.cuhk.edu.cn` + `sis.cuhk.edu.cn`（SIS 课程查询）与 `octe.cuhk.edu.cn`（OCTE 评教），
+> 三者共用本机钥匙串凭据；Blackboard、SIS、OCTE 均走 ADFS SSO，SIS 需先登录学校 VPN。
 > 其他学校、其他 Blackboard 站点请勿安装。支持 Windows 10/11（PowerShell）与 macOS（Intel / Apple Silicon，zsh / bash）。
 
 ## 它解决什么问题
@@ -217,6 +218,8 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync due --course CSC5010` | 只整理指定课程的待办（`due.md` 也只保留这些课程） |
 | `bb-sync due --root <目录>` | 本次把 `due.md` 写到指定目录（临时覆盖配置里的 `root`） |
 | `bb-sync course list` | 列出账号下的课程 |
+| `bb-sync sis course MDS5111 --term next` | 只读查询 SIS 中下一教学学期的课程信息 |
+| `bb-sync sis course MDS5111 MDS5112 --term 2026-27-2` | 一次查询多门课（可指定学期） |
 | `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业，显示回执时间与文件名 |
 | `bb-sync status --all` | 连未提交 / Upcoming 项一起显示 |
 | `bb-sync cte` | 一键完成 OCTE 待评教问卷（满意度题全选最高档，背景题用默认值） |
@@ -272,6 +275,22 @@ bb-sync --json status --course CSC5010
 ```
 
 默认只列已提交、已评分和评分中的项目；`--all` 连未提交项一起显示。输出里的「回执」来自 Blackboard 的提交历史，「文件」是该次提交的文件名。像 `Project 4` 显示「评分中」但仍有回执，说明提交已经收到，当前只是评分状态。
+
+### 查询 SIS 课程信息
+
+`sis course` 会先登录学校 VPN，再经 ADFS 进入 SIS Class Search，只读查询课程详情：
+
+```shell
+bb-sync sis course MDS5111 --term next
+bb-sync sis course MDS5111 MDS5112 --term 2026-27-2
+bb-sync --json sis course MDS5111 --term next
+```
+
+默认查 SIS 当前选中的学期；`--term next` 查下一个学期，也支持 `--term 2620` 或
+`--term "2026-27 Term 2"`。`--career` 默认 `TPG`（Postgraduate Taught）。
+输出包含教学班、教师、上课时间地点、容量、学分、Grading basis、简介与选课限制。
+SIS 的 `grading_basis` 只表示 Graded / Pass-Fail，不代表具体考核分项占比；分项权重以
+任课老师在课程开始时公布的要求为准。
 
 ### 给 Agent 安装技能
 

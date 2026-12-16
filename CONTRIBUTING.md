@@ -42,6 +42,7 @@ uv run pyright
 
 - `tests/test_units.py`：纯逻辑单元测试，覆盖配置分层与行级编辑、文件名和分类推断、异常与退出码映射等。
 - `tests/test_cli_e2e.py`：把完整命令链跑在进程内的端到端测试，覆盖命令行契约、退出码、stdout/stderr 分流和配置读写。
+- `tests/test_sis.py`：SIS 课程查询的纯解析与 CLI 契约。
 - `tests/test_update_e2e.py`：自动更新提示的通道行为。
 
 测试环境通过 `tests/conftest.py` 隔离 `BB_SYNC_HOME`、工作目录、系统钥匙串和浏览器 profile 路径，

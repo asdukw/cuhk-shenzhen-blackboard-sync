@@ -1,11 +1,11 @@
 ---
 name: bb-sync
-description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态、预览或提交带附件的作业，以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、课程同步、due.md、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
+description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态、预览或提交带附件的作业；经 VPN 只读查询 SIS（sis.cuhk.edu.cn）课程信息；以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、SIS、选课、课程信息、课程同步、due.md、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
 ---
 
 # bb-sync
 
-用 `bb-sync` 处理 `bb.cuhk.edu.cn` 的课程任务和 `octe.cuhk.edu.cn` 的评教。它复用本机已保存的 ADFS 凭据和隔离的 Chrome/Edge profile；不要把密码、cookie 或课程文件内容输出到聊天或日志。
+用 `bb-sync` 处理 `bb.cuhk.edu.cn` 的课程任务、`sis.cuhk.edu.cn` 的课程信息查询和 `octe.cuhk.edu.cn` 的评教。它复用本机已保存的 ADFS 凭据和隔离的 Chrome/Edge profile；不要把密码、cookie 或课程文件内容输出到聊天或日志。
 
 ## 先确认
 
@@ -22,6 +22,7 @@ bb-sync --json <命令> ...
 
 - `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
 - `status` 是只读查询，不会提交或修改成绩。
+- `sis course` 只读查询课程目录，不会选课、退课或修改 SIS 数据。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
 - `cte` 会直接提交评教问卷，提交后不能撤回；先跑 `--dry-run` 让用户核对背景题与满意度取值。
 - 已有提交记录时 `submit` 默认会停止。只有用户明确确认“追加提交 / 重交”后才允许使用 `--resubmit`；仍须先预览，再由用户确认 `--yes`，不要擅自重交。
@@ -38,6 +39,7 @@ bb-sync --json <命令> ...
 | 指定本地目录 | `bb-sync run --root <目录>` |
 | 生成待办 | `bb-sync due --course CSC5010` |
 | 列出课程 | `bb-sync course list` |
+| 查询 SIS 课程 | `bb-sync --json sis course MDS5111 --term next` |
 | 查询提交状态 | `bb-sync --json status --course CSC5010` |
 | 一键完成评教 | `bb-sync cte`（先 `--dry-run` 预览作答） |
 | 包含未提交项 | `bb-sync status --course CSC5010 --all` |
@@ -87,6 +89,23 @@ bb-sync --json status --course CSC5010
 
 如果状态是 `grading` 但仍有 `submitted_at` 和 `files`，说明提交已经存在，当前只是评分状态，不要据此判断“没交”。
 
+### 查询 SIS 课程信息
+
+```shell
+bb-sync sis course MDS5111 --term next
+bb-sync sis course MDS5111 MDS5112 --term 2026-27-2
+bb-sync --json sis course MDS5111 --term 2026-27-2
+```
+
+命令自动登录 `vpn.cuhk.edu.cn`，经 ADFS 进入 SIS Class Search，再逐个打开教学班详情。`--term` 支持
+`current`（默认，SIS 当前选中的学期）、`next`、`2026-27-2`、`2620` 或完整标签；`--career`
+默认 `TPG`（授课型研究生）。输出含课程简介、学分、Grading basis、教学班、教师、时间地点、
+容量、Waitlist 与选课限制。
+
+SIS 只提供 Grading basis（Graded / Pass-Fail），不提供平时作业 / 期中 / 期末的权重；
+不要把 Graded 写成具体考核占比。需要分项考核方式时，只能另查课程网站或课程大纲，并注明来源，
+不要把往年或其他课程的权重当作本学期课程要求。
+
 ### 提交带附件的作业
 
 `--file` 可重复，一次挂多个本地文件；不接受目录。先预览：
@@ -125,7 +144,8 @@ bb-sync cte
 
 ## 故障排查
 
-- 登录失败或需要 MFA：`bb-sync auth status`，再用 `bb-sync run --headed` 或 `bb-sync auth login`。
+- 登录失败或需要 MFA：`bb-sync auth status`，再用 `bb-sync run --headed` 或 `bb-sync auth login`；
+  SIS 查询可加 `--headed --keep-open` 观察 VPN / ADFS 页面。
 - 浏览器状态异常：`bb-sync browser status` / `bb-sync browser stop`。
 - 网络或代理异常：先 `bb-sync doctor`，不要盲目重装。
 - 版本更新：`uv tool upgrade bb-sync`，然后运行 `bb-sync skill update` 更新这份技能。

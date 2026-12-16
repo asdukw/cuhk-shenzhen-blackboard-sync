@@ -6,6 +6,11 @@
 
 ### 新增
 
+- **`bb-sync sis course`：只读查询 SIS 课程信息**：使用系统钥匙串中的学号和密码
+  登录 `vpn.cuhk.edu.cn`，经 ADFS 进入 `sis.cuhk.edu.cn` 的 Class Search，按学期和
+  career 查询课程的教学班、教师、时间地点、容量、学分、Grading basis、简介、教材与
+  选课限制。`--term` 支持 `current`、`next` 或 `2026-27-2` 这类简写；命令只读，不会
+  选课、退课或修改 SIS 数据。
 - **`bb-sync submit --resubmit`：通过 Start New 追加提交**：已有提交记录时，显式加
   `--resubmit` 会在 Blackboard 回执页点击 `Start New`，确认进入新的 attempt 表单后再上传，
   旧 attempt 仍保留在提交历史中。默认仍只预览且拒绝重复提交；真正追加仍需 `--yes`，
