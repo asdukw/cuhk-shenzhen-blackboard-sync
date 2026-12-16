@@ -6,6 +6,10 @@
 
 ### 新增
 
+- **`bb-sync sis cart` / `sis add` / `sis remove`：操作 SIS 购物车**：复用同一 VPN +
+  ADFS 登录态读取 Shopping Cart，按 Class Nbr 把教学班加入或移出购物车。`add` 只写购物车，
+  不会点最终的 Enroll；`remove` 只影响购物车，不动已正式选上的课。SIS 的拒绝原因
+  （课号不属于当前学期、选课已截止等）会原样作为 `message` 返回，不当作成功。
 - **`bb-sync sis course`：只读查询 SIS 课程信息**：使用系统钥匙串中的学号和密码
   登录 `vpn.cuhk.edu.cn`，经 ADFS 进入 `sis.cuhk.edu.cn` 的 Class Search，按学期和
   career 查询课程的教学班、教师、时间地点、容量、学分、Grading basis、简介、教材与

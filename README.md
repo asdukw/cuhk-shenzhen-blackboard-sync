@@ -220,6 +220,9 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync course list` | 列出账号下的课程 |
 | `bb-sync sis course MDS5111 --term next` | 只读查询 SIS 中下一教学学期的课程信息 |
 | `bb-sync sis course MDS5111 MDS5112 --term 2026-27-2` | 一次查询多门课（可指定学期） |
+| `bb-sync sis cart` | 查看 SIS 购物车当前内容 |
+| `bb-sync sis add 1124` | 把 Class Nbr 1124 加入购物车（不正式选课） |
+| `bb-sync sis remove 1124` | 从购物车移除 Class Nbr 1124 |
 | `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业，显示回执时间与文件名 |
 | `bb-sync status --all` | 连未提交 / Upcoming 项一起显示 |
 | `bb-sync cte` | 一键完成 OCTE 待评教问卷（满意度题全选最高档，背景题用默认值） |
@@ -291,6 +294,24 @@ bb-sync --json sis course MDS5111 --term next
 输出包含教学班、教师、上课时间地点、容量、学分、Grading basis、简介与选课限制。
 SIS 的 `grading_basis` 只表示 Graded / Pass-Fail，不代表具体考核分项占比；分项权重以
 任课老师在课程开始时公布的要求为准。
+
+### 操作 SIS 购物车
+
+`sis cart` / `sis add` / `sis remove` 复用同一登录态操作 Enrollment Shopping Cart：
+
+```shell
+bb-sync sis cart
+bb-sync sis add 1124
+bb-sync sis remove 1124
+bb-sync --json sis cart
+```
+
+参数是 **Class Nbr**（课程详情里的 `Class Number`，如 `1124`），不是课程代码。`add` 只把
+教学班放进购物车，**不会**点最终的 Enroll；`remove` 只从购物车移除，不影响已经正式选上的课。
+购物车跟随 SIS 当前开放选课的学期：Term 2 的课号在 Term 1 选课窗口里会被拒绝
+（`The class number entered is not valid for this term.`），Term 1 已过截止时间则返回
+`The last day to enroll has passed.`。这些拒绝原因会原样输出到 `message`，不会伪装成成功。
+等下学期选课窗口开放后，同样的命令即可加入 Term 2 的课。
 
 ### 给 Agent 安装技能
 

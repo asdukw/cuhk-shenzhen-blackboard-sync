@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from bb_sync.core.errors import UsageError
-from bb_sync.sis.models import Meeting, Option
+from bb_sync.sis.models import CartItem, Meeting, Option
 
 _COURSE_CODE_RE = re.compile(r"^\s*([A-Za-z]{2,5})[\s-]?(\d{4}[A-Za-z]?)\s*$")
 _SECTION_LABEL_RE = re.compile(r"^\s*([A-Za-z0-9]+)\s*-\s*([A-Za-z]+)\s*\(\s*([^)]+?)\s*\)\s*$")
@@ -21,6 +21,7 @@ _UNRESTRICTED_CONSENT = frozenset(
         "none",
     }
 )
+_CART_ROW_RE = re.compile(r"^\s*([A-Z]{2,5})\s*(\d{4})\s*-\s*([A-Za-z]\d{2})\s*\(\s*(\d+)\s*\)\s*$")
 
 
 @dataclass(frozen=True)
@@ -227,10 +228,106 @@ def meetings_from_rows(rows: Sequence[Sequence[object]]) -> list[Meeting]:
     return meetings
 
 
+def cart_item_from_cells(cells: Sequence[object]) -> CartItem | None:
+    """把购物车表格的一行转成 :class:`CartItem`；无法识别的行返回 None。
+
+    PeopleSoft 的购物车行含一个勾选列和 `MDS 5111-L01 (1124)` 形式的课程标识，其后依次是
+    Description / Days-Times / Room / Instructor / Units / Status。课程标识可能在任意列，
+    因此先按正则定位它，再按固定偏移取值；空购物车页面只有一行
+    “Your enrollment shopping cart is empty.”，这里返回 None。
+    """
+    values = [clean_text(str(cell)) for cell in cells]
+    if not values:
+        return None
+    index = next(
+        (i for i, value in enumerate(values) if _CART_ROW_RE.match(value)),
+        None,
+    )
+    if index is None:
+        return None
+    match = _CART_ROW_RE.match(values[index])
+    assert match is not None
+
+    def pick(offset: int) -> str:
+        position = index + offset
+        return values[position] if position < len(values) else ""
+
+    return CartItem(
+        course_code=f"{match.group(1)}{match.group(2)}",
+        title=pick(1),
+        section=match.group(3).upper(),
+        component="",
+        class_number=match.group(4),
+        days_times=pick(2),
+        room=pick(3),
+        instructor=pick(4),
+        units=pick(5),
+        status=pick(6),
+    )
+
+
+def cart_items_from_rows(rows: Sequence[Sequence[object]]) -> list[CartItem]:
+    """把购物车表格的多行转成条目列表，自动跳过空行与表头。"""
+    items: list[CartItem] = []
+    for row in rows:
+        item = cart_item_from_cells(row)
+        if item is not None:
+            items.append(item)
+    return items
+
+
+def cart_row_index(rows: Sequence[Sequence[object]], class_number: str) -> int | None:
+    """在购物车表格里定位 class number 所在行；找不到返回 None。"""
+    wanted = f"({class_number.strip()})"
+    for index, row in enumerate(rows):
+        if any(wanted in clean_text(str(cell)) for cell in row):
+            return index
+    return None
+
+
+def cart_message(text: str) -> str:
+    """从购物车页面文本中提取 PeopleSoft 的提示 / 错误信息。
+
+    错误信息在 ``DERIVED_SASSMSG_ERROR_TEXT`` 里，但页面文本同样包含它；这里优先匹配
+    已知句式，便于把 “not valid for this term”“last day to enroll has passed” 这类
+    结果原样报给用户。
+    """
+    normalized = clean_text(text)
+    patterns = (
+        r"(The class number entered is not valid for this term\.)",
+        r"(You are unable to enroll in this class at this time\.\s*[^.]*\.)",
+        r"(You have already enrolled in this class[^.]*\.)",
+        r"(This class is full[^.]*\.)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, normalized, flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def cart_message_from_html(html: str) -> str:
+    """从购物车响应 HTML 中取出 PeopleSoft 的提示 / 错误文本。"""
+    match = re.search(
+        r"id='DERIVED_SASSMSG_ERROR_TEXT\$0'[^>]*>(.*?)</span>",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", match.group(1))
+    return clean_text(text.replace("&nbsp;", " "))
+
+
 __all__ = [
     "CourseCode",
     "SectionHeading",
     "clean_text",
+    "cart_item_from_cells",
+    "cart_items_from_rows",
+    "cart_message",
+    "cart_message_from_html",
+    "cart_row_index",
     "course_title_from_detail",
     "extract_consent",
     "meetings_from_rows",

@@ -26,10 +26,23 @@ from bb_sync.blackboard.models import ADFS_PASS, ADFS_USER
 from bb_sync.core.errors import AuthError, BbSyncError, NetworkError, NotFoundError, UsageError
 from bb_sync.core.output import Console
 from bb_sync.creds import Credentials, load_credentials
-from bb_sync.sis.models import Course, LookupResult, Meeting, Option, Section
+from bb_sync.sis.models import (
+    Cart,
+    CartChange,
+    CartItem,
+    Course,
+    LookupResult,
+    Meeting,
+    Option,
+    Section,
+)
 from bb_sync.sis.parsing import (
     CourseCode,
     SectionHeading,
+    cart_items_from_rows,
+    cart_message,
+    cart_message_from_html,
+    cart_row_index,
     clean_text,
     course_title_from_detail,
     extract_consent,
@@ -59,6 +72,12 @@ NEW_SEARCH = "#CLASS_SRCH_WRK2_SSR_PB_NEW_SEARCH"
 BACK_TO_RESULTS = "#CLASS_SRCH_WRK2_SSR_PB_BACK"
 SECTION_ANCHORS = "a[id^='DERIVED_CLSRCH_SSR_CLASSNAME_LONG$']"
 
+CART_INPUT = "#DERIVED_REGFRM1_CLASS_NBR"
+CART_TERM_TEXT = "[id='DERIVED_REGFRM1_SSR_STDNTKEY_DESCR$5$']"
+CART_ROW = "tr[id^='trSSR_REGFORM_VW']"
+CART_ADD_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_ADDTOLIST2']"
+CART_DELETE_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_DELETE']"
+
 DETAIL_TITLE = "[id='DERIVED_CLSRCH_DESCR200']"
 DETAIL_STATUS = "[id='win0divSSR_CLS_DTL_WRK_SSR_DESCRSHORT']"
 DETAIL_CLASS_NUMBER = "[id='win0divSSR_CLS_DTL_WRK_CLASS_NBR']"
@@ -87,6 +106,15 @@ class _Detail:
     description: str
     textbook: str
     section: Section
+
+
+@dataclass(frozen=True)
+class _CartPage:
+    """购物车页面的当前状态。"""
+
+    term_label: str
+    items: list[CartItem]
+    message: str
 
 
 def _options(target: Page | Frame, selector: str) -> list[Option]:
@@ -124,6 +152,7 @@ class SisClient:
         self._credentials = credentials
         self._headed = headed
         self._opened = False
+        self._cart_url: str | None = None
 
     # ---- 登录与入口 ---------------------------------------------------
     def _get_credentials(self) -> Credentials:
@@ -280,6 +309,20 @@ class SisClient:
         self._goto(href, "SIS Class Search")
         self._wait_for_form()
 
+    def _cart_href(self) -> str | None:
+        """在 SIS 各 frame 中查找 Shopping Cart 链接。"""
+        for target in (self._page, *self._page.frames):
+            try:
+                href = target.eval_on_selector_all(
+                    "a",
+                    "els => els.map(e => e.href || '').find(h => h.includes('SSR_SSENRL_CART.GBL'))",
+                )
+            except (PWTimeout, PWError):
+                continue
+            if isinstance(href, str) and href:
+                return href
+        return None
+
     def open(self) -> None:
         """登录 VPN 与 SIS，并停在 Class Search 表单。"""
         if self._opened:
@@ -288,9 +331,61 @@ class SisClient:
         self._open_class_search()
         self._opened = True
 
+    def open_cart(self) -> None:
+        """登录并停在购物车页面。"""
+        self.open()
+        href = self._cart_href()
+        if not href:
+            raise SisError(
+                "SIS 页面没有找到 Shopping Cart 入口",
+                "先加 --headed --keep-open 观察 SIS 首页",
+            )
+        self._cart_url = href
+        self._goto(href, "SIS Shopping Cart")
+        self._wait_for_cart()
+
     # ---- 页面状态 -----------------------------------------------------
     def _frame(self) -> Frame | None:
         return self._page.frame(name="TargetContent")
+
+    def _cart_target(self) -> Page | Frame:
+        """购物车既可能渲染在 TargetContent iframe 里，也可能整页替换顶层文档。"""
+        frame = self._frame()
+        if frame is not None and frame.locator(CART_INPUT).count():
+            return frame
+        return self._page
+
+    def _wait_for_cart(self, timeout_ms: int = 20000) -> Page | Frame:
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            try:
+                target = self._cart_target()
+                if target.locator(CART_INPUT).count() or target.locator(CART_TERM_TEXT).count():
+                    return target
+            except (PWTimeout, PWError):
+                pass
+            self._page.wait_for_timeout(300)
+        raise SisError(
+            "SIS 没有打开 Shopping Cart 页面",
+            "先加 --headed --keep-open 观察页面",
+        )
+
+    def _read_cart(self, target: Page | Frame | None = None) -> _CartPage:
+        target = target if target is not None else self._wait_for_cart()
+        term = ""
+        if target.locator(CART_TERM_TEXT).count():
+            term = clean_text(target.locator(CART_TERM_TEXT).first.inner_text())
+            term = term.split("|")[0].strip()
+        rows = target.eval_on_selector_all(
+            CART_ROW,
+            """
+            rows => rows.map(row => Array.from(row.querySelectorAll('td'))
+              .map(td => (td.innerText || '').trim()))
+            """,
+        )
+        items = cart_items_from_rows(rows if isinstance(rows, list) else [])
+        body = clean_text(target.locator("body").inner_text())
+        return _CartPage(term_label=term, items=items, message=cart_message(body))
 
     def _click_back_to_results(self, frame: Frame) -> bool:
         for selector in (BACK_TO_RESULTS, "a:has-text('View Search Results')"):
@@ -521,6 +616,212 @@ class SisClient:
             textbook=first_detail.textbook,
             sections=sections,
         )
+
+    # ---- 购物车 -------------------------------------------------------
+    def _post_form(
+        self,
+        target: Page | Frame,
+        *,
+        ic_action: str,
+        extra: dict[str, str] | None = None,
+    ) -> str:
+        """提交当前 PeopleSoft 表单并返回响应 HTML。
+
+        直接点按钮会让浏览器导航到 ``form.action``，而该 action 里的 VPN 重写 token
+        经常是过期的那一份，最终停在 VPN 的空占位页。用 ``page.request.post`` 以当前帧
+        URL 提交同一份表单数据可以避开这个问题。
+        """
+        data = target.evaluate(
+            """
+            () => {
+              const form = document.querySelector('form');
+              const out = {};
+              if (!form) return out;
+              for (const [key, value] of new FormData(form).entries()) out[key] = String(value);
+              return out;
+            }
+            """
+        )
+        if not isinstance(data, dict):
+            raise SisError("无法读取 SIS 表单数据", "先加 --headed --keep-open 观察页面")
+        if extra:
+            data.update(extra)
+        data["ICAction"] = ic_action
+        url = getattr(target, "url", "")
+        if not url:
+            raise SisError("SIS 表单没有提交地址", "先加 --headed --keep-open 观察页面")
+        try:
+            response = self._page.request.post(url, form=data, timeout=60000)
+        except PWError as exc:
+            raise NetworkError(
+                "提交 SIS 表单失败",
+                "检查网络后重试；需要观察页面时加 --headed --keep-open",
+            ) from exc
+        if not response.ok:
+            raise NetworkError(f"SIS 表单提交返回 HTTP {response.status}")
+        return response.text()
+
+    @staticmethod
+    def _anchor_action_id(target: Page | Frame, selector: str, fallback: str) -> str:
+        """取按钮的 ICAction（按钮 id），找不到时用 fallback。"""
+        try:
+            if target.locator(selector).count():
+                element_id = target.locator(selector).first.get_attribute("id")
+                if element_id:
+                    return element_id
+        except (PWTimeout, PWError):
+            pass
+        return fallback
+
+    def _reload_cart(self) -> _CartPage:
+        """重新打开购物车并读取最新状态。"""
+        if self._cart_url is None:
+            self.open_cart()
+        assert self._cart_url is not None
+        self._goto(self._cart_url, "SIS Shopping Cart")
+        return self._read_cart(self._wait_for_cart())
+
+    def _submit_cart(
+        self,
+        *,
+        class_number: str,
+        ic_action: str,
+        label: str,
+    ) -> _CartPage:
+        target = self._wait_for_cart()
+        if target.locator(CART_INPUT).count():
+            target.fill(CART_INPUT, class_number)
+        html = self._post_form(target, ic_action=ic_action)
+        page = self._reload_cart()
+        message = cart_message_from_html(html) or page.message
+        if message:
+            self._console.warn(f"[sis] {label}：{message}")
+        return _CartPage(term_label=page.term_label, items=page.items, message=message)
+
+    def cart(self) -> Cart:
+        """读取购物车当前内容（只读）。"""
+        self.open_cart()
+        page = self._read_cart()
+        return Cart(term_label=page.term_label, items=page.items)
+
+    def add(self, class_number: str) -> CartChange:
+        """把指定 class number 加入购物车。"""
+        self.open_cart()
+        target = self._wait_for_cart()
+        page = self._submit_cart(
+            class_number=class_number,
+            ic_action=self._anchor_action_id(
+                target,
+                CART_ADD_ANCHOR,
+                "DERIVED_REGFRM1_SSR_PB_ADDTOLIST2$9$",
+            ),
+            label=f"加入 {class_number}",
+        )
+        if "not valid for this term" in page.message.casefold():
+            self._console.hint(
+                f"购物车当前学期是 {page.term_label or '未知'}；SIS 只允许加入当前开放选课学期的课"
+            )
+        cart = Cart(term_label=page.term_label, items=page.items)
+        return CartChange(action="add", term_label=page.term_label, message=page.message, cart=cart)
+
+    def remove(self, class_number: str) -> CartChange:
+        """从购物车移除指定 class number。"""
+        self.open_cart()
+        target = self._wait_for_cart()
+        rows = target.eval_on_selector_all(
+            CART_ROW,
+            """
+            rows => rows.map(row =>
+              Array.from(row.querySelectorAll('td')).map(td => (td.innerText || '').trim())
+            )
+            """,
+        )
+        if not isinstance(rows, list):
+            rows = []
+        index = cart_row_index([row for row in rows if isinstance(row, list)], class_number)
+        if index is None:
+            raise NotFoundError(
+                f"购物车里没有 class number {class_number}",
+                "先运行 bb-sync sis cart 查看当前条目",
+            )
+        row_state = target.evaluate(
+            """
+            (index) => {
+              const rows = Array.from(document.querySelectorAll("tr[id^='trSSR_REGFORM_VW']"));
+              const row = rows[index];
+              if (!row) return null;
+              const fields = {};
+              const checkboxes = [];
+              for (const el of row.querySelectorAll('input')) {
+                if (!el.name) continue;
+                if (el.type === 'checkbox') {
+                  checkboxes.push(el.name);
+                } else {
+                  fields[el.name] = el.value;
+                }
+              }
+              const deleteLink = Array.from(row.querySelectorAll('a[id]'))
+                .map(a => a.id)
+                .find(id => /DELETE/i.test(id));
+              return {fields, checkboxes, deleteLink: deleteLink || ''};
+            }
+            """,
+            index,
+        )
+        if not isinstance(row_state, dict):
+            raise SisError(
+                f"购物车行 {class_number} 的结构无法识别",
+                "先加 --headed --keep-open 观察页面",
+            )
+        raw_fields = row_state.get("fields")
+        fields = (
+            {str(key): str(value) for key, value in raw_fields.items()}
+            if isinstance(raw_fields, dict)
+            else {}
+        )
+        row_delete_link = str(row_state.get("deleteLink") or "")
+        if row_delete_link:
+            page = self._submit_row_action(
+                fields,
+                ic_action=row_delete_link,
+                label=f"移除 {class_number}",
+            )
+        else:
+            raw_checkboxes = row_state.get("checkboxes")
+            checkboxes = (
+                [str(name) for name in raw_checkboxes] if isinstance(raw_checkboxes, list) else []
+            )
+            if not checkboxes:
+                raise SisError(
+                    f"购物车行 {class_number} 没有可用的删除控件",
+                    "先加 --headed --keep-open 观察页面",
+                )
+            fields.update({name: "Y" for name in checkboxes})
+            page = self._submit_row_action(
+                fields,
+                ic_action=self._anchor_action_id(
+                    target,
+                    CART_DELETE_ANCHOR,
+                    "DERIVED_REGFRM1_SSR_PB_DELETE",
+                ),
+                label=f"移除 {class_number}",
+            )
+        cart = Cart(term_label=page.term_label, items=page.items)
+        return CartChange(
+            action="remove", term_label=page.term_label, message=page.message, cart=cart
+        )
+
+    def _submit_row_action(
+        self, fields: dict[str, str], *, ic_action: str, label: str
+    ) -> _CartPage:
+        """以购物车行内的选择字段为基础提交删除动作。"""
+        target = self._wait_for_cart()
+        html = self._post_form(target, ic_action=ic_action, extra=fields)
+        page = self._reload_cart()
+        message = cart_message_from_html(html) or page.message
+        if message:
+            self._console.warn(f"[sis] {label}：{message}")
+        return _CartPage(term_label=page.term_label, items=page.items, message=message)
 
     def lookup(
         self,

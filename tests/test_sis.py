@@ -9,6 +9,11 @@ import pytest
 from bb_sync.core.errors import UsageError
 from bb_sync.sis.models import Course, LookupResult, Meeting, Option, Section
 from bb_sync.sis.parsing import (
+    cart_item_from_cells,
+    cart_items_from_rows,
+    cart_message,
+    cart_message_from_html,
+    cart_row_index,
     course_title_from_detail,
     extract_consent,
     meetings_from_rows,
@@ -163,6 +168,58 @@ def test_meetings_from_rows_preserves_empty_room() -> None:
     assert meetings[0].instructor == "Hongxuan CHEN"
 
 
+def test_cart_item_from_cells_and_empty_cart() -> None:
+    item = cart_item_from_cells(
+        [
+            "Y",
+            "MDS 5111-L01 (1124)",
+            "Python Programming",
+            "Mo 18:00 - 20:50",
+            "Administration Bldg E210",
+            "Hongxuan CHEN",
+            "3.00",
+            "Enrolled",
+        ]
+    )
+    assert item is not None
+    assert item.course_code == "MDS5111"
+    assert item.section == "L01"
+    assert item.class_number == "1124"
+    assert item.title == "Python Programming"
+    assert item.units == "3.00"
+    assert item.status == "Enrolled"
+
+    assert cart_item_from_cells(["Your enrollment shopping cart is empty."]) is None
+    assert cart_items_from_rows([["Your enrollment shopping cart is empty."]]) == []
+    rows = [
+        ["Your enrollment shopping cart is empty."],
+        ["Y", "MDS 5111-L01 (1124)", "Python Programming"],
+        ["Y", "DDA 5001-L02 (4540)", "Machine Learning"],
+    ]
+    assert cart_row_index(rows, "1124") == 1
+    assert cart_row_index(rows, "4540") == 2
+    assert cart_row_index(rows, "9999") is None
+
+
+def test_cart_message_parsing() -> None:
+    assert (
+        cart_message("The class number entered is not valid for this term. Try another.")
+        == "The class number entered is not valid for this term."
+    )
+    assert cart_message(
+        "You are unable to enroll in this class at this time.  The last day to enroll has passed."
+    ) == ("You are unable to enroll in this class at this time. The last day to enroll has passed.")
+    assert cart_message("Shopping Cart Your enrollment shopping cart is empty.") == ""
+    html = (
+        "<DIV id='win0divDERIVED_SASSMSG_ERROR_TEXT$0'>"
+        "<span class='SSSMSGWARNINGTEXT' id='DERIVED_SASSMSG_ERROR_TEXT$0'>"
+        "You are unable to enroll in this class at this time.&nbsp; The last day to enroll has passed."
+        "</span></DIV>"
+    )
+    assert "last day to enroll has passed" in cart_message_from_html(html)
+    assert cart_message_from_html("<html></html>") == ""
+
+
 def test_parse_optional_int() -> None:
     assert parse_optional_int("95") == 95
     assert parse_optional_int(" 0 ") == 0
@@ -272,3 +329,127 @@ def test_sis_course_human_output(cli, monkeypatch) -> None:
     assert "L01-LEC(1124) | Open | In Person | Main Campus" in result.stdout
     assert "Mo 18:00 - 20:50 | 地点：Administration Bldg E210" in result.stdout
     assert "已选 0 / 95 | 余量 95 | Waitlist 0 / 0" in result.stdout
+
+
+def _sample_cart():
+    from bb_sync.sis.models import Cart, CartItem
+
+    return Cart(
+        term_label="2026-27 Term 2",
+        items=[
+            CartItem(
+                course_code="MDS5111",
+                title="Python Programming",
+                section="L01",
+                component="",
+                class_number="1124",
+                days_times="Mo 18:00 - 20:50",
+                room="Administration Bldg E210",
+                instructor="Hongxuan CHEN",
+                units="3.00",
+                status="",
+            )
+        ],
+    )
+
+
+def test_sis_cart_json_output(cli, monkeypatch) -> None:
+    from bb_sync.commands import sis as sis_cmd
+
+    calls: dict[str, object] = {}
+
+    def fake_cart_action(
+        *,
+        action: str,
+        class_number: str | None,
+        console,
+        headed: bool,
+        keep_open: bool,
+    ):
+        calls.update(
+            action=action,
+            class_number=class_number,
+            headed=headed,
+            keep_open=keep_open,
+            json_mode=console.json_mode,
+        )
+        return _sample_cart()
+
+    monkeypatch.setattr(sis_cmd, "_cart_action", fake_cart_action)
+    result = cli(["--json", "--quiet", "sis", "cart"])
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["term"] == "2026-27 Term 2"
+    assert payload["count"] == 1
+    assert payload["items"][0]["course_code"] == "MDS5111"
+    assert calls == {
+        "action": "cart",
+        "class_number": None,
+        "headed": False,
+        "keep_open": False,
+        "json_mode": True,
+    }
+
+
+def test_sis_add_and_remove_pass_class_number(cli, monkeypatch) -> None:
+    from bb_sync.commands import sis as sis_cmd
+    from bb_sync.sis.models import CartChange
+
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_cart_action(
+        *,
+        action: str,
+        class_number: str | None,
+        console,
+        headed: bool,
+        keep_open: bool,
+    ):
+        seen.append((action, class_number))
+        cart = _sample_cart()
+        return CartChange(
+            action=action,
+            term_label=cart.term_label,
+            message="The class number entered is not valid for this term.",
+            cart=cart,
+        )
+
+    monkeypatch.setattr(sis_cmd, "_cart_action", fake_cart_action)
+
+    added = cli(["--json", "sis", "add", "1124"])
+    assert added.exit_code == 0
+    payload = json.loads(added.stdout)
+    assert payload["action"] == "add"
+    assert payload["message"].startswith("The class number entered is not valid")
+    assert payload["count"] == 1
+
+    removed = cli(["--json", "sis", "remove", " 1124 "])
+    assert removed.exit_code == 0
+    assert json.loads(removed.stdout)["action"] == "remove"
+    assert seen == [("add", "1124"), ("remove", "1124")]
+
+
+def test_sis_cart_human_output(cli, monkeypatch) -> None:
+    from bb_sync.commands import sis as sis_cmd
+
+    monkeypatch.setattr(sis_cmd, "_cart_action", lambda **kwargs: _sample_cart())
+    result = cli(["sis", "cart"])
+    assert result.exit_code == 0
+    assert "Shopping Cart  2026-27 Term 2" in result.stdout
+    assert "MDS5111 L01(1124)  Python Programming" in result.stdout
+    assert "Mo 18:00 - 20:50 | Administration Bldg E210 | Hongxuan CHEN | 3.00" in result.stdout
+
+
+def test_sis_empty_cart_human_output(cli, monkeypatch) -> None:
+    from bb_sync.commands import sis as sis_cmd
+    from bb_sync.sis.models import Cart
+
+    monkeypatch.setattr(
+        sis_cmd,
+        "_cart_action",
+        lambda **kwargs: Cart(term_label="2026-27 Term 2", items=[]),
+    )
+    result = cli(["sis", "cart"])
+    assert result.exit_code == 0
+    assert "购物车为空" in result.stdout

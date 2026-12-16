@@ -74,6 +74,9 @@
   或连续多次运行——不要在命令里留下没人管的浏览器。
 - **只读的 SIS 查询**：`sis course` 复用同一隔离 profile 登录 VPN 与 SIS，只读取
   Class Search / Class Detail，不进入选课购物车，也不提交或修改任何 SIS 数据。
+- **SIS 购物车边界**：`sis cart` 只读；`sis add` / `sis remove` 只改 Shopping Cart，
+  不点最终 Enroll，也不影响已正式选上的课。购物车表单通过当前帧 URL 提交，避免
+  PeopleSoft 页面里过期的 VPN 重写 token 把结果导航到占位页。
 - **分离**：进程独立于 CLI 存活（Windows 用 `CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP`，
   POSIX 用 `start_new_session`），命令跑到一半终端被关掉也不会把它带走，
   `--keep-open` 保留下来的实例下次运行直接复用。

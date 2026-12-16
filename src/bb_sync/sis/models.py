@@ -110,4 +110,77 @@ class LookupResult:
         }
 
 
-__all__ = ["Course", "LookupResult", "Meeting", "Option", "Section"]
+@dataclass(frozen=True)
+class CartItem:
+    """购物车中的一门课。"""
+
+    course_code: str
+    title: str
+    section: str
+    component: str
+    class_number: str
+    days_times: str
+    room: str
+    instructor: str
+    units: str
+    status: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "course_code": self.course_code,
+            "title": self.title,
+            "section": self.section,
+            "component": self.component,
+            "class_number": self.class_number,
+            "days_times": self.days_times,
+            "room": self.room,
+            "instructor": self.instructor,
+            "units": self.units,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class Cart:
+    """SIS 购物车当前状态。"""
+
+    term_label: str
+    items: list[CartItem]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "term": self.term_label,
+            "count": len(self.items),
+            "items": [item.as_dict() for item in self.items],
+        }
+
+
+@dataclass(frozen=True)
+class CartChange:
+    """一次购物车变更（add / remove）的结果。"""
+
+    action: str
+    term_label: str
+    message: str
+    cart: Cart
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "term": self.term_label,
+            "message": self.message,
+            "count": len(self.cart.items),
+            "items": [item.as_dict() for item in self.cart.items],
+        }
+
+
+__all__ = [
+    "Cart",
+    "CartChange",
+    "CartItem",
+    "Course",
+    "LookupResult",
+    "Meeting",
+    "Option",
+    "Section",
+]

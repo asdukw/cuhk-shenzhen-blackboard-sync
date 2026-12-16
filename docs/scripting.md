@@ -44,6 +44,8 @@ bb-sync --json doctor       | jq '.ok'
 | `submit` | 对象：`{"course_id","content_id","url","files","resubmit","submitted","page_url","message"}`；`resubmit` 表示是否启用 Start New 追加提交流程；预览（未加 `--yes`）时 `submitted` 为 `false`，真正提交成功后才为 `true` |
 | `status` | 对象：`{"courses","failed","total","items"}`；`items` 含 `course_id`、`course_code`、`title`、`status`（`submitted` / `graded` / `grading` / `upcoming` / `unknown`）、`due_text`、`last_activity`、`grade`、`points_possible`、`content_id`、`submitted_at`、`files`。默认省略 `upcoming`，加 `--all` 才包含 |
 | `sis course` | 对象：`{"term":{"code","label"},"career":{"code","label"},"courses"}`；每门课含 `code`、`title`、`units`、`grading_basis`、`description`、`textbook`、`sections`；每个教学班含 `section`、`component`、`class_number`、`status`、`campus`、`instruction_mode`、`capacity`、`enrolled`、`available_seats`、`waitlist_capacity`、`waitlist_total`、`consent`、`meetings`（`days_times` / `room` / `instructor` / `dates`） |
+| `sis cart` | 对象：`{"term","count","items"}`；`items` 每项含 `course_code`、`title`、`section`、`class_number`、`days_times`、`room`、`instructor`、`units`、`status` |
+| `sis add` / `sis remove` | 对象：`{"action","term","message","count","items"}`；`action` 为 `add` / `remove`，`message` 是 SIS 的提示或拒绝原因（无提示时为空字符串），`items` 结构同 `sis cart` |
 | `skill install` / `skill update` | 对象：`{"action","name","path","installed","managed","state","installed_version","installed_hash","bundled_version","bundled_hash","files"}`；`action` 为 `installed` 或 `updated` |
 | `skill status` | 对象：`{"name","path","installed","managed","state","installed_version","installed_hash","bundled_version","bundled_hash","files"}`；`state` 为 `missing` / `unmanaged` / `modified` / `outdated` / `up_to_date` |
 | `doctor` | 对象：`{"ok": bool, "checks": [{"label","ok","detail","hint","required"}]}` |

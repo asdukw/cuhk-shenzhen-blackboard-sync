@@ -1,4 +1,4 @@
-"""``bb-sync sis`` —— 通过学校 VPN 只读查询 SIS 课程信息。"""
+"""``bb-sync sis`` —— 通过学校 VPN 查询 SIS 课程信息与购物车。"""
 
 from __future__ import annotations
 
@@ -12,24 +12,30 @@ from bb_sync.context import Context
 from bb_sync.core.errors import UsageError
 from bb_sync.core.output import Console
 from bb_sync.sis.client import SisClient
-from bb_sync.sis.models import Course, LookupResult
+from bb_sync.sis.models import Cart, CartChange, Course, LookupResult
 from bb_sync.sis.parsing import CourseCode, parse_course_code
 
 SUBCOMMAND = "sis"
-HELP = """只读查询 SIS（Student Information System）的课程信息。
+HELP = """查询 SIS（Student Information System）的课程信息与购物车。
 
 使用 bb-sync 已保存的凭据自动登录 vpn.cuhk.edu.cn，再经 ADFS 进入 SIS
-Class Search；查询课程代码的学期、学分、Grading basis、简介、上课安排、
-容量和选课限制。不会选课、退课或修改任何 SIS 数据。
+Class Search 或 Shopping Cart；查询课程代码的学期、学分、Grading basis、简介、
+上课安排、容量和选课限制，或把教学班加入 / 移出购物车。add 只写购物车，不会点
+最终的 Enroll；remove 不影响已正式选上的课。
 
 示例：
   bb-sync sis course MDS5111                     查 SIS 当前学期的 Python Programming
   bb-sync sis course MDS5111 --term next         查下一个教学学期
   bb-sync sis course MDS5111 MDS5112 --term 2026-27-2
   bb-sync --json sis course MDS5111 --term next   机器可读 JSON
+  bb-sync sis cart                              查看购物车
+  bb-sync sis add 1124                          把 class number 1124 加入购物车
+  bb-sync sis remove 1124                       从购物车移除 class number 1124
 """
 
-app = typer.Typer(help=HELP.splitlines()[0], no_args_is_help=True, add_completion=False)
+app = typer.Typer(
+    help="查询 SIS 课程与购物车（经学校 VPN）", no_args_is_help=True, add_completion=False
+)
 
 
 def _lookup(
@@ -49,6 +55,30 @@ def _lookup(
         _browser, _context, page = connect(p, session)
         client = SisClient(page, console, headed=headed)
         return client.lookup(codes, term=term, career=career)
+
+
+def _cart_action(
+    *,
+    action: str,
+    class_number: str | None,
+    console: Console,
+    headed: bool,
+    keep_open: bool,
+) -> Cart | CartChange:
+    """执行购物车读取或变更（单独成函数以便离线测试替换）。"""
+    with (
+        browser_session(console, headed=headed, keep_open=keep_open) as session,
+        sync_playwright() as p,
+    ):
+        _browser, _context, page = connect(p, session)
+        client = SisClient(page, console, headed=headed)
+        if action == "cart":
+            return client.cart()
+        if class_number is None:
+            raise UsageError("缺少 class number", "示例：bb-sync sis add 1124")
+        if action == "add":
+            return client.add(class_number)
+        return client.remove(class_number)
 
 
 def _optional(value: int | None) -> str:
@@ -101,6 +131,19 @@ def _print_result(console: Console, result: LookupResult) -> None:
         _print_course(console, course, result)
 
 
+def _print_cart(console: Console, cart: Cart) -> None:
+    console.print_raw(f"Shopping Cart  {cart.term_label or '(学期未知)'}")
+    if not cart.items:
+        console.print_raw("  购物车为空")
+        return
+    for item in cart.items:
+        console.print_raw(f"  {item.course_code} {item.section}({item.class_number})  {item.title}")
+        console.print_raw(
+            f"    {item.days_times} | {item.room} | {item.instructor} | "
+            f"{item.units} | {item.status}"
+        )
+
+
 @app.command("course")
 def course(
     ctx: typer.Context,
@@ -140,4 +183,88 @@ def course(
         _print_result(console, result)
 
 
-__all__ = ["HELP", "SUBCOMMAND", "app", "course"]
+def _cart_command(
+    ctx: typer.Context,
+    *,
+    action: str,
+    class_number: str | None,
+    headed: bool,
+    keep_open: bool,
+) -> None:
+    app_ctx: Context = ctx.obj
+    console = app_ctx.console
+    result = _cart_action(
+        action=action,
+        class_number=class_number,
+        console=console,
+        headed=headed,
+        keep_open=keep_open,
+    )
+    console.emit(result.as_dict())
+    if console.json_mode:
+        return
+    if isinstance(result, CartChange):
+        if result.message:
+            console.print_raw(f"提示：{result.message}")
+        _print_cart(console, result.cart)
+    else:
+        _print_cart(console, result)
+
+
+@app.command("cart")
+def cart(
+    ctx: typer.Context,
+    headed: bool = typer.Option(False, "--headed", help="有头模式（首次登录 / 观察页面）"),
+    keep_open: bool = typer.Option(
+        False, "--keep-open", help="跑完保留后台浏览器（连续运行 / 调试用）"
+    ),
+) -> None:
+    """只读查看 SIS 购物车内容。"""
+    _cart_command(
+        ctx,
+        action="cart",
+        class_number=None,
+        headed=headed,
+        keep_open=keep_open,
+    )
+
+
+@app.command("add")
+def add(
+    ctx: typer.Context,
+    class_number: str = typer.Argument(..., help="Class Nbr，如 1124（不是课程代码）"),
+    headed: bool = typer.Option(False, "--headed", help="有头模式（首次登录 / 观察页面）"),
+    keep_open: bool = typer.Option(
+        False, "--keep-open", help="跑完保留后台浏览器（连续运行 / 调试用）"
+    ),
+) -> None:
+    """把教学班加入 SIS 购物车（只进购物车，不正式选课）。"""
+    _cart_command(
+        ctx,
+        action="add",
+        class_number=class_number.strip(),
+        headed=headed,
+        keep_open=keep_open,
+    )
+
+
+@app.command("remove")
+def remove(
+    ctx: typer.Context,
+    class_number: str = typer.Argument(..., help="Class Nbr，如 1124（不是课程代码）"),
+    headed: bool = typer.Option(False, "--headed", help="有头模式（首次登录 / 观察页面）"),
+    keep_open: bool = typer.Option(
+        False, "--keep-open", help="跑完保留后台浏览器（连续运行 / 调试用）"
+    ),
+) -> None:
+    """从 SIS 购物车移除教学班（不影响已正式选上的课）。"""
+    _cart_command(
+        ctx,
+        action="remove",
+        class_number=class_number.strip(),
+        headed=headed,
+        keep_open=keep_open,
+    )
+
+
+__all__ = ["HELP", "SUBCOMMAND", "add", "app", "cart", "course", "remove"]

@@ -23,6 +23,7 @@ bb-sync --json <命令> ...
 - `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
 - `status` 是只读查询，不会提交或修改成绩。
 - `sis course` 只读查询课程目录，不会选课、退课或修改 SIS 数据。
+- `sis cart` 只读；`sis add` / `sis remove` 只改购物车，不会正式选课或退课。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
 - `cte` 会直接提交评教问卷，提交后不能撤回；先跑 `--dry-run` 让用户核对背景题与满意度取值。
 - 已有提交记录时 `submit` 默认会停止。只有用户明确确认“追加提交 / 重交”后才允许使用 `--resubmit`；仍须先预览，再由用户确认 `--yes`，不要擅自重交。
@@ -40,6 +41,9 @@ bb-sync --json <命令> ...
 | 生成待办 | `bb-sync due --course CSC5010` |
 | 列出课程 | `bb-sync course list` |
 | 查询 SIS 课程 | `bb-sync --json sis course MDS5111 --term next` |
+| 查看 SIS 购物车 | `bb-sync --json sis cart` |
+| 加入购物车 | `bb-sync --json sis add 1124` |
+| 移出购物车 | `bb-sync --json sis remove 1124` |
 | 查询提交状态 | `bb-sync --json status --course CSC5010` |
 | 一键完成评教 | `bb-sync cte`（先 `--dry-run` 预览作答） |
 | 包含未提交项 | `bb-sync status --course CSC5010 --all` |
@@ -105,6 +109,22 @@ bb-sync --json sis course MDS5111 --term 2026-27-2
 SIS 只提供 Grading basis（Graded / Pass-Fail），不提供平时作业 / 期中 / 期末的权重；
 不要把 Graded 写成具体考核占比。需要分项考核方式时，只能另查课程网站或课程大纲，并注明来源，
 不要把往年或其他课程的权重当作本学期课程要求。
+
+### 操作 SIS 购物车
+
+```shell
+bb-sync --json sis cart
+bb-sync --json sis add 1124
+bb-sync --json sis remove 1124
+```
+
+参数是 Class Nbr（课程详情里的 `Class Number`），不是课程代码。`add` 只把教学班放进购物车，
+不会点 Enroll 正式选课；`remove` 只从购物车移除，不影响已正式选上的课。
+
+先看 `message` 再判断结果：SIS 拒绝时（例如 `The class number entered is not valid for this term.`
+或 `The last day to enroll has passed.`）会带上原文，此时 `count` 不变，不要报告成功。
+购物车跟随当前开放选课的学期：非该学期的课号会被拒绝，选课窗口未开或已过截止时间也会被拒绝。
+要加另一学期的课，先等对应学期开放选课，并用 `sis course` 确认 class number。
 
 ### 提交带附件的作业
 
