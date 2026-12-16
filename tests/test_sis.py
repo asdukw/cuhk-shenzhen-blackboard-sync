@@ -9,6 +9,7 @@ import pytest
 from bb_sync.core.errors import UsageError
 from bb_sync.sis.models import Course, LookupResult, Meeting, Option, Section
 from bb_sync.sis.parsing import (
+    cart_blocked_hint,
     cart_item_from_cells,
     cart_items_from_rows,
     cart_message,
@@ -16,6 +17,7 @@ from bb_sync.sis.parsing import (
     cart_row_index,
     course_title_from_detail,
     extract_consent,
+    format_sis_date,
     meetings_from_rows,
     parse_course_code,
     parse_optional_int,
@@ -218,6 +220,37 @@ def test_cart_message_parsing() -> None:
     )
     assert "last day to enroll has passed" in cart_message_from_html(html)
     assert cart_message_from_html("<html></html>") == ""
+
+
+def test_format_sis_date() -> None:
+    assert format_sis_date("2026 September 4\n09:00") == "2026-09-04 09:00"
+    assert format_sis_date("2026 September 4") == "2026-09-04"
+    assert format_sis_date("TBA") == "TBA"
+
+
+def test_cart_blocked_hint_explains_term_mismatch() -> None:
+    hint = cart_blocked_hint(
+        message="The class number entered is not valid for this term. Try another.",
+        term_label="2026-27 Term 1",
+    )
+    assert "2026-27 Term 1" in hint
+    assert "不属于该学期" in hint
+    assert "同一条命令" in hint
+
+    with_window = cart_blocked_hint(
+        message="The class number entered is not valid for this term.",
+        term_label="2026-27 Term 1",
+        window="2026-09-04 09:00 - 17:00",
+    )
+    assert "2026-09-04 09:00 - 17:00" in with_window
+
+    closed = cart_blocked_hint(
+        message="You are unable to enroll in this class at this time. The last day to enroll has passed.",
+        term_label="2026-27 Term 1",
+    )
+    assert "选课已经截止" in closed
+
+    assert cart_blocked_hint(message="Something else happened.", term_label="2026-27 Term 1") == ""
 
 
 def test_parse_optional_int() -> None:
@@ -439,6 +472,30 @@ def test_sis_cart_human_output(cli, monkeypatch) -> None:
     assert "Shopping Cart  2026-27 Term 2" in result.stdout
     assert "MDS5111 L01(1124)  Python Programming" in result.stdout
     assert "Mo 18:00 - 20:50 | Administration Bldg E210 | Hongxuan CHEN | 3.00" in result.stdout
+
+
+def test_sis_add_rejected_exits_nonzero_with_hint(cli, monkeypatch) -> None:
+    """SIS 拒绝时以非零退出码结束，stdout 保持为空，提示走 stderr。"""
+    from bb_sync.commands import sis as sis_cmd
+    from bb_sync.sis.models import CartChange
+
+    hint = "购物车现在对应 2026-27 Term 1，这门课不属于该学期。"
+
+    monkeypatch.setattr(
+        sis_cmd,
+        "_cart_action",
+        lambda **kwargs: CartChange(
+            action="add",
+            term_label="2026-27 Term 1",
+            message="The class number entered is not valid for this term.",
+            cart=_sample_cart(),
+            hint=hint,
+        ),
+    )
+    result = cli(["sis", "add", "1124"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert hint in result.stderr
 
 
 def test_sis_empty_cart_human_output(cli, monkeypatch) -> None:

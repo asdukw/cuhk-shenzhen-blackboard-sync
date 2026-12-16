@@ -319,6 +319,62 @@ def cart_message_from_html(html: str) -> str:
     return clean_text(text.replace("&nbsp;", " "))
 
 
+def cart_blocked_hint(*, message: str, term_label: str, window: str = "") -> str:
+    """把 SIS 的拒绝原因翻译成用户能直接照做的中文提示。
+
+    只在识别到“学期不匹配”或“选课窗口已关闭”时返回提示；其他错误返回空字符串，
+    由调用方原样展示 SIS 原文，避免编造原因。
+    """
+    normalized = clean_text(message).casefold()
+    term = clean_text(term_label) or "当前学期"
+    if "not valid for this term" in normalized:
+        parts = [f"购物车现在对应 {term}，这门课不属于该学期。"]
+        if window:
+            parts.append(f"{term} 的选课窗口是 {window}。")
+        parts.append("等目标学期开放选课后，再运行同一条命令即可加入购物车。")
+        return "".join(parts)
+    if "last day to enroll has passed" in normalized:
+        parts = [f"{term} 的选课已经截止，SIS 不再接受加入购物车。"]
+        if window:
+            parts.append(f"该学期窗口是 {window}。")
+        parts.append("下一个学期开放选课后可以再用同一条命令。")
+        return "".join(parts)
+    return ""
+
+
+_SIS_MONTHS = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+_SIS_DATE_RE = re.compile(
+    r"(\d{4})\s+([A-Za-z]+)\s+(\d{1,2})(?:\s+(\d{1,2}:\d{2}))?",
+)
+
+
+def format_sis_date(text: str) -> str:
+    """把 SIS 的 ``2026 September 4 09:00`` 转成 ``2026-09-04 09:00``。"""
+    match = _SIS_DATE_RE.search(clean_text(text))
+    if not match:
+        return clean_text(text)
+    month = _SIS_MONTHS.get(match.group(2).casefold())
+    if month is None:
+        return clean_text(text)
+    date = f"{int(match.group(1)):04d}-{month:02d}-{int(match.group(3)):02d}"
+    if match.group(4):
+        return f"{date} {match.group(4)}"
+    return date
+
+
 __all__ = [
     "CourseCode",
     "SectionHeading",
@@ -327,9 +383,11 @@ __all__ = [
     "cart_items_from_rows",
     "cart_message",
     "cart_message_from_html",
+    "cart_blocked_hint",
     "cart_row_index",
     "course_title_from_detail",
     "extract_consent",
+    "format_sis_date",
     "meetings_from_rows",
     "parse_course_code",
     "parse_optional_int",

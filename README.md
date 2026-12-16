@@ -312,6 +312,7 @@ bb-sync --json sis cart
 （`The class number entered is not valid for this term.`），Term 1 已过截止时间则返回
 `The last day to enroll has passed.`。这些拒绝原因会原样输出到 `message`，不会伪装成成功。
 等下学期选课窗口开放后，同样的命令即可加入 Term 2 的课。
+被 SIS 拒绝时命令以非零退出码结束，`message` 保留 SIS 原文，`hint` 给出中文建议。
 
 ### 给 Agent 安装技能
 

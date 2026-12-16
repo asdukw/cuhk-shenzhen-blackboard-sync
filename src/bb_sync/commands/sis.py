@@ -9,7 +9,7 @@ from playwright.sync_api import sync_playwright
 
 from bb_sync.browser.launcher import browser_session, connect
 from bb_sync.context import Context
-from bb_sync.core.errors import UsageError
+from bb_sync.core.errors import BbSyncError, UsageError
 from bb_sync.core.output import Console
 from bb_sync.sis.client import SisClient
 from bb_sync.sis.models import Cart, CartChange, Course, LookupResult
@@ -200,6 +200,11 @@ def _cart_command(
         headed=headed,
         keep_open=keep_open,
     )
+    if isinstance(result, CartChange) and result.hint:
+        raise BbSyncError(
+            f"{result.action} 未生效：SIS 拒绝了这次购物车操作",
+            result.hint,
+        )
     console.emit(result.as_dict())
     if console.json_mode:
         return

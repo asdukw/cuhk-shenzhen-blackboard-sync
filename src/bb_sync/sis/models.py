@@ -163,12 +163,14 @@ class CartChange:
     term_label: str
     message: str
     cart: Cart
+    hint: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "action": self.action,
             "term": self.term_label,
             "message": self.message,
+            "hint": self.hint,
             "count": len(self.cart.items),
             "items": [item.as_dict() for item in self.cart.items],
         }

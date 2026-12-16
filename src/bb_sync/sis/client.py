@@ -39,6 +39,7 @@ from bb_sync.sis.models import (
 from bb_sync.sis.parsing import (
     CourseCode,
     SectionHeading,
+    cart_blocked_hint,
     cart_items_from_rows,
     cart_message,
     cart_message_from_html,
@@ -46,6 +47,7 @@ from bb_sync.sis.parsing import (
     clean_text,
     course_title_from_detail,
     extract_consent,
+    format_sis_date,
     meetings_from_rows,
     parse_optional_int,
     parse_section_label,
@@ -77,6 +79,9 @@ CART_TERM_TEXT = "[id='DERIVED_REGFRM1_SSR_STDNTKEY_DESCR$5$']"
 CART_ROW = "tr[id^='trSSR_REGFORM_VW']"
 CART_ADD_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_ADDTOLIST2']"
 CART_DELETE_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_DELETE']"
+
+SIS_HOMEPAGE = SIS_HOME
+ENROLL_APPT_ROW = "tr[id^='trSTDNT_ENRL_A_VW']"
 
 DETAIL_TITLE = "[id='DERIVED_CLSRCH_DESCR200']"
 DETAIL_STATUS = "[id='win0divSSR_CLS_DTL_WRK_SSR_DESCRSHORT']"
@@ -322,6 +327,67 @@ class SisClient:
             if isinstance(href, str) and href:
                 return href
         return None
+
+    def enrollment_window(self) -> str:
+        """读取当前选课窗口，格式化成 ``2026-09-04 09:00 - 17:00``。
+
+        SIS 只对当前开放选课的学期返回 appointment；查不到时返回空字符串，
+        提示里就不写具体日期，避免编造。
+        """
+        try:
+            self._goto(SIS_HOMEPAGE, "SIS 首页")
+            href: str | None = None
+            for target in (self._page, *self._page.frames):
+                try:
+                    href = target.eval_on_selector_all(
+                        "a",
+                        "els => els.map(e => e.href || '').find(h => h.includes('SSR_SSENRL_APPT'))",
+                    )
+                except (PWTimeout, PWError):
+                    continue
+                if isinstance(href, str) and href:
+                    break
+                href = None
+            if not href:
+                return ""
+            self._goto(href, "SIS Enrollment Dates")
+            target = self._wait_for_form_or_appointments()
+            rows = target.eval_on_selector_all(
+                ENROLL_APPT_ROW,
+                """
+                rows => rows.map(row => Array.from(row.querySelectorAll('td'))
+                  .map(td => (td.innerText || '').trim()))
+                """,
+            )
+        except (PWTimeout, PWError, BbSyncError):
+            return ""
+        if not isinstance(rows, list):
+            return ""
+        for row in rows:
+            if not isinstance(row, list) or len(row) < 3:
+                continue
+            begins = clean_text(str(row[1]))
+            ends = clean_text(str(row[2]))
+            if begins and ends:
+                end_time = format_sis_date(ends).split(" ")[-1]
+                if ":" not in end_time:
+                    return format_sis_date(begins)
+                return f"{format_sis_date(begins)} - {end_time}"
+        return ""
+
+    def _wait_for_form_or_appointments(self, timeout_ms: int = 15000) -> Page | Frame:
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            for target in (self._frame(), self._page):
+                if target is None:
+                    continue
+                try:
+                    if target.locator(ENROLL_APPT_ROW).count():
+                        return target
+                except (PWTimeout, PWError):
+                    pass
+            self._page.wait_for_timeout(300)
+        raise SisError("SIS 没有返回 Enrollment Dates", "先加 --headed --keep-open 观察页面")
 
     def open(self) -> None:
         """登录 VPN 与 SIS，并停在 Class Search 表单。"""
@@ -717,12 +783,24 @@ class SisClient:
             ),
             label=f"加入 {class_number}",
         )
-        if "not valid for this term" in page.message.casefold():
-            self._console.hint(
-                f"购物车当前学期是 {page.term_label or '未知'}；SIS 只允许加入当前开放选课学期的课"
-            )
+        window = ""
+        if "not valid for this term" in page.message.casefold() or (
+            "last day to enroll has passed" in page.message.casefold()
+        ):
+            window = self.enrollment_window()
+        hint = cart_blocked_hint(
+            message=page.message,
+            term_label=page.term_label,
+            window=window,
+        )
         cart = Cart(term_label=page.term_label, items=page.items)
-        return CartChange(action="add", term_label=page.term_label, message=page.message, cart=cart)
+        return CartChange(
+            action="add",
+            term_label=page.term_label,
+            message=page.message,
+            cart=cart,
+            hint=hint,
+        )
 
     def remove(self, class_number: str) -> CartChange:
         """从购物车移除指定 class number。"""
@@ -808,7 +886,10 @@ class SisClient:
             )
         cart = Cart(term_label=page.term_label, items=page.items)
         return CartChange(
-            action="remove", term_label=page.term_label, message=page.message, cart=cart
+            action="remove",
+            term_label=page.term_label,
+            message=page.message,
+            cart=cart,
         )
 
     def _submit_row_action(
