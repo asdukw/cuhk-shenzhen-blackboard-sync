@@ -58,8 +58,12 @@ def default_skills_dir() -> Path:
 
 
 def bundled_skill_dir() -> Path:
-    """返回 wheel / 源码里随包分发的技能目录。"""
-    return Path(__file__).resolve().parents[1] / "skills" / SKILL_NAME
+    """返回 wheel 或标准仓库布局里随包分发的技能目录。"""
+    package_root = Path(__file__).resolve().parents[1]
+    wheel_skill = package_root / "skills" / SKILL_NAME
+    if (wheel_skill / "SKILL.md").is_file():
+        return wheel_skill
+    return package_root.parents[1] / "skills" / SKILL_NAME
 
 
 def target_dir(skills_dir: Path | None = None) -> Path:

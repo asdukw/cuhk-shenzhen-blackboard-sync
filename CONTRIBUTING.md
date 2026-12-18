@@ -69,6 +69,7 @@ uv run pyright
 - 注释 / docstring 用中文，解释职责与「为什么」；模块 docstring 说明该模块的关键约束。
 - 全面类型标注，模块头统一 `from __future__ import annotations`。
 - 面向用户的错误信息要带可操作的 hint（下一步敲什么命令）。
+- `bb-sync` agent skill 的规范源在 `skills/bb-sync/`；wheel 由 Hatch 自动复制到包内，不要维护第二份副本。
 
 ## 提交习惯
 

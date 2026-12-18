@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,11 @@ def test_bundled_skill_contains_entrypoint_and_metadata() -> None:
     source = skill.bundled_skill_dir()
     assert (source / "SKILL.md").is_file()
     assert (source / "agents" / "openai.yaml").is_file()
+
+
+def test_bundled_skill_uses_repository_standard_path() -> None:
+    expected = Path(__file__).resolve().parents[1] / "skills" / "bb-sync"
+    assert skill.bundled_skill_dir() == expected
 
 
 def test_install_skill_copies_manifest_and_reports_up_to_date(tmp_path) -> None:

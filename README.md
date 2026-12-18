@@ -332,6 +332,13 @@ bb-sync skill install --dir ~/.codex/skills
 
 首次安装 bb-sync 后，第一次运行普通命令会自动安装技能；`skill` 子命令本身不会触发自动安装 / 更新，方便先用 `skill status` 检查。`skill status` 会区分「已是最新」「有更新」「已修改」「非 bb-sync 管理」。已安装且未被手改的技能会在下次普通命令时自动更新；手动改过技能后，更新会拒绝覆盖，确认不需要保留修改时加 `--force`。
 
+这份技能也遵循标准 `skills/<name>/SKILL.md` 布局，可以直接从 GitHub（并由 skills.sh 索引）安装或更新：
+
+```shell
+npx skills add asdukw/cuhk-shenzhen-blackboard-sync --skill bb-sync -g
+npx skills update bb-sync -g
+```
+
 ## 遇到问题
 
 - **`bb-sync` 找不到**：重开终端，或执行 `uv tool update-shell`。

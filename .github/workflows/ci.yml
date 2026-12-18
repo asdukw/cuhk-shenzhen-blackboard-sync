@@ -84,6 +84,10 @@ jobs:
           # CLI 结构断言：无参数出帮助且退出码 0
           bb-sync >/dev/null
           test $? -eq 0
+          # 验证标准 skills/bb-sync 源确实被 wheel 打包并可由 skill 命令安装。
+          bb-sync --json skill install --dir /tmp/bb-sync-skills > skill.json
+          python -c 'import json; d=json.load(open("skill.json")); assert d["state"] == "up_to_date"'
+          test -f /tmp/bb-sync-skills/bb-sync/SKILL.md
           # 未知命令退出码 2（用法错误）。
           # 注意 GitHub Actions 的 run 默认 set -e，非零退出会立刻中断脚本，
           # 因此必须用 || true（或 if !）兜住，才能拿到 $? 做断言。
