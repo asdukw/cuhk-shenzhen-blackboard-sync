@@ -124,7 +124,7 @@ course_dirs:
 
 ```yaml
 keywords:
-  assignments: ["assignment", "homework", "作业", "hw"]
+  assignments: ["assignment", "assessment", "group project", "homework", "作业", "hw"]
   tutorials: ["tutorial", "lab", "实验", "指导", "recitation"]
   lectures: ["lecture", "课件", "讲义", "slides", "notes", "note"]
 ```
@@ -135,8 +135,11 @@ keywords:
 | `tutorials/` | 实验/指导类 |
 | `lectures/` | 其余全部（未命中任何关键词的兜底分类） |
 
-- 匹配规则是「包含即命中」，大小写不敏感；匹配顺序：assignments → tutorials → lectures
-- 优先看 **文件标题**，标题没命中再看 **内容区名称**，都没命中归 `lectures/`
+- 匹配大小写不敏感；英文关键词按**整词**匹配（允许复数 `-s` / `-es` 以及紧跟数字，
+  如 `hw1`、`lectures`），避免 `lab` 误命中 `Syllabus` 这类单词内部子串；中文关键词按包含匹配
+- 匹配顺序：assignments → tutorials → lectures
+- 优先看 **文件标题**，标题没命中再看 **内容区文件夹路径**（含父级子文件夹名称），
+  都没命中归 `lectures/`
 - 想让某类文件换目录，加关键词即可，比如把 `quiz` 归入 tutorials：
   `tutorials: [..., "quiz"]`
 
@@ -170,7 +173,7 @@ course_dirs:
   MDS5122: DL
 
 keywords:
-  assignments: ["assignment", "homework", "作业", "hw"]
+  assignments: ["assignment", "assessment", "group project", "homework", "作业", "hw"]
   tutorials: ["tutorial", "lab", "实验", "指导"]
   lectures: ["lecture", "课件", "slides"]
 

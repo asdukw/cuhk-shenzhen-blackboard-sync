@@ -19,7 +19,7 @@ course_dirs:
 # 内容归类关键词：按内容区/条目标题匹配，命中即归入对应子文件夹
 # 顺序：先匹配 assignments，再 tutorials，其余归 lectures
 keywords:
-  assignments: ["assignment", "homework", "作业", "hw"]
+  assignments: ["assignment", "assessment", "group project", "homework", "作业", "hw"]
   tutorials: ["tutorial", "lab", "实验", "指导", "recitation"]
   lectures: ["lecture", "课件", "讲义", "slides", "notes", "note"]
 

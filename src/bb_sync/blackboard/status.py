@@ -111,6 +111,8 @@ def _collect_area_links(
     visited: set[str],
     links: list[AssignmentLink],
     seen: set[str],
+    *,
+    menu_ids: set[str] | None = None,
 ) -> None:
     """递归收集一个内容区（含子文件夹）里的作业提交入口。"""
     if depth > max_depth or url in visited:
@@ -151,8 +153,21 @@ def _collect_area_links(
     subs = page.eval_on_selector_all("a[href*='listContent.jsp']", _ANCHOR_JS)
     for sub in subs:
         sub_url = str(sub.get("href") or "")
-        if sub_url:
-            _collect_area_links(page, sub_url, depth + 1, max_depth, visited, links, seen)
+        if not sub_url:
+            continue
+        match = _ID_RE.search(sub_url)
+        if match and menu_ids and match.group(1) in menu_ids:
+            continue
+        _collect_area_links(
+            page,
+            sub_url,
+            depth + 1,
+            max_depth,
+            visited,
+            links,
+            seen,
+            menu_ids=menu_ids,
+        )
 
 
 def scrape_assignment_links(
@@ -170,8 +185,18 @@ def scrape_assignment_links(
     links: list[AssignmentLink] = []
     seen: set[str] = set()
     visited: set[str] = set()
+    menu_ids = {match.group(1) for url, _ in menu if (match := _ID_RE.search(url))}
     for area_url, _area_name in menu:
-        _collect_area_links(page, area_url, 1, max_depth, visited, links, seen)
+        _collect_area_links(
+            page,
+            area_url,
+            1,
+            max_depth,
+            visited,
+            links,
+            seen,
+            menu_ids=menu_ids,
+        )
     console.debug(f"[status] {course.code or course.title}: {len(links)} 个作业入口")
     return links
 

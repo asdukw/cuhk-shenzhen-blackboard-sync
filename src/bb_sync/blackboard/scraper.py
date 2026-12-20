@@ -17,6 +17,7 @@ import time
 from collections.abc import Iterator
 from contextlib import suppress
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 from playwright.sync_api import Page
@@ -35,15 +36,32 @@ from bb_sync.core.output import Console
 # ---------------------------------------------------------------- 文本工具
 
 
+@lru_cache(maxsize=512)
+def _keyword_pattern(keyword: str) -> re.Pattern[str]:
+    """编译单个关键词的匹配规则。
+
+    英文关键词按「词」匹配（允许复数 ``-s`` / ``-es``，紧跟数字如 ``hw1``，以及
+    CamelCase 拼接如 ``PropLogicHomeWork2026``），避免 ``lab`` 命中 ``Syllabus``、
+    ``collaborate`` 这类单词内部子串；中文关键词仍按包含匹配。
+    """
+    escaped = re.escape(keyword)
+    if re.search(r"[A-Za-z]", keyword):
+        # 词边界之外也认 CamelCase 拼接（PropLogicHomeWork2026 里的 HomeWork），
+        # 但前一个字符是小写、当前字符是小写时不算边界（Syllabus 里的 lab）。
+        body = rf"(?i:{escaped}(?:e?s)?)"
+        return re.compile(rf"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])){body}(?![A-Za-z])")
+    return re.compile(escaped, re.IGNORECASE)
+
+
 def match_category(text: str, keywords: dict) -> str | None:
     """命中关键词返回分类，未命中返回 None（由调用方决定默认值）。"""
-    t = (text or "").lower()
+    t = text or ""
     for cat in ("assignments", "tutorials"):  # 优先级高的先匹配
         for kw in keywords.get(cat, []):
-            if kw.lower() in t:
+            if kw and _keyword_pattern(kw.casefold()).search(t):
                 return cat
     for kw in keywords.get("lectures", []):
-        if kw.lower() in t:
+        if kw and _keyword_pattern(kw.casefold()).search(t):
             return "lectures"
     return None
 
@@ -73,6 +91,16 @@ _STOP_WORDS = {
     "TERM",
     "PART",
 }
+
+
+#: Blackboard 内容区 URL 里的 content_id，形如 ``_691169_1``
+_CONTENT_ID_RE = re.compile(r"content_id=(_\d+_1)")
+
+
+def content_id(href: str) -> str | None:
+    """从 ``listContent.jsp`` 链接提取 Blackboard content_id；提取不到返回 None。"""
+    match = _CONTENT_ID_RE.search(href or "")
+    return match.group(1) if match else None
 
 
 def make_slug(course: Course) -> str:
@@ -182,10 +210,9 @@ def collect_menu_links(page: Page, course: Course) -> list[tuple[str, str]]:
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
     for href, name in pairs:
-        m = re.search(r"content_id=(_\d+_1)", href)
-        if not m:
+        cid = content_id(href)
+        if not cid:
             continue
-        cid = m.group(1)
         if cid in seen:
             continue
         seen.add(cid)
@@ -254,8 +281,16 @@ def find_files(
     max_depth: int,
     keywords: dict,
     visited: set[str],
+    *,
+    menu_ids: set[str] | None = None,
 ) -> list[FileItem]:
-    """递归抓取内容页中的附件（bbcswebdav）与子文件夹。"""
+    """递归抓取内容页中的附件（bbcswebdav）与子文件夹。
+
+    ``area_name`` 可能是内容区路径（如 ``Assignments and Exams / Homework Solutions``）：
+    分类时标题优先，其次从最具体到最上层逐段匹配内容区名，子文件夹不会再丢掉父级语义。
+    ``menu_ids`` 是课程左侧顶层菜单的 content_id——每个内容页上都能看到这些链接，
+    递归时必须排除，否则第一个内容区会提前吞掉其它顶层区并耗尽 ``max_depth``。
+    """
     if depth > max_depth or url in visited:
         return []
     visited.add(url)
@@ -268,7 +303,7 @@ def find_files(
         return []
 
     items: list[FileItem] = []
-    # 附件：优先级「文件名关键词 > 内容区名关键词」
+    # 附件：优先级「文件名关键词 > 内容区路径关键词」
     files = page.eval_on_selector_all(
         "a[href*='bbcswebdav']", "els => els.map(e => [e.href, (e.innerText || '').trim()])"
     )
@@ -283,7 +318,7 @@ def find_files(
             )
         )
 
-    # 子文件夹：内容区里的 listContent.jsp 条目
+    # 子文件夹：内容区里的 listContent.jsp 条目；排除左侧顶层菜单链接
     if depth < max_depth:
         subs = page.eval_on_selector_all(
             "a[href*='listContent.jsp']",
@@ -291,12 +326,23 @@ def find_files(
         )
         seen_sub: set[str] = set()
         for href, sub_name in subs:
-            m = re.search(r"content_id=(_\d+_1)", href)
-            if not m or m.group(1) in seen_sub:
+            cid = content_id(href)
+            if not cid or cid in seen_sub:
                 continue
-            seen_sub.add(m.group(1))
+            if menu_ids and cid in menu_ids:
+                continue
+            seen_sub.add(cid)
+            label = sub_name.strip() if sub_name else cid
+            child_area = area_name if not label or label == area_name else f"{area_name} / {label}"
             items += find_files(
-                page, href, sub_name or area_name, depth + 1, max_depth, keywords, visited
+                page,
+                href,
+                child_area,
+                depth + 1,
+                max_depth,
+                keywords,
+                visited,
+                menu_ids=menu_ids,
             )
     return items
 
@@ -806,6 +852,7 @@ __all__ = [
     "categorize",
     "build_announcements_markdown",
     "collect_menu_links",
+    "content_id",
     "find_files",
     "make_slug",
     "match_category",

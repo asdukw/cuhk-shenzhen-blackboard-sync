@@ -26,7 +26,7 @@ from bb_sync.core.errors import ConfigError
 ENV_PREFIX = "BB_SYNC_"
 
 DEFAULT_KEYWORDS: dict[str, list[str]] = {
-    "assignments": ["assignment", "homework", "作业", "hw"],
+    "assignments": ["assignment", "assessment", "group project", "homework", "作业", "hw"],
     "tutorials": ["tutorial", "lab", "实验", "指导", "recitation"],
     "lectures": ["lecture", "课件", "讲义", "slides", "notes", "note"],
 }
@@ -106,7 +106,7 @@ course_dirs: {}
 
 # 内容归类关键词：先匹配 assignments，再 tutorials，其余归 lectures
 keywords:
-  assignments: ["assignment", "homework", "作业", "hw"]
+  assignments: ["assignment", "assessment", "group project", "homework", "作业", "hw"]
   tutorials: ["tutorial", "lab", "实验", "指导", "recitation"]
   lectures: ["lecture", "课件", "讲义", "slides", "notes", "note"]
 

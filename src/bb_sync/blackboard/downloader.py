@@ -33,8 +33,14 @@ from bb_sync.blackboard.models import FileItem
 from bb_sync.blackboard.scraper import sanitize_filename
 from bb_sync.core.errors import NetworkError
 
-#: 作业编号，用于归入 ``assignments/hwN/``
-HW_NUM = re.compile(r"(?:hw|home\s*work|set|assignment)\D{0,3}(\d{1,2})", re.I)
+#: 作业编号，用于归入 ``assignments/hwN/``。
+#: 英文前缀要求左侧不是字母，避免 ``dataset1`` / ``reset2`` / ``subset3`` 里的
+#: ``set`` 被当成题号；同时允许 ``DDA5002HW1`` 这类前面紧跟课程代码的写法。
+HW_NUM = re.compile(
+    r"(?<![A-Za-z])(?:hw|home\s*work|assignment|(?:problem\s*)?set|作业)"
+    r"\s*#?\s*(\d{1,2})(?!\d)",
+    re.I,
+)
 
 #: 大于该体积的文件才参与「体积+后缀」去重
 SIZE_DEDUP_THRESHOLD = 50_000
@@ -192,14 +198,16 @@ def _content_length(headers) -> int | None:
         return None
 
 
-def category_dir(course_dir: Path, item: FileItem) -> Path:
+def category_dir(course_dir: Path, item: FileItem, *, name: str | None = None) -> Path:
     """条目落盘目录；作业按 hwN 归档，对齐已有目录习惯。
 
+    ``name`` 可传入探测后的真实文件名（页面显示名可能只是 "Download" 或不含编号）；
     对外的唯一含义是「这个条目会写到哪里」，汇总明细与真实写入共用它。
     """
     cat_dir = course_dir / item.category
-    if item.category == "assignments" and item.name:
-        m = HW_NUM.search(item.name)
+    target_name = name or item.name
+    if item.category == "assignments" and target_name:
+        m = HW_NUM.search(target_name)
         if m:
             cat_dir = cat_dir / f"hw{int(m.group(1))}"
     return cat_dir
@@ -265,8 +273,8 @@ class DownloadSession:
 
         状态取值：``downloaded`` / ``exists`` / ``would-download`` / ``empty``。
         """
-        cat_dir = category_dir(course_dir, item)
         name, size = self.probe(item)
+        cat_dir = category_dir(course_dir, item, name=name)
 
         already = _index_match(index, name, size)
         if already is not None:

@@ -211,16 +211,27 @@ def sync_course(
     all_items: list[FileItem] = []
     visited: set[str] = set()
     menu = scraper.collect_menu_links(page, course)
+    menu_ids = {cid for url, _ in menu if (cid := scraper.content_id(url))}
     areas = ", ".join(n for _, n in menu) or "(无)"
     console.line(("    内容区: ", STYLE_MUTED), (areas, STYLE_TEXT))
     for area_url, area_name in menu:
         all_items += scraper.find_files(
-            page, area_url, area_name, 1, settings.max_depth, keywords, visited
+            page,
+            area_url,
+            area_name,
+            1,
+            settings.max_depth,
+            keywords,
+            visited,
+            menu_ids=menu_ids,
         )
 
-    # 去重（同一文件可能出现在多个位置）
+    # 去重（同一文件可能出现在多个位置）。按分类优先级排序后处理，
+    # 让同一文件名同时出现在具体内容区（assignments/tutorials）与兜底 lectures 时，
+    # 落盘位置不随左侧菜单顺序变化。
+    priority = {"assignments": 0, "tutorials": 1, "lectures": 2}
     uniq: dict[str, FileItem] = {}
-    for item in all_items:
+    for item in sorted(all_items, key=lambda entry: priority.get(entry.category, 3)):
         uniq.setdefault(item.url, item)
     console.line(
         ("    发现 ", STYLE_MUTED),
@@ -240,7 +251,14 @@ def sync_course(
         stats.bump(status)
         if status == "downloaded":
             _record_saved(stats, label, course_dir, item, name)
-        _log_item(console, status, item.category, name)
+        display_category = item.category
+        if status == "exists":
+            # 已有文件可能按自己的分类目录归档（如同名副本已在 assignments/）；
+            # 日志按实际所在目录显示，避免出现 ``[lectures] assignments/...``。
+            first = name.split("/", 1)[0]
+            if first in priority:
+                display_category = first
+        _log_item(console, status, display_category, name)
 
 
 def _record_saved(
@@ -249,9 +267,10 @@ def _record_saved(
     """把本次新落盘的文件记入明细，供末尾汇总与 ``--json`` 使用。
 
     落盘位置直接复用 :func:`bb_sync.blackboard.downloader.category_dir`，
-    与真实写入保持同一套目录规则（作业会落到 ``assignments/hwN/``）。
+    与真实写入保持同一套目录规则（作业会落到 ``assignments/hwN/``；编号以实际
+    下载文件名 ``name`` 为准，避免页面显示名不含 hwN 时明细与落盘不一致）。
     """
-    target = downloader.category_dir(course_dir, item) / name
+    target = downloader.category_dir(course_dir, item, name=name) / name
     stats.files.append(
         SavedFile(
             course=course_label,

@@ -755,6 +755,202 @@ def test_match_category_is_case_insensitive() -> None:
     assert match_category("HOMEWORK 1", DEFAULT_KEYWORDS) == "assignments"
 
 
+def test_match_category_does_not_hit_inside_words() -> None:
+    """短关键词按整词匹配：Syllabus 不能被 lab 命中而进 tutorials。"""
+    from bb_sync.blackboard.scraper import match_category
+    from bb_sync.core.config import DEFAULT_KEYWORDS
+
+    assert match_category("Syllabus.pdf", DEFAULT_KEYWORDS) is None
+    assert match_category("Collaborative notes", DEFAULT_KEYWORDS) == "lectures"
+    assert match_category("Assessment Scheme", DEFAULT_KEYWORDS) == "assignments"
+    assert match_category("Lab 1", DEFAULT_KEYWORDS) == "tutorials"
+    assert match_category("Labs", DEFAULT_KEYWORDS) == "tutorials"
+    assert match_category("hw1.pdf", DEFAULT_KEYWORDS) == "assignments"
+    assert match_category("Assignments", DEFAULT_KEYWORDS) == "assignments"
+    # 连写的 CamelCase 词仍要识别（PropLogicHomeWork2026 是 HW5 题目）
+    assert match_category("PropLogicHomeWork2026.pdf", DEFAULT_KEYWORDS) == "assignments"
+    assert match_category("Content / Group Project", DEFAULT_KEYWORDS) == "assignments"
+
+
+class _FakeFolderPage:
+    """只实现 find_files 会用到的 goto / 等待 / 选择器接口。"""
+
+    def __init__(self, pages: dict[str, dict[str, list]]) -> None:
+        self.pages = pages
+        self.url = ""
+
+    def goto(self, url: str, **kwargs):
+        self.url = url
+
+        class _Resp:
+            status = 200
+
+        return _Resp()
+
+    def wait_for_selector(self, *args, **kwargs) -> None:
+        return None
+
+    def wait_for_load_state(self, *args, **kwargs) -> None:
+        return None
+
+    def wait_for_timeout(self, *args, **kwargs) -> None:
+        return None
+
+    def eval_on_selector_all(self, selector: str, script: str = ""):
+        data = self.pages.get(self.url, {})
+        if "bbcswebdav" in selector:
+            return data.get("files", [])
+        if "listContent.jsp" in selector:
+            return data.get("folders", [])
+        return []
+
+
+def _content_link(cid: str, name: str) -> list[str]:
+    return [
+        f"https://bb.cuhk.edu.cn/webapps/blackboard/content/listContent.jsp?content_id={cid}&mode=reset",
+        name,
+    ]
+
+
+def test_find_files_skips_menu_links_and_keeps_ancestor_folder_semantics() -> None:
+    """顶层菜单链接不能被当成子文件夹提前消费，内容区父路径要参与归类。"""
+    from bb_sync.blackboard.scraper import find_files
+    from bb_sync.core.config import DEFAULT_KEYWORDS
+
+    url_a = "https://bb/a"
+    url_b = "https://bb/b"
+    url_c = _content_link("_3_1", "Assignments")[0]
+    url_d = _content_link("_4_1", "Week 1")[0]
+    menu_ids = {"_1_1", "_2_1"}
+    pages = {
+        url_a: {
+            "files": [["https://bb/f/syllabus", "Syllabus.pdf"]],
+            "folders": [
+                _content_link("_2_1", "Tutorials"),  # 顶层菜单链接，应跳过
+                _content_link("_3_1", "Assignments"),
+            ],
+        },
+        url_b: {
+            "files": [["https://bb/f/a1", "Assignment_1.pdf"]],
+            "folders": [_content_link("_4_1", "Week 1")],
+        },
+        url_c: {
+            "files": [["https://bb/f/solution", "solution.pdf"]],
+            "folders": [],
+        },
+        url_d: {
+            "files": [["https://bb/f/handout", "handout.pdf"]],
+            "folders": [],
+        },
+    }
+    visited: set[str] = set()
+    page = _FakeFolderPage(pages)
+
+    a_items = find_files(
+        page,  # type: ignore[arg-type]
+        url_a,
+        "Content",
+        1,
+        2,
+        DEFAULT_KEYWORDS,
+        visited,
+        menu_ids=menu_ids,
+    )
+
+    assert url_b not in visited  # 顶层菜单没有被 A 的递归吞掉
+    assert [(item.name, item.category) for item in a_items] == [
+        ("Syllabus.pdf", "lectures"),
+        ("solution.pdf", "assignments"),
+    ]
+
+    b_items = find_files(
+        page,  # type: ignore[arg-type]
+        url_b,
+        "Tutorials",
+        1,
+        2,
+        DEFAULT_KEYWORDS,
+        visited,
+        menu_ids=menu_ids,
+    )
+
+    assert [(item.name, item.category) for item in b_items] == [
+        ("Assignment_1.pdf", "assignments"),
+        ("handout.pdf", "tutorials"),
+    ]
+
+
+def test_status_area_walk_skips_menu_links_and_reaches_subfolders() -> None:
+    """status 收集提交入口时也要排除顶层菜单，避免后续内容区的子文件夹漏掉。"""
+    from bb_sync.blackboard import status
+
+    class _FakeStatusPage:
+        def __init__(self) -> None:
+            self.url = ""
+
+        def goto(self, url: str, **kwargs):
+            self.url = url
+
+            class _Resp:
+                status = 200
+
+            return _Resp()
+
+        def wait_for_timeout(self, *args, **kwargs) -> None:
+            return None
+
+        def eval_on_selector_all(self, selector: str, script: str = ""):
+            if "uploadAssignment" in selector:
+                if self.url == url_c:
+                    return [
+                        {
+                            "href": "https://bb/webapps/assignment/uploadAssignment"
+                            "?course_id=_1_1&content_id=_9_1",
+                            "text": "HW1",
+                            "title": "",
+                        }
+                    ]
+                return []
+            if "listContent.jsp" in selector:
+                if self.url == url_a:
+                    return [{"href": _content_link("_2_1", "B")[0], "text": "B", "title": ""}]
+                if self.url == url_b:
+                    return [{"href": _content_link("_3_1", "HW1")[0], "text": "HW1", "title": ""}]
+            return []
+
+    url_a = "https://bb/a"
+    url_b = "https://bb/b"
+    url_c = _content_link("_3_1", "HW1")[0]
+    page = _FakeStatusPage()
+    links: list = []
+    seen: set[str] = set()
+    visited: set[str] = set()
+    menu_ids = {"_1_1", "_2_1"}
+
+    status._collect_area_links(
+        page,  # type: ignore[arg-type]
+        url_a,
+        1,
+        2,
+        visited,
+        links,
+        seen,
+        menu_ids=menu_ids,
+    )
+    status._collect_area_links(
+        page,  # type: ignore[arg-type]
+        url_b,
+        1,
+        2,
+        visited,
+        links,
+        seen,
+        menu_ids=menu_ids,
+    )
+
+    assert [link.content_id for link in links] == ["_9_1"]
+
+
 def test_make_slug_with_code() -> None:
     from bb_sync.blackboard.models import Course
     from bb_sync.blackboard.scraper import make_slug
@@ -2322,6 +2518,50 @@ def test_sync_course_records_new_files_with_course_and_category(
     assert Path(saved.path) == course_dir / "assignments" / "hw1" / "Homework 1.pdf"
 
 
+def test_sync_course_prefers_specific_category_for_duplicate_names(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """同名文件同时挂在 lectures 与 assignments 内容区时先处理 assignments。"""
+    from bb_sync.blackboard.models import Course, FileItem, SyncStats
+    from bb_sync.core import service
+    from bb_sync.core.config import Settings
+    from bb_sync.core.output import Console
+
+    course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    lecture = FileItem(name="Project.zip", url="https://bb/lectures/project", category="lectures")
+    assignment = FileItem(
+        name="Project.zip", url="https://bb/assignments/project", category="assignments"
+    )
+    seen: list[tuple[str, str]] = []
+
+    class FakeDownloads:
+        def download_item(self, item, course_dir, dry_run, index):
+            seen.append((item.category, item.url))
+            return ("downloaded", "Project.zip")
+
+    monkeypatch.setattr(
+        service.scraper, "collect_menu_links", lambda page, course: [("https://bb/area", "内容")]
+    )
+    monkeypatch.setattr(
+        service.scraper, "find_files", lambda *args, **kwargs: [lecture, assignment]
+    )
+    service.sync_course(
+        None,
+        course,
+        tmp_path / "CSC5010_AI",
+        service.SyncOptions(
+            settings=Settings(root=str(tmp_path), announcements=False),
+            config_path=tmp_path / "config.yaml",
+            root=tmp_path,
+            console=Console(quiet=True),
+        ),
+        SyncStats(),
+        FakeDownloads(),  # type: ignore[arg-type]
+    )
+
+    assert seen == [("assignments", assignment.url), ("lectures", lecture.url)]
+
+
 def test_saved_files_are_not_recorded_when_skipped(monkeypatch, tmp_path: Path) -> None:
     """已存在 / dry-run 的文件不算「新下载」，不进明细。"""
     from bb_sync.blackboard.models import Course, FileItem, SyncStats
@@ -2489,7 +2729,17 @@ def test_hw_num_extracts_number() -> None:
     assert m is not None and m.group(1) == "3"
     m = HW_NUM.search("hw12 solution")
     assert m is not None and m.group(1) == "12"
+    m = HW_NUM.search("DDA5002HW1_Fall26.pdf")
+    assert m is not None and m.group(1) == "1"
+    m = HW_NUM.search("ProblemSet3.pdf")
+    assert m is not None and m.group(1) == "3"
+    m = HW_NUM.search("作业2.pdf")
+    assert m is not None and m.group(1) == "2"
     assert HW_NUM.search("lecture 1") is None
+    # set 出现在单词内部（dataset / reset / subset）不是题号
+    assert HW_NUM.search("dataset1.csv") is None
+    assert HW_NUM.search("reset2.pdf") is None
+    assert HW_NUM.search("subset3.zip") is None
 
 
 def test_build_index_maps_names_and_sizes(tmp_path: Path) -> None:
@@ -2925,6 +3175,25 @@ def test_download_sniffs_extension_via_range_peek(tmp_path: Path) -> None:
     assert (tmp_path / "lectures" / "Lec 01.pdf").exists()
     range_calls = [call for call in request.calls if call[0] == "get"]
     assert range_calls and range_calls[0][1] == {"Range": "bytes=0-4095"}
+
+
+def test_download_uses_resolved_filename_for_hw_folder(tmp_path: Path) -> None:
+    """页面显示名不含编号时，按 Content-Disposition 解析出的真实文件名归入 hwN。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7 data"
+    request = _FakeRequestContext(
+        head=_head_response(len(body), disposition='attachment; filename="HW2.pdf"')
+    )
+    page = _FakePage(download=_FakeDownload(body))
+    session = DownloadSession(page, request)
+
+    status, name = session.download_item(
+        _file_item("Download", category="assignments"), tmp_path, dry_run=False
+    )
+
+    assert (status, name) == ("downloaded", "HW2.pdf")
+    assert (tmp_path / "assignments" / "hw2" / "HW2.pdf").read_bytes() == body
 
 
 def test_download_rejects_incomplete_file(tmp_path: Path) -> None:
