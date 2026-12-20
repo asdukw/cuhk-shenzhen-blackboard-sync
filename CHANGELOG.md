@@ -6,6 +6,26 @@
 
 暂无。
 
+## [2.8.1] — 2026-12-20
+
+### 修复
+
+- **避免关键词命中单词内部子串**：英文归类关键词改为整词匹配（兼容复数与 `hw1` 这类
+  紧跟数字的写法），`Syllabus.pdf` 不再因为包含 `lab` 被放进 `tutorials/`，
+  `collaborate` 等词也不会误判；中文关键词仍按包含匹配。默认 assignments 增加
+  `assessment` 与 `group project`，让 Blackboard 的 `Assessment Scheme` /
+  `Group Project` 内容区文件归入 `assignments/`。
+- **修正内容区递归把顶层菜单当成子文件夹**：每个内容页左侧都会出现全部顶层菜单链接，
+  此前第一个内容区会提前递归其它顶层区并耗尽 `max_depth`，导致后面的子文件夹（如
+  `Assignments and Exams / Homework Solutions`）漏抓或分类时丢失父级目录语义；
+  现在排除顶层菜单链接，并把完整内容区路径带入归类。
+- **作业 `hwN` 目录识别更准确**：`HW_NUM` 不再把 `dataset1` / `reset2` / `subset3`
+  里的 `set` 当成题号；归入 `hwN/` 时改用探测后的真实文件名，避免页面显示名不含编号时
+  `assignments/` 与明细路径不一致。
+- **同名副本的落盘顺序与日志更稳定**：同一文件同时挂在 `assignments` / `tutorials` 与
+  兜底 `lectures` 内容区时，优先按更具体的分类处理，不再受左侧菜单顺序影响；已有文件
+  日志按实际所在目录显示，不再打印 `[lectures] assignments/...` 这类矛盾标签。
+
 ## [2.8.0] — 2026-12-17
 
 ### 新增
