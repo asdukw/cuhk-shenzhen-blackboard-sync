@@ -187,6 +187,7 @@ def sync_course(
     options: SyncOptions,
     stats: SyncStats,
     downloads: downloader.DownloadSession,
+    announcements: list[dict[str, str]] | None = None,
 ) -> None:
     """同步单门课程：公告 → 内容区 → 逐文件下载。"""
     console = options.console
@@ -205,8 +206,8 @@ def sync_course(
     if not options.dry_run:
         course_dir.mkdir(parents=True, exist_ok=True)
 
-    if settings.announcements:
-        scraper.scrape_announcements(page, course, course_dir, options.dry_run, console)
+    if settings.announcements and announcements is not None:
+        scraper.write_announcements(course, course_dir, announcements, options.dry_run, console)
 
     all_items: list[FileItem] = []
     visited: set[str] = set()
@@ -323,8 +324,25 @@ def _print_plan(console: Console, courses: list[Course], root: Path, dry_run: bo
     console.log("")
 
 
-def _scan_due_items(page, courses: list[Course], console: Console) -> DueScan:
-    """逐课程抓取 Due / To Do 与公告里的课堂测验 / 考试，并统计失败情况。"""
+def _load_announcements(
+    page, courses: list[Course], console: Console
+) -> dict[str, list[dict[str, str]]] | None:
+    """一次抓取全部公告并按课程分发；返回 None 表示抓取失败（所有课程公告缺失）。"""
+    try:
+        entries = scraper.scrape_announcement_entries(page)
+    except Exception as exc:  # 公告失败不阻塞主流程
+        console.warn(f"公告抓取失败（全部课程）: {exc}")
+        return None
+    return scraper.group_announcement_entries(entries, courses)
+
+
+def _scan_due_items(
+    page,
+    courses: list[Course],
+    console: Console,
+    announcements: dict[str, list[dict[str, str]]] | None = None,
+) -> DueScan:
+    """逐课程抓取 To Do；公告复用已按课程分发的全局抓取结果，并统计失败情况。"""
     scan = DueScan()
     for course in courses:
         label = course.code or course.title
@@ -338,13 +356,15 @@ def _scan_due_items(page, courses: list[Course], console: Console) -> DueScan:
         except Exception as exc:  # 单门课失败不阻断其它课程
             scan.todo_failed += 1
             console.warn(f"[due] {label} To Do 抓取失败: {exc}")
-        try:
-            entries = scraper.scrape_announcement_entries(page, course)
-            announcement_items = scraper.parse_announcement_due_items(entries, course)
-            announcement_ok = True
-        except Exception as exc:  # 公告失败不影响已读到的 To Do
+        if announcements is not None:
+            try:
+                entries = announcements.get(course.bb_id, [])
+                announcement_items = scraper.parse_announcement_due_items(entries, course)
+                announcement_ok = True
+            except Exception as exc:  # 公告解析失败不影响已读到的 To Do
+                console.warn(f"[due] {label} 公告解析失败: {exc}")
+        if not announcement_ok:
             scan.announcement_failed += 1
-            console.warn(f"[due] {label} 公告抓取失败: {exc}")
         if not todo_ok and not announcement_ok:
             scan.both_failed += 1
         # 公告里的作业 deadline 常与 To Do 模块重复：同一个事件只保留 To Do 那份。
@@ -386,14 +406,26 @@ def run_sync(options: SyncOptions) -> SyncStats:
         # 先算出每门课的落盘目录并整体打印，再逐门开始下载
         for course in courses:
             course.slug = folder_name(course, explicit_dirs)
+        announcements = _load_announcements(page, courses, console)
         _print_plan(console, courses, options.root, options.dry_run)
 
         downloads = downloader.DownloadSession(page, ctx.request)
         for course in courses:
             stats.courses.append(course.code or course.title)
-            sync_course(page, course, options.root / course.slug, options, stats, downloads)
+            course_announcements = (
+                None if announcements is None else announcements.get(course.bb_id, [])
+            )
+            sync_course(
+                page,
+                course,
+                options.root / course.slug,
+                options,
+                stats,
+                downloads,
+                course_announcements,
+            )
 
-        scan = _scan_due_items(page, courses, console)
+        scan = _scan_due_items(page, courses, console, announcements)
         due_items = scan.items
         due_path = options.root / "due.md"
         if options.dry_run:
@@ -558,7 +590,8 @@ def run_due(options: DueOptions) -> DueStats:
             )
 
         stats.courses = [course.code or course.title for course in courses]
-        scan = _scan_due_items(page, courses, console)
+        announcements = _load_announcements(page, courses, console)
+        scan = _scan_due_items(page, courses, console, announcements)
         stats.failed = scan.todo_failed
         stats.announcement_failed = scan.announcement_failed
 

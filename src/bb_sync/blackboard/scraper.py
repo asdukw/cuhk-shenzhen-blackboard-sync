@@ -7,7 +7,8 @@ Blackboard 经典版的几个关键事实（实测结论，勿轻易改动）:
 - 课程首页 launcher 会跳到 ``modulepage/view``，左菜单里 ``listContent.jsp`` 才是
   真实内容区；``launchLink.jsp`` 是讨论区/工具，不抓
 - 附件一律是 ``bbcswebdav`` 链接
-- 公告 URL 必须带 ``method=search&context=mybb&viewChoice=2``
+- 公告一次抓「我的公告」全局页（``method=search&context=mybb&viewChoice=3``），
+  每条带 ``Posted to:`` 课程信息，再按课程分发；不再逐门访问 ``viewChoice=2``
 """
 
 from __future__ import annotations
@@ -754,14 +755,15 @@ def build_announcements_markdown(course_title: str, entries: list[dict[str, str]
     return "\n".join(lines).rstrip() + "\n"
 
 
-def scrape_announcement_entries(page: Page, course: Course) -> list[dict[str, str]]:
-    """抓取课程公告页的结构化条目（不落盘；失败抛异常，由调用方决定处理方式）。"""
-    page.goto(
-        f"{BASE}/webapps/blackboard/execute/announcement?method=search"
-        f"&context=mybb&viewChoice=2&course_id={course.bb_id}",
-        wait_until="domcontentloaded",
-        timeout=20000,
-    )
+_ANNOUNCEMENT_URL = (
+    f"{BASE}/webapps/blackboard/execute/announcement?method=search&context=mybb&viewChoice=3"
+)
+_ANNOUNCEMENT_COURSE_CODE_RE = re.compile(r"[A-Z]{3,4}\d{4}[A-Z]?")
+
+
+def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
+    """抓取「我的公告」全局页的结构化条目（不落盘；失败抛异常，由调用方处理）。"""
+    page.goto(_ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=20000)
     _wait_for_content(page, "#announcementList > li", 1000)
     # 经典版公告页的 li 本身没有 announcement class；唯一可靠的容器是列表本身。
     entries: list[dict[str, str]] = page.eval_on_selector_all(
@@ -816,12 +818,20 @@ def scrape_announcement_entries(page: Page, course: Course) -> list[dict[str, st
                     const details = li.querySelector('.details');
                     const body = details?.querySelector('.vtbegenerated');
                     const info = li.querySelector('.announcementInfo');
+                    const infoLines = Array.from(info?.querySelectorAll('p') || [])
+                        .map(p => (p.innerText || '').trim()).filter(Boolean);
+                    const postedToLine = infoLines.find(
+                        line => line.toLowerCase().startsWith('posted to:')
+                    ) || '';
+                    const postedTo = postedToLine.includes(':')
+                        ? postedToLine.slice(postedToLine.indexOf(':') + 1).trim()
+                        : '';
                     return {
                         title: (li.querySelector('h3.item, h3')?.innerText || '').trim(),
                         posted_on: (details?.querySelector('p')?.innerText || '').trim(),
                         body_markdown: body ? toMarkdown(body) : '',
-                        posted_by: Array.from(info?.querySelectorAll('p') || [])
-                            .map(p => (p.innerText || '').trim()).filter(Boolean).join('\\n'),
+                        posted_by: infoLines.join('\\n'),
+                        posted_to: postedTo,
                     };
                 });
             }""",
@@ -829,23 +839,80 @@ def scrape_announcement_entries(page: Page, course: Course) -> list[dict[str, st
     return entries
 
 
-def scrape_announcements(
-    page: Page, course: Course, course_dir: Path, dry_run: bool, console: Console
+def _posted_to(entry: dict[str, str]) -> str:
+    """取公告的投递目标：优先独立字段，旧形态则从 ``Posted to:`` 行兜底提取。"""
+    value = str(entry.get("posted_to") or "").strip()
+    if value:
+        return value
+    for line in str(entry.get("posted_by") or "").splitlines():
+        text = line.strip()
+        if text.casefold().startswith("posted to:"):
+            return text.split(":", 1)[1].strip()
+    return ""
+
+
+def _announcement_target_key(text: str) -> str:
+    """公告页与课程列表的标题比较键：折叠空白并忽略大小写。"""
+    return re.sub(r"\s+", " ", text or "").strip().casefold()
+
+
+def _posted_course_codes(posted_to: str) -> set[str]:
+    """提取 ``Posted to:`` 冒号前缀里的课程代码（兼容交叉列出的多个代码）。"""
+    prefix = posted_to.split(":", 1)[0]
+    return {match.group(0).upper() for match in _ANNOUNCEMENT_COURSE_CODE_RE.finditer(prefix)}
+
+
+def group_announcement_entries(
+    entries: list[dict[str, str]], courses: list[Course]
+) -> dict[str, list[dict[str, str]]]:
+    """把全局公告按 ``Posted to:`` 分发到课程，返回 ``{course.bb_id: entries}``。
+
+    优先按规范化后的课程标题精确匹配；交叉列出课程在「我的课程」与公告页的标题
+    不同（如只显示 MDS5122，而公告写 ``AIR5011/MDS5122:...``），再按 ``Posted to:``
+    前缀里的课程代码兜底。只有唯一命中才分发：机构公告、未选课程和歧义命中都忽略，
+    避免把公告写错课程。
+    """
+    groups: dict[str, list[dict[str, str]]] = {course.bb_id: [] for course in courses}
+    by_title: dict[str, list[Course]] = {}
+    for course in courses:
+        key = _announcement_target_key(course.title)
+        if key:
+            by_title.setdefault(key, []).append(course)
+
+    for entry in entries:
+        posted_to = _posted_to(entry)
+        if not posted_to:
+            continue
+        matches = by_title.get(_announcement_target_key(posted_to), [])
+        if not matches:
+            codes = _posted_course_codes(posted_to)
+            matches = [course for course in courses if course.code and course.code.upper() in codes]
+        if len(matches) == 1:
+            groups[matches[0].bb_id].append(entry)
+    return groups
+
+
+def write_announcements(
+    course: Course,
+    course_dir: Path,
+    entries: list[dict[str, str]],
+    dry_run: bool,
+    console: Console,
 ) -> int:
-    """抓取公告写入 ``announcements.md``；返回写入条数（失败不阻塞主流程）。"""
-    try:
-        entries = scrape_announcement_entries(page, course)
-        count = len(entries)
-        if count and not dry_run:
-            course_dir.mkdir(parents=True, exist_ok=True)
-            (course_dir / "announcements.md").write_text(
-                build_announcements_markdown(course.title, entries), encoding="utf-8"
-            )
-            console.log(f"    公告 x{count} → announcements.md")
+    """把已分发到该课程的公告写入 ``announcements.md``；返回条数（失败不阻塞主流程）。"""
+    count = len(entries)
+    if not count or dry_run:
         return count
-    except Exception as exc:  # 公告失败不阻塞主流程
-        console.warn(f"公告抓取失败: {exc}")
+    try:
+        course_dir.mkdir(parents=True, exist_ok=True)
+        (course_dir / "announcements.md").write_text(
+            build_announcements_markdown(course.title, entries), encoding="utf-8"
+        )
+        console.log(f"    公告 x{count} → announcements.md")
+    except Exception as exc:
+        console.warn(f"公告写入失败（{course.code or course.title}）: {exc}")
         return 0
+    return count
 
 
 __all__ = [
@@ -854,6 +921,7 @@ __all__ = [
     "collect_menu_links",
     "content_id",
     "find_files",
+    "group_announcement_entries",
     "make_slug",
     "match_category",
     "parse_announcement_date",
@@ -862,7 +930,7 @@ __all__ = [
     "parse_due_entries",
     "sanitize_filename",
     "scrape_announcement_entries",
-    "scrape_announcements",
     "scrape_courses",
     "scrape_due_items",
+    "write_announcements",
 ]

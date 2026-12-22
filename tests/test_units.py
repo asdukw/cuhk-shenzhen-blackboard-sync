@@ -2036,14 +2036,15 @@ def test_due_stats_as_dict_exposes_aliases() -> None:
     assert items[0]["aliases"] == ["Homework assignment 4"]
 
 
-def test_scrape_announcements_keeps_distinct_titles_and_bodies(tmp_path: Path) -> None:
+def test_scrape_and_write_announcements_from_global_page(tmp_path: Path) -> None:
     from bb_sync.blackboard.models import Course
-    from bb_sync.blackboard.scraper import scrape_announcements
+    from bb_sync.blackboard.scraper import scrape_announcement_entries, write_announcements
     from bb_sync.core.output import Console
 
     class FakePage:
         def goto(self, url: str, **kwargs):
-            assert "course_id=_18443_1" in url
+            assert "viewChoice=3" in url
+            assert "course_id=" not in url
             return None
 
         def wait_for_selector(
@@ -2063,6 +2064,7 @@ def test_scrape_announcements_keeps_distinct_titles_and_bodies(tmp_path: Path) -
             assert ".vtbegenerated" in script
             assert "body_markdown" in script
             assert "toMarkdown" in script
+            assert "posted_to" in script
             return [
                 {
                     "title": "DDA5002 Tutorial 1 Recording",
@@ -2072,22 +2074,27 @@ def test_scrape_announcements_keeps_distinct_titles_and_bodies(tmp_path: Path) -
                         "[Recording](https://example.com/recording)\\n\\n"
                         "![公告图片](https://example.com/qr.png)"
                     ),
-                    "posted_by": "Posted by: Zhiqi\\nPosted to: DDA5002",
+                    "posted_by": "Posted by: Zhiqi\nPosted to: DDA5002:Optimization_L02",
+                    "posted_to": "DDA5002:Optimization_L02",
                 },
                 {
                     "title": "Assignment 1 Released",
                     "posted_on": "Posted on: Monday, September 14, 2026",
                     "body_markdown": "Homework assignment 1 is now available.",
-                    "posted_by": "Posted by: Junchi\\nPosted to: DDA5002",
+                    "posted_by": "Posted by: Junchi\nPosted to: DDA5002:Optimization_L02",
+                    "posted_to": "DDA5002:Optimization_L02",
                 },
             ]
 
+    entries = scrape_announcement_entries(FakePage())  # type: ignore[arg-type]
+    assert entries[0]["posted_to"] == "DDA5002:Optimization_L02"
+
     course = Course(bb_id="_18443_1", title="DDA5002:Optimization_L02")
     course_dir = tmp_path / "DDA5002_Optimization"
-    count = scrape_announcements(
-        FakePage(),  # type: ignore[arg-type]
+    count = write_announcements(
         course,
         course_dir,
+        entries,
         False,
         Console(quiet=True),
     )
@@ -2102,6 +2109,54 @@ def test_scrape_announcements_keeps_distinct_titles_and_bodies(tmp_path: Path) -
     assert "![公告图片](https://example.com/qr.png)" in markdown
     assert markdown.count("Posted by:") == 2
     assert "(无标题)" not in markdown
+
+
+def test_group_announcement_entries_distributes_by_title_and_code() -> None:
+    from bb_sync.blackboard.models import Course
+    from bb_sync.blackboard.scraper import group_announcement_entries
+
+    cross_listed = Course(
+        bb_id="_18600_1", title="MDS5122:Deep Learning and Their Applications_L01"
+    )
+    dda = Course(bb_id="_18443_1", title="DDA5002:Optimization_L02")
+    csc = Course(bb_id="_18482_1", title="CSC5010:Artificial Intelligence_L01 (2026-27 Term 1)")
+    cec = Course(bb_id="_18514_1", title="CEC5010:Dialectics of Nature_L01L02L03")
+    entries = [
+        {
+            "title": "DL",
+            "posted_to": (
+                "AIR5011/MDS5122:Deep Learning/Deep Learning and Their Applications "
+                "(AY2026-27 Term1)"
+            ),
+        },
+        {"title": "DDA", "posted_to": "DDA5002:Optimization_L02"},
+        {"title": "CSC", "posted_to": "CSC5010:Artificial Intelligence_L01  (2026-27 Term 1)"},
+        {
+            "title": "DDA legacy",
+            "posted_by": "Posted by: X\nPosted to: DDA5002:Optimization_L02",
+        },
+        {"title": "Institution", "posted_to": "Institution"},
+    ]
+
+    groups = group_announcement_entries(entries, [cross_listed, dda, csc, cec])
+
+    assert [entry["title"] for entry in groups[cross_listed.bb_id]] == ["DL"]
+    assert [entry["title"] for entry in groups[dda.bb_id]] == ["DDA", "DDA legacy"]
+    assert [entry["title"] for entry in groups[csc.bb_id]] == ["CSC"]
+    assert groups[cec.bb_id] == []
+
+
+def test_group_announcement_entries_drops_ambiguous_course_code() -> None:
+    from bb_sync.blackboard.models import Course
+    from bb_sync.blackboard.scraper import group_announcement_entries
+
+    section_a = Course(bb_id="_1_1", title="CSC5010:Artificial Intelligence_L01")
+    section_b = Course(bb_id="_2_1", title="CSC5010:Artificial Intelligence_L02")
+    entries = [{"title": "Ambiguous", "posted_to": "CSC5010:Artificial Intelligence"}]
+
+    groups = group_announcement_entries(entries, [section_a, section_b])
+
+    assert groups == {section_a.bb_id: [], section_b.bb_id: []}
 
 
 def test_build_due_markdown_prioritizes_and_sorts() -> None:
@@ -2334,7 +2389,7 @@ def test_run_sync_integrates_due_markdown(monkeypatch, tmp_path: Path, dry_run: 
     monkeypatch.setattr(service, "sync_course", lambda *args, **kwargs: None)
     monkeypatch.setattr(service.scraper, "scrape_courses", lambda page, include, console: [course])
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
-    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page, course: [])
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: [])
 
     options = service.SyncOptions(
         settings=Settings(root=str(tmp_path), announcements=False),
@@ -2349,6 +2404,67 @@ def test_run_sync_integrates_due_markdown(monkeypatch, tmp_path: Path, dry_run: 
     assert due_file.exists() is (not dry_run)
     if not dry_run:
         assert "## Congratulations! 🎉" in due_file.read_text(encoding="utf-8")
+
+
+def test_run_sync_fetches_announcements_once_and_distributes(monkeypatch, tmp_path: Path) -> None:
+    from bb_sync.blackboard.models import Course
+    from bb_sync.core import service
+    from bb_sync.core.config import Settings
+    from bb_sync.core.output import Console
+
+    class Dummy:
+        browser = None
+        request = None
+
+        def close(self) -> None:
+            pass
+
+    class FakePlaywrightContext:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+    course_a = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    course_b = Course(bb_id="_2_1", title="DDA5002:Optimization_L02")
+    fetch_calls: list[object] = []
+
+    def fake_entries(page):
+        fetch_calls.append(page)
+        return [
+            {"title": "A", "posted_to": "CSC5010: Artificial Intelligence"},
+            {"title": "B", "posted_to": "DDA5002:Optimization_L02"},
+        ]
+
+    seen: dict[str, list[str]] = {}
+
+    def fake_sync_course(page, course, course_dir, options, stats, downloads, announcements=None):
+        seen[course.bb_id] = [entry["title"] for entry in announcements or []]
+
+    monkeypatch.setattr(service.launcher, "ensure_browser", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        service.launcher, "connect", lambda *args, **kwargs: (Dummy(), Dummy(), object())
+    )
+    monkeypatch.setattr(service, "sync_playwright", lambda: FakePlaywrightContext())
+    monkeypatch.setattr(service, "ensure_login", lambda *args, **kwargs: None)
+    monkeypatch.setattr(service, "sync_course", fake_sync_course)
+    monkeypatch.setattr(
+        service.scraper, "scrape_courses", lambda page, include, console: [course_a, course_b]
+    )
+    monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
+
+    options = service.SyncOptions(
+        settings=Settings(root=str(tmp_path), announcements=True),
+        config_path=tmp_path / "config.yaml",
+        root=tmp_path,
+        console=Console(quiet=True),
+    )
+    service.run_sync(options)
+
+    assert len(fetch_calls) == 1
+    assert seen == {course_a.bb_id: ["A"], course_b.bb_id: ["B"]}
 
 
 def test_scan_due_items_merges_quiz_and_tracks_failures(monkeypatch) -> None:
@@ -2376,26 +2492,84 @@ def test_scan_due_items_merges_quiz_and_tracks_failures(monkeypatch) -> None:
             raise RuntimeError("主页超时")
         return [homework]
 
-    def fake_entries(page, course):
+    def fake_parse(entries, course):
         if course is course_c:
-            raise RuntimeError("公告超时")
-        return [{"quiz": "entry"}] if course is course_b else []
+            raise RuntimeError("公告解析失败")
+        return [quiz] if course is course_b else []
 
+    announcements = {
+        course_a.bb_id: [],
+        course_b.bb_id: [{"quiz": "entry"}],
+        course_c.bb_id: [],
+    }
     monkeypatch.setattr(service.scraper, "scrape_due_items", fake_due)
-    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
-    monkeypatch.setattr(
-        service.scraper,
-        "parse_announcement_due_items",
-        lambda entries, course: [quiz] if course is course_b else [],
-    )
+    monkeypatch.setattr(service.scraper, "parse_announcement_due_items", fake_parse)
 
-    scan = service._scan_due_items(None, [course_a, course_b, course_c], Console(quiet=True))
+    scan = service._scan_due_items(
+        None, [course_a, course_b, course_c], Console(quiet=True), announcements
+    )
 
     assert [item.title for item in scan.items] == ["Homework 1", "In-Class Quiz-1 (Oct.13)"]
     assert scan.todo_failed == 2
     assert scan.announcement_failed == 1
     assert scan.both_failed == 1
     assert scan.incomplete == 2
+
+
+def test_scan_due_items_global_announcement_failure_marks_all_courses(monkeypatch) -> None:
+    from bb_sync.blackboard.models import Course
+    from bb_sync.core import service
+    from bb_sync.core.output import Console
+
+    courses = [
+        Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence"),
+        Course(bb_id="_2_1", title="MDS5020:Data Mining_L01"),
+    ]
+    monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
+
+    scan = service._scan_due_items(None, courses, Console(quiet=True), None)
+
+    assert scan.todo_failed == 0
+    assert scan.announcement_failed == len(courses)
+    assert scan.both_failed == 0
+    assert scan.incomplete == len(courses)
+
+
+def test_load_announcements_groups_entries_once(monkeypatch) -> None:
+    from bb_sync.blackboard.models import Course
+    from bb_sync.core import service
+    from bb_sync.core.output import Console
+
+    calls: list[object] = []
+
+    def fake_entries(page):
+        calls.append(page)
+        return [{"title": "A", "posted_to": "CSC5010: Artificial Intelligence"}]
+
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
+    course_a = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    course_b = Course(bb_id="_2_1", title="MDS5020:Data Mining_L01")
+
+    groups = service._load_announcements(object(), [course_a, course_b], Console(quiet=True))
+
+    assert len(calls) == 1
+    assert groups is not None
+    assert [entry["title"] for entry in groups[course_a.bb_id]] == ["A"]
+    assert groups[course_b.bb_id] == []
+
+
+def test_load_announcements_failure_returns_none(monkeypatch) -> None:
+    from bb_sync.blackboard.models import Course
+    from bb_sync.core import service
+    from bb_sync.core.output import Console
+
+    def fake_entries(page):
+        raise RuntimeError("公告超时")
+
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
+    course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+
+    assert service._load_announcements(None, [course], Console(quiet=True)) is None
 
 
 class _RecordingConsole:
