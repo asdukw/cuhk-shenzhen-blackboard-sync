@@ -31,6 +31,7 @@ from urllib.parse import unquote
 
 from bb_sync.blackboard.models import FileItem
 from bb_sync.blackboard.scraper import sanitize_filename
+from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import NetworkError
 
 #: 作业编号，用于归入 ``assignments/hwN/``。
@@ -241,7 +242,9 @@ class DownloadSession:
             resp = self.request.fetch(item.url, method="HEAD", timeout=PROBE_TIMEOUT_MS)
             if resp.status < 400:
                 headers = dict(resp.headers)
-        except Exception:
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
             headers = {}
 
         head = b""
@@ -259,7 +262,9 @@ class DownloadSession:
                 url, headers={"Range": f"bytes=0-{SNIFF_BYTES - 1}"}, timeout=PROBE_TIMEOUT_MS
             )
             return resp.body()[:SNIFF_BYTES]
-        except Exception:
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
             return b""
 
     def download_item(
@@ -330,9 +335,11 @@ class DownloadSession:
             if download.failure() or not part.exists():
                 raise OSError("浏览器下载未完成")
             return True
-        except Exception:
+        except Exception as exc:
             with contextlib.suppress(OSError):
                 part.unlink()
+            if is_target_closed(exc):
+                raise
             return False
 
     def _try_buffered(self, url: str, part: Path) -> bool:
@@ -340,7 +347,9 @@ class DownloadSession:
         try:
             resp = self.request.get(url, timeout=BUFFERED_TIMEOUT_MS)
             part.write_bytes(resp.body())
-        except Exception:
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
             return False
         return True
 

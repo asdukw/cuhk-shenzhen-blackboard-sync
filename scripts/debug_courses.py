@@ -23,8 +23,7 @@ PORTAL = f"{BASE}/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
 
 def main() -> None:
     session = launcher.ensure_browser(console)
-    with sync_playwright() as p:
-        browser, ctx, page = launcher.connect(p, session)
+    with sync_playwright() as p, launcher.connect(p, session) as (browser, ctx, page):
         ensure_login(page, console)
         console.success("已登录")
 

@@ -46,8 +46,7 @@ def dump(page, tag: str) -> None:
 
 def main() -> None:
     session = launcher.ensure_browser(console)
-    with sync_playwright() as p:
-        browser, ctx, page = launcher.connect(p, session)
+    with sync_playwright() as p, launcher.connect(p, session) as (browser, ctx, page):
         page.goto(LOGIN_URL, wait_until="domcontentloaded")
         dump(page, "01_bb_login")
 

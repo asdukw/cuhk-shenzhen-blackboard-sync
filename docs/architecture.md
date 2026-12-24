@@ -16,7 +16,8 @@
 | `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（列表 / 内容抓取）、downloader、submitter（作业代提交）、status（提交状态 / 回执只读查询）、models |
 | `src/bb_sync/sis/` | SIS 课程查询：VPN + ADFS 登录、Class Search / Class Detail 只读抓取、结果模型与纯解析 |
 | `skills/` | 标准 agent skill 源（供 GitHub、skills.sh、Magpie 发现）；wheel 构建时复制到 `bb_sync/skills/` |
-| `src/bb_sync/browser/launcher.py` | 本机浏览器探测 / 分离启动 / CDP 接入、持久 profile |
+| `src/bb_sync/browser/launcher.py` | 本机浏览器探测 / 分离启动 / CDP 接入、持久 profile、会话租约与实例控制锁 |
+| `src/bb_sync/browser/errors.py` | 不导入 Playwright 的 `TargetClosedError` 识别 helper（守住入口冷启动） |
 | `tests/` | 全部离线：`test_units.py`（纯逻辑）、`test_cli_e2e.py`（进程内 CLI 契约）、`test_sis.py`（SIS 解析与 CLI）、`test_update_e2e.py`（更新提示通道） |
 | `scripts/debug_*.py` | 手工调试脚本，会真实登录 / 访问站点；不属于测试，不要在 CI 或非必要时运行 |
 | `docs/` | 用户与开发者文档：`config.md`、`scripting.md`、`architecture.md`（本文）、`testing.md` |
@@ -71,7 +72,28 @@
 
 - **跑完自动关**：默认命令结束（成功或失败）就关掉浏览器，不留后台进程。
   `browser_session` 的 finally 负责收尾，`--keep-open` 才保留实例供手动过 MFA
-  或连续多次运行——不要在命令里留下没人管的浏览器。
+  或连续多次运行——不要在命令里留下没人管的浏览器。`--keep-open` 只保留浏览器
+  实例，不保留活跃租约：进程退出后自己的租约仍会清理，后续命令在模式一致时复用、
+  不一致时可直接重启。
+- **多进程会话租约与控制锁**：活跃会话在 `BB_SYNC_HOME/.browser-profile/leases/`
+  下落两个分离的文件——`<session_id>.lock` 只放一个占位字节并持有 OS 独占锁
+  （POSIX `fcntl.flock` / Windows `msvcrt.locking`，不要把 JSON 写进锁文件，
+  Windows 强制字节锁会阻止其他进程读取被锁区域），`<session_id>.json` 放会话元数据
+  （PID、浏览器、可执行文件、端口、headed、开始时间）。实例级短时控制锁
+  `leases/control.lock` 把「扫描/清理陈旧租约 → 检查实例并决定复用/重启/拒绝 →
+  先拿 `<session_id>.lock` 再写 `<session_id>.json`」串行化；退出时在控制锁内清理
+  自己的租约，仅在无其他活跃租约且未 `--keep-open` 时关闭浏览器。存在其他活跃
+  会话而需要切换显示模式/浏览器时返回 `EnvironmentError_`（退出码 7），不强行
+  重启打断对方。进程崩溃后内核自动释放锁，下次扫描按陈旧租约清理。显式
+  `bb-sync browser stop` 仍直接走 CDP 关闭（不因活跃租约拒绝）。
+- **标签页隔离**：`connect(p, session)` 是上下文管理器，每次调用 `ctx.new_page()`
+  创建本会话独占标签页，退出时只关闭自己创建的页面；调用方必须把它写在
+  `with sync_playwright() as p:` 块内，使 `page.close()` 在 Playwright 退出前执行。
+- **断线语义化**：`browser/errors.py` 按异常类 MRO 的类名 `TargetClosedError` 与
+  Playwright 模块名识别断线（不导入 Playwright）；下载探测/通道、同步与待办、
+  状态采集、提交回执辅助函数遇到断线一律向上传播，`do_login()` 不再包成
+  `AuthError`，最终由 `cli.py` 顶层转换为 `EnvironmentError_`（退出码 7）并输出
+  可操作提示。
 - **只读的 SIS 查询**：`sis course` 复用同一隔离 profile 登录 VPN 与 SIS，只读取
   Class Search / Class Detail，不进入选课购物车，也不提交或修改任何 SIS 数据。
 - **SIS 购物车边界**：`sis cart` 只读；`sis add` / `sis remove` 只改 Shopping Cart，

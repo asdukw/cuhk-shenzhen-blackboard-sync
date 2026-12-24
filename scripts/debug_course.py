@@ -24,8 +24,7 @@ COURSE_ID = sys.argv[1] if len(sys.argv) > 1 else "_18482_1"  # CSC5010
 
 def main() -> None:
     session = launcher.ensure_browser(console)
-    with sync_playwright() as p:
-        browser, ctx, page = launcher.connect(p, session)
+    with sync_playwright() as p, launcher.connect(p, session) as (browser, ctx, page):
         ensure_login(page, console)
 
         for label, url in [

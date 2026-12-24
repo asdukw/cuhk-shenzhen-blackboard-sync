@@ -21,6 +21,7 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync.blackboard import scraper, submitter
 from bb_sync.blackboard.models import BASE, AssignmentLink, Course, SubmissionItem
+from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import status as status_core
 from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
@@ -83,10 +84,13 @@ def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[Subm
     with contextlib.suppress(PWTimeout):
         page.wait_for_selector(".sortable_item_row, .gradeTableNew", timeout=8000)
     # 站点可能记住上次的 Graded / Upcoming 过滤；先切回 All，再等表格分批渲染完。
-    with contextlib.suppress(Exception):
+    try:
         page.evaluate(
             "() => { if (window.mygrades && mygrades.filter) mygrades.filter('A', true); }"
         )
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
     page.wait_for_timeout(1200)
     last_count = -1
     stable = 0
@@ -128,7 +132,9 @@ def _collect_area_links(
         raise
     except PWTimeout:
         return
-    except Exception:
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
         return
 
     anchors = page.eval_on_selector_all("a[href*='uploadAssignment']", _ANCHOR_JS)
@@ -179,6 +185,8 @@ def scrape_assignment_links(
     except AuthError:
         raise
     except Exception as exc:  # 内容区结构变化不应该让整条 status 失败
+        if is_target_closed(exc):
+            raise
         console.debug(f"[status] {course.code or course.title}: 读取内容区失败: {exc}")
         return []
 
@@ -256,6 +264,8 @@ def scrape_course_status(page: Page, course: Course, console: Console) -> list[S
             except AuthError:
                 raise
             except Exception as exc:
+                if is_target_closed(exc):
+                    raise
                 console.debug(
                     f"[status] {course.code or course.title} / {item.title}: 读取回执失败: {exc}"
                 )

@@ -510,3 +510,61 @@ def test_sis_empty_cart_human_output(cli, monkeypatch) -> None:
     result = cli(["sis", "cart"])
     assert result.exit_code == 0
     assert "购物车为空" in result.stdout
+
+
+def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
+    """``_lookup`` 通过 connect 上下文管理器取独立页面，清理发生在 Playwright 退出前。"""
+    from bb_sync.commands import sis as sis_cmd
+    from bb_sync.core.output import Console
+
+    events: list[str] = []
+    page = object()
+
+    class _SessionContext:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+    class _PlaywrightContext:
+        def __enter__(self):
+            events.append("pw_enter")
+            return object()
+
+        def __exit__(self, *exc: object) -> bool:
+            events.append("pw_exit")
+            return False
+
+    class _ConnectContext:
+        def __enter__(self):
+            events.append("connect_enter")
+            return (object(), object(), page)
+
+        def __exit__(self, *exc: object) -> bool:
+            events.append("connect_exit")
+            return False
+
+    class _FakeClient:
+        def __init__(self, got_page, console, headed: bool) -> None:
+            assert got_page is page
+
+        def lookup(self, codes, *, term: str, career: str) -> LookupResult:
+            assert (term, career) == ("current", "Undergraduate")
+            return _sample_result()
+
+    monkeypatch.setattr(sis_cmd, "browser_session", lambda *a, **k: _SessionContext())
+    monkeypatch.setattr(sis_cmd, "sync_playwright", lambda: _PlaywrightContext())
+    monkeypatch.setattr(sis_cmd, "connect", lambda *a, **k: _ConnectContext())
+    monkeypatch.setattr(sis_cmd, "SisClient", _FakeClient)
+
+    result = sis_cmd._lookup(
+        [],
+        term="current",
+        career="Undergraduate",
+        console=Console(quiet=True),
+        headed=False,
+        keep_open=False,
+    )
+    assert result == _sample_result()
+    assert events == ["pw_enter", "connect_enter", "connect_exit", "pw_exit"]

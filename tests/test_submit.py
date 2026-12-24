@@ -396,10 +396,18 @@ def test_service_submit_forwards_resubmit(monkeypatch, tmp_path: Path) -> None:
         lambda *_args, **_kwargs: _NullContext(),
     )
     monkeypatch.setattr(service, "sync_playwright", lambda: _NullContext())
+
+    class _ConnectContext:
+        def __enter__(self) -> tuple[object, object, object]:
+            return (object(), object(), object())
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
     monkeypatch.setattr(
         service.launcher,
         "connect",
-        lambda *_args, **_kwargs: (object(), object(), object()),
+        lambda *_args, **_kwargs: _ConnectContext(),
     )
     monkeypatch.setattr(service, "ensure_login", lambda *_args, **_kwargs: None)
 
@@ -472,3 +480,100 @@ def test_submit_rejects_url_with_ids(cli, tmp_path: Path) -> None:
 def test_submit_missing_file_exits_six(cli, tmp_path: Path) -> None:
     result = cli(["submit", "--url", UPLOAD_URL, "--file", str(tmp_path / "nope.zip"), "--yes"])
     assert result.exit_code == 6
+
+
+def _fake_target_closed(message: str = "page closed") -> Exception:
+    cls = type(
+        "TargetClosedError",
+        (Exception,),
+        {"__module__": "playwright._impl._errors"},
+    )
+    return cls(message)
+
+
+def test_submitter_helpers_propagate_target_closed() -> None:
+    error = _fake_target_closed()
+
+    class _BoomLocator:
+        def __init__(self, exc: Exception | None) -> None:
+            self.exc = exc
+            self.first = self
+
+        def count(self) -> int:
+            if self.exc is not None:
+                raise self.exc
+            return 0
+
+        def is_visible(self) -> bool:
+            return False
+
+    class _Page:
+        def __init__(self, exc: Exception | None) -> None:
+            self.exc = exc
+            self.url = "https://bb.cuhk.edu.cn/"
+
+        def locator(self, selector: str) -> _BoomLocator:
+            return _BoomLocator(self.exc)
+
+        def inner_text(self, selector: str) -> str:
+            if self.exc is not None:
+                raise self.exc
+            return ""
+
+    page = _Page(error)
+    with pytest.raises(Exception) as got_body:
+        submitter._body_text(page)  # type: ignore[arg-type]
+    assert got_body.value is error
+    with pytest.raises(Exception) as got_first:
+        submitter._first_present(page, ("#a",))  # type: ignore[arg-type]
+    assert got_first.value is error
+    with pytest.raises(Exception) as got_terms:
+        submitter._accept_terms_if_needed(page)  # type: ignore[arg-type]
+    assert got_terms.value is error
+
+    page_handle = _Page(error)
+    page_handle.url = "https://bb.cuhk.edu.cn/webapps/assignment/reviewSubmission"
+    with pytest.raises(Exception) as got_existing:
+        submitter.existing_submission(page_handle)  # type: ignore[arg-type]
+    assert got_existing.value is error
+
+    # 普通局部异常仍按原逻辑吞掉并降级。
+    quiet = _Page(RuntimeError("ordinary"))
+    assert submitter._body_text(quiet) == ""  # type: ignore[arg-type]
+    assert submitter._first_present(quiet, ("#a",)) is None  # type: ignore[arg-type]
+    assert submitter._accept_terms_if_needed(quiet) is False  # type: ignore[arg-type]
+    quiet.url = "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment"
+    assert submitter.existing_submission(quiet) is None  # type: ignore[arg-type]
+
+
+def test_wait_confirmation_reload_propagates_target_closed() -> None:
+    from bb_sync.core.output import Console
+
+    error = _fake_target_closed()
+
+    class _Page:
+        def __init__(self, reload_error: Exception) -> None:
+            self.reload_error = reload_error
+            self.reloads = 0
+
+        def inner_text(self, selector: str) -> str:
+            return ""
+
+        def wait_for_timeout(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def reload(self, **kwargs: object) -> None:
+            self.reloads += 1
+            raise self.reload_error
+
+    page = _Page(error)
+    with pytest.raises(Exception) as got:
+        submitter._wait_confirmation(page, Console(quiet=True))  # type: ignore[arg-type]
+    assert got.value is error
+    assert page.reloads == 1
+
+    # 普通刷新失败继续等待，最终仍按原有语义报找不到回执。
+    ordinary = _Page(RuntimeError("reload failed"))
+    with pytest.raises(BbSyncError, match="没有等到回执页"):
+        submitter._wait_confirmation(ordinary, Console(quiet=True))  # type: ignore[arg-type]
+    assert ordinary.reloads == 1

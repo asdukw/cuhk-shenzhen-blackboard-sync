@@ -32,7 +32,7 @@ from typing import Any
 import click
 
 from bb_sync import ISSUES_URL, __version__
-from bb_sync.core.errors import BbSyncError, ExitCode, exit_code_for
+from bb_sync.core.errors import BbSyncError, EnvironmentError_, ExitCode, exit_code_for
 from bb_sync.core.help import apply_help_style
 
 #: 命令名 → (模块名, 一句话帮助)
@@ -315,6 +315,16 @@ def main() -> None:
             else:
                 sys.stderr.write(str(exc) + "\n")
             raise SystemExit(int(getattr(exc, "exit_code", ExitCode.USAGE_ERROR))) from None
+        if isinstance(exc, SystemExit):
+            raise
+        from bb_sync.browser.errors import is_target_closed
+
+        if is_target_closed(exc):
+            exc = EnvironmentError_(
+                f"浏览器在命令执行途中被关闭：{exc}",
+                "请重新运行命令重试；执行期间不要手动关闭 bb-sync 打开的浏览器窗口，"
+                "也避免并发切换 --headed 模式或运行 bb-sync browser stop",
+            )
         if isinstance(exc, BbSyncError):
             from bb_sync.core.output import Console
 
@@ -323,8 +333,6 @@ def main() -> None:
             if exc.hint:
                 console.hint(exc.hint)
             raise SystemExit(exc.exit_code) from None
-        if isinstance(exc, SystemExit):
-            raise
         # 兜底：非预期异常显示堆栈，并明确引导到 issue 反馈
         sys.stderr.write(f"✗ 未预期的错误：{exc}\n")
         import traceback

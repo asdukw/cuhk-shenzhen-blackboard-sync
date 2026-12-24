@@ -693,3 +693,73 @@ def test_json_mode_stdout_is_pure_json(cli) -> None:
     json.loads(result.stdout)  # 不允许抛异常
     # 诊断（若有）只在 stderr
     assert "root" not in result.stderr
+
+
+def test_main_maps_target_closed_error_to_exit_7(monkeypatch, capsys) -> None:
+    """顶层把 Playwright 断线映射为 EnvironmentError_（退出码 7），不打印堆栈。"""
+    from bb_sync import cli as cli_mod
+    from bb_sync.core import service
+
+    cls = type(
+        "TargetClosedError",
+        (Exception,),
+        {"__module__": "playwright._impl._errors"},
+    )
+
+    def _boom(_options):
+        raise cls("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(service, "run_sync", _boom)
+    monkeypatch.setattr(sys, "argv", ["bb-sync", "run"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli_mod.main()
+
+    assert excinfo.value.code == 7
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "浏览器在命令执行途中被关闭" in captured.err
+    assert "不要手动关闭" in captured.err
+    assert "未预期的错误" not in captured.err
+    assert "Traceback" not in captured.err
+    assert "提 issue" not in captured.err
+
+
+def test_help_and_version_do_not_import_heavy_modules(tmp_path: Path) -> None:
+    """新进程验证 --help / --version 不导入 playwright / pydantic / rich。"""
+    import os
+    import subprocess
+
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = (
+        "import contextlib, io, sys\n"
+        "from bb_sync.cli import main\n"
+        "for arg in ('--help', '--version'):\n"
+        "    sys.argv = ['bb-sync', arg]\n"
+        "    buf = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n"
+        "        try:\n"
+        "            main()\n"
+        "        except SystemExit as exc:\n"
+        "            if exc.code not in (0, None):\n"
+        "                raise\n"
+        "bad = sorted(\n"
+        "    {m.split('.')[0] for m in sys.modules}\n"
+        "    & {'playwright', 'pydantic', 'rich'}\n"
+        ")\n"
+        "print(','.join(bad))\n"
+    )
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(src) + (os.pathsep + existing if existing else "")
+    env["BB_SYNC_HOME"] = str(tmp_path / ".bb-sync")
+    env["BB_SYNC_NO_UPDATE_CHECK"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ""

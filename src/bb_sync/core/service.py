@@ -30,6 +30,7 @@ from bb_sync.blackboard.models import (
     SyncStats,
 )
 from bb_sync.browser import launcher
+from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import due
 from bb_sync.core.config import Settings
 from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
@@ -246,6 +247,8 @@ def sync_course(
         try:
             status, name = downloads.download_item(item, course_dir, options.dry_run, index)
         except Exception as exc:  # 单个文件失败不中断整门课
+            if is_target_closed(exc):
+                raise
             stats.bump("failed")
             console.warn(f"    [{item.category}] 下载失败: {exc}")
             continue
@@ -331,6 +334,8 @@ def _load_announcements(
     try:
         entries = scraper.scrape_announcement_entries(page)
     except Exception as exc:  # 公告失败不阻塞主流程
+        if is_target_closed(exc):
+            raise
         console.warn(f"公告抓取失败（全部课程）: {exc}")
         return None
     return scraper.group_announcement_entries(entries, courses)
@@ -354,6 +359,8 @@ def _scan_due_items(
             todo_items = scraper.scrape_due_items(page, course, console)
             todo_ok = True
         except Exception as exc:  # 单门课失败不阻断其它课程
+            if is_target_closed(exc):
+                raise
             scan.todo_failed += 1
             console.warn(f"[due] {label} To Do 抓取失败: {exc}")
         if announcements is not None:
@@ -362,6 +369,8 @@ def _scan_due_items(
                 announcement_items = scraper.parse_announcement_due_items(entries, course)
                 announcement_ok = True
             except Exception as exc:  # 公告解析失败不影响已读到的 To Do
+                if is_target_closed(exc):
+                    raise
                 console.warn(f"[due] {label} 公告解析失败: {exc}")
         if not announcement_ok:
             scan.announcement_failed += 1
@@ -390,8 +399,11 @@ def run_sync(options: SyncOptions) -> SyncStats:
     # ---- 浏览器：独立 profile，登录态跨次运行保留；跑完默认自动关闭 ----
     scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
 
-    with scope as session, sync_playwright() as p:
-        pw_browser, ctx, page = launcher.connect(p, session)
+    with (
+        scope as session,
+        sync_playwright() as p,
+        launcher.connect(p, session) as (_pw_browser, ctx, page),
+    ):
         console.debug(f"[browser] CDP 已接入 (UA: {ctx.browser.version if ctx.browser else '?'})")
 
         ensure_login(page, console, headed=options.headed)
@@ -556,8 +568,11 @@ def list_courses(options: SyncOptions) -> list[Course]:
     """仅列出课程（不下载），供 ``bb-sync course list`` 使用。"""
     console = options.console
     scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-    with scope as session, sync_playwright() as p:
-        _pw_browser, _ctx, page = launcher.connect(p, session)
+    with (
+        scope as session,
+        sync_playwright() as p,
+        launcher.connect(p, session) as (_pw_browser, _ctx, page),
+    ):
         ensure_login(page, console, headed=options.headed)
         include = options.courses if options.courses else "all"
         courses = scraper.scrape_courses(page, include, console)
@@ -578,8 +593,11 @@ def run_due(options: DueOptions) -> DueStats:
     stats = DueStats(path=str(options.root / "due.md"))
 
     scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-    with scope as session, sync_playwright() as p:
-        _pw_browser, _ctx, page = launcher.connect(p, session)
+    with (
+        scope as session,
+        sync_playwright() as p,
+        launcher.connect(p, session) as (_pw_browser, _ctx, page),
+    ):
         ensure_login(page, console, headed=options.headed)
 
         courses = scraper.scrape_courses(page, include, console)
@@ -637,8 +655,11 @@ def submit_assignment(options: SubmitOptions) -> submitter.SubmitResult:
     console = options.console
     scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
 
-    with scope as session, sync_playwright() as p:
-        _pw_browser, _ctx, page = launcher.connect(p, session)
+    with (
+        scope as session,
+        sync_playwright() as p,
+        launcher.connect(p, session) as (_pw_browser, _ctx, page),
+    ):
         ensure_login(page, console, headed=options.headed)
         result = submitter.submit_assignment(
             page,
@@ -663,8 +684,11 @@ def collect_status(options: StatusOptions) -> StatusStats:
     stats = StatusStats()
     scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
 
-    with scope as session, sync_playwright() as p:
-        _pw_browser, _ctx, page = launcher.connect(p, session)
+    with (
+        scope as session,
+        sync_playwright() as p,
+        launcher.connect(p, session) as (_pw_browser, _ctx, page),
+    ):
         ensure_login(page, console, headed=options.headed)
 
         include = options.courses if options.courses else "all"
@@ -684,6 +708,8 @@ def collect_status(options: StatusOptions) -> StatusStats:
             except AuthError:
                 raise
             except Exception as exc:
+                if is_target_closed(exc):
+                    raise
                 stats.failed += 1
                 console.warn(f"{label} 读取提交状态失败: {exc}")
 

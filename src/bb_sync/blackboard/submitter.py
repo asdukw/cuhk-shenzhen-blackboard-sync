@@ -20,6 +20,7 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync import ISSUES_URL
 from bb_sync.blackboard.models import BASE
+from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import BbSyncError, NotFoundError, UsageError
 from bb_sync.core.output import Console
 
@@ -188,17 +189,24 @@ def _first_present(page: Page, selectors: tuple[str, ...]) -> str | None:
     """返回第一个存在且可见的选择器。"""
     for selector in selectors:
         locator = page.locator(selector).first
-        with contextlib.suppress(Exception):
+        try:
             if locator.count() and locator.is_visible():
                 return selector
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
+            continue
     return None
 
 
 def _body_text(page: Page) -> str:
     """取页面正文；页面正在跳转等情况下返回空串。"""
-    with contextlib.suppress(Exception):
+    try:
         return page.inner_text("body")
-    return ""
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
+        return ""
 
 
 def existing_submission(page: Page) -> str | None:
@@ -219,12 +227,15 @@ def existing_submission(page: Page) -> str | None:
 
 def _accept_terms_if_needed(page: Page) -> bool:
     """关闭首次访问时可能挡住表单的隐私 / 条款遮罩。"""
-    with contextlib.suppress(Exception):
+    try:
         button = page.locator(_TERMS_OK_SELECTOR).first
         if button.count() and button.is_visible():
             button.click()
             page.wait_for_timeout(300)
             return True
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
     return False
 
 
@@ -315,8 +326,11 @@ def _wait_confirmation(page: Page, console: Console) -> str:
     """等待并返回提交成功的页面证据；等不到就报错。"""
     for attempt in range(12):
         if attempt == 6:
-            with contextlib.suppress(Exception):
+            try:
                 page.reload(wait_until="domcontentloaded", timeout=30000)
+            except Exception as exc:
+                if is_target_closed(exc):
+                    raise
 
         text = _body_text(page)
         lowered = text.lower()

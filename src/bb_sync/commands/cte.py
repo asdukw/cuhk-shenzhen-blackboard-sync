@@ -91,8 +91,8 @@ def cte(
     with (
         browser_session(console, headed=headed, keep_open=keep_open) as session,
         sync_playwright() as p,
+        connect(p, session) as (_browser, _context, page),
     ):
-        _browser, _context, page = connect(p, session)
         client = CteClient(page, console)
         client.open()
 

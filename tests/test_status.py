@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from bb_sync.blackboard.models import AssignmentLink, Course, StatusStats, SubmissionItem
 from bb_sync.core import status as status_core
 
@@ -249,3 +251,208 @@ def test_status_defaults_to_submitted_items_and_all_includes_upcoming(cli, monke
 
     assert json.loads(default.stdout)["total"] == 1
     assert json.loads(every.stdout)["total"] == 2
+
+
+def _fake_target_closed(message: str = "page closed") -> Exception:
+    cls = type(
+        "TargetClosedError",
+        (Exception,),
+        {"__module__": "playwright._impl._errors"},
+    )
+    return cls(message)
+
+
+class _GradePage:
+    """``scrape_grade_rows`` 的最小假页面。"""
+
+    def __init__(self, *, evaluate_error: Exception | None = None) -> None:
+        self.url = "https://bb.cuhk.edu.cn/webapps/gradebook/do/student/viewGrades"
+        self.evaluate_error = evaluate_error
+
+    def goto(self, url: str, **kwargs: object):
+        class _Resp:
+            status = 200
+
+        return _Resp()
+
+    def wait_for_selector(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def evaluate(self, *args: object, **kwargs: object) -> None:
+        if self.evaluate_error is not None:
+            raise self.evaluate_error
+
+    def wait_for_timeout(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def locator(self, selector: str):
+        class _Loc:
+            def __init__(self) -> None:
+                self.first = self
+
+            def count(self) -> int:
+                return 0
+
+        return _Loc()
+
+    def eval_on_selector_all(self, *args: object, **kwargs: object):
+        return []
+
+
+def test_scrape_grade_rows_propagates_target_closed_from_suppressed_evaluate(
+    monkeypatch,
+) -> None:
+    from bb_sync.blackboard import status as status_scraper
+    from bb_sync.core.output import Console
+
+    error = _fake_target_closed()
+    monkeypatch.setattr("bb_sync.core.status.parse_grade_rows", lambda raw, course: [])
+    with pytest.raises(Exception) as got:
+        status_scraper.scrape_grade_rows(
+            _GradePage(evaluate_error=error),  # type: ignore[arg-type]
+            _course(),
+            Console(quiet=True),
+        )
+    assert got.value is error
+
+    # 普通异常仍按原逻辑忽略，不影响后续表格读取。
+    items = status_scraper.scrape_grade_rows(
+        _GradePage(evaluate_error=RuntimeError("filter failed")),  # type: ignore[arg-type]
+        _course(),
+        Console(quiet=True),
+    )
+    assert items == []
+
+
+def test_collect_area_links_propagates_target_closed_and_swallows_ordinary() -> None:
+    from bb_sync.blackboard.status import _collect_area_links
+
+    error = _fake_target_closed()
+
+    class _Page:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        def goto(self, url: str, **kwargs: object):
+            raise self.exc
+
+    with pytest.raises(Exception) as got:
+        _collect_area_links(
+            _Page(error),  # type: ignore[arg-type]
+            "https://bb/area",
+            1,
+            2,
+            set(),
+            [],
+            set(),
+        )
+    assert got.value is error
+
+    _collect_area_links(
+        _Page(RuntimeError("ordinary")),  # type: ignore[arg-type]
+        "https://bb/area",
+        1,
+        2,
+        set(),
+        [],
+        set(),
+    )
+
+
+def test_scrape_assignment_links_propagates_target_closed(monkeypatch) -> None:
+    from bb_sync.blackboard import status as status_scraper
+    from bb_sync.core.output import Console
+
+    error = _fake_target_closed()
+    monkeypatch.setattr(
+        status_scraper.scraper,
+        "collect_menu_links",
+        lambda page, course: (_ for _ in ()).throw(error),
+    )
+    with pytest.raises(Exception) as got:
+        status_scraper.scrape_assignment_links(
+            object(),  # type: ignore[arg-type]
+            _course(),
+            Console(quiet=True),
+        )
+    assert got.value is error
+
+    monkeypatch.setattr(
+        status_scraper.scraper,
+        "collect_menu_links",
+        lambda page, course: (_ for _ in ()).throw(RuntimeError("structure changed")),
+    )
+    assert (
+        status_scraper.scrape_assignment_links(
+            object(),  # type: ignore[arg-type]
+            _course(),
+            Console(quiet=True),
+        )
+        == []
+    )
+
+
+def test_enrich_receipt_propagates_target_closed_from_submitter_body_text() -> None:
+    from bb_sync.blackboard.models import AssignmentLink, SubmissionItem
+    from bb_sync.blackboard.status import enrich_receipt
+    from bb_sync.core.output import Console
+
+    error = _fake_target_closed()
+
+    class _Page:
+        url = "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment?mode=view"
+
+        def goto(self, url: str, **kwargs: object) -> None:
+            return None
+
+        def wait_for_timeout(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def inner_text(self, selector: str) -> str:
+            raise error
+
+    item = SubmissionItem(
+        course_id="_18482_1",
+        course_code="CSC5010",
+        course_title="CSC5010 Artificial Intelligence",
+        title="Homework 1",
+        status="submitted",
+    )
+    link = AssignmentLink("Homework 1", "https://bb/x", "_691169_1")
+    with pytest.raises(Exception) as got:
+        enrich_receipt(
+            _Page(),  # type: ignore[arg-type]
+            _course(),
+            item,
+            link,
+            Console(quiet=True),
+        )
+    assert got.value is error
+
+
+def test_scrape_course_status_propagates_target_closed_per_item(monkeypatch) -> None:
+    from bb_sync.blackboard import status as status_scraper
+    from bb_sync.blackboard.models import AssignmentLink, SubmissionItem
+    from bb_sync.core.output import Console
+
+    error = _fake_target_closed()
+    item = SubmissionItem(
+        course_id="_18482_1",
+        course_code="CSC5010",
+        course_title="CSC5010 Artificial Intelligence",
+        title="Homework 1",
+        status="submitted",
+    )
+    link = AssignmentLink("Homework 1", "https://bb/x", "_691169_1")
+    monkeypatch.setattr(status_scraper, "scrape_grade_rows", lambda *args: [item])
+    monkeypatch.setattr(status_scraper, "scrape_assignment_links", lambda *args: [link])
+    monkeypatch.setattr(
+        status_scraper, "enrich_receipt", lambda *args: (_ for _ in ()).throw(error)
+    )
+    with pytest.raises(Exception) as got:
+        status_scraper.scrape_course_status(
+            object(),  # type: ignore[arg-type]
+            _course(),
+            Console(quiet=True),
+        )
+    assert got.value is error

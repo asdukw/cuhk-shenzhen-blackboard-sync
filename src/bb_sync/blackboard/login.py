@@ -23,6 +23,7 @@ from bb_sync.blackboard.models import (
     ADFS_USER,
     LOGIN_URL,
 )
+from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
 from bb_sync.creds import Credentials, load_credentials, save_credentials
@@ -82,6 +83,10 @@ def do_login(page: Page, username: str, password: str) -> None:
     try:
         _perform_login(page, username, password)
     except Exception as exc:
+        if is_target_closed(exc):
+            # 浏览器/页面已关闭：保留真实断线语义（退出码 7），
+            # 不包成 AuthError（退出码 3），也不在失联页面上尝试截图落盘。
+            raise
         home = _dump_login_debug(page)
         detail = str(exc).strip() or exc.__class__.__name__
         raise AuthError(
