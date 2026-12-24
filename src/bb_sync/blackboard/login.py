@@ -31,11 +31,32 @@ from bb_sync.creds import Credentials, load_credentials, save_credentials
 #: Blackboard 主机名；用于判断当前页面是否已回到站点
 BB_HOST = "bb.cuhk.edu.cn"
 
+#: 登录态 URL 检查的最长等待与轮询间隔（原实现无条件盲等 2s）
+_LOGIN_CHECK_TIMEOUT_MS = 2000
+_LOGIN_CHECK_POLL_MS = 100
+
 
 def _on_blackboard(page: Page) -> bool:
     """当前是否已停在 Blackboard（而非登录页 / ADFS / STS）。"""
     url = page.url.lower()
     return BB_HOST in url and not any(marker in url for marker in ("login", "adfs", "sts."))
+
+
+def _wait_for_blackboard_url(page: Page) -> bool:
+    """短轮询 URL 判断登录态，最长仍不超过 2s。
+
+    只用 ``_on_blackboard`` 的 URL 判据，不依赖门户正文文案；落到门户后给客户端
+    可能的延迟跳转一个很短的确认窗口，避免刚看到门户 URL 就误判已登录。
+    """
+    attempts = max(1, _LOGIN_CHECK_TIMEOUT_MS // _LOGIN_CHECK_POLL_MS)
+    for _ in range(attempts):
+        if _on_blackboard(page):
+            page.wait_for_timeout(_LOGIN_CHECK_POLL_MS)
+            if _on_blackboard(page):
+                return True
+        else:
+            page.wait_for_timeout(_LOGIN_CHECK_POLL_MS)
+    return _on_blackboard(page)
 
 
 def is_logged_in(page: Page) -> bool:
@@ -47,8 +68,7 @@ def is_logged_in(page: Page) -> bool:
     """
     try:
         page.goto(_PORTAL_HOME, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(2000)
-        return _on_blackboard(page)
+        return _wait_for_blackboard_url(page)
     except PWTimeout:
         return False
 

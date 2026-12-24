@@ -9,10 +9,17 @@
 from __future__ import annotations
 
 import json
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
-import keyring
-import keyring.errors
+
+#: keyring 仅在真正读写凭据时才导入：已登录的普通命令（run 等）无需加载它。
+def _keyring() -> Any:
+    """按需加载 keyring 模块（含 ``keyring.errors`` 子模块）。"""
+    import keyring
+    import keyring.errors  # noqa: F401
+
+    return keyring
+
 
 SERVICE = "bb-sync"
 ACCOUNT = "credentials"
@@ -31,6 +38,7 @@ class Credentials(NamedTuple):
 
 def load_credentials() -> Credentials:
     """从系统钥匙串读取凭据；不存在或读取失败时返回空凭据。"""
+    keyring = _keyring()
     try:
         blob = keyring.get_password(SERVICE, ACCOUNT)
     except keyring.errors.KeyringError:
@@ -46,6 +54,7 @@ def load_credentials() -> Credentials:
 
 def save_credentials(student_id: str, password: str) -> str:
     """凭据存入系统钥匙串，返回实际使用的后端名称。"""
+    keyring = _keyring()
     keyring.set_password(
         SERVICE,
         ACCOUNT,
@@ -56,6 +65,7 @@ def save_credentials(student_id: str, password: str) -> str:
 
 def delete_credentials() -> bool:
     """从钥匙串删除凭据；不存在时返回 False。"""
+    keyring = _keyring()
     if keyring.get_password(SERVICE, ACCOUNT) is None:
         return False
     keyring.delete_password(SERVICE, ACCOUNT)
@@ -64,6 +74,7 @@ def delete_credentials() -> bool:
 
 def has_keyring_credentials() -> bool:
     """钥匙串里是否已有凭据（不读取明文内容）。"""
+    keyring = _keyring()
     try:
         return keyring.get_password(SERVICE, ACCOUNT) is not None
     except keyring.errors.KeyringError:

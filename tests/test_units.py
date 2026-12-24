@@ -525,6 +525,34 @@ def test_launch_times_out_with_actionable_hint(monkeypatch, tmp_path: Path) -> N
     assert "browser.log" in excinfo.value.hint
 
 
+def test_browser_poll_interval_is_short() -> None:
+    from bb_sync.browser import launcher
+
+    assert 0.05 <= launcher._BROWSER_POLL_INTERVAL <= 0.1
+
+
+def test_launch_polls_at_short_interval(monkeypatch, tmp_path: Path) -> None:
+    launcher = _launcher_paths(monkeypatch, tmp_path)
+    sleeps: list[float] = []
+    reads = {"count": 0}
+
+    def read_port(profile):
+        reads["count"] += 1
+        if reads["count"] == 1:
+            return None
+        return (4321, "/devtools/browser/x")
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda args, **kwargs: object())
+    monkeypatch.setattr(launcher, "_read_port_file", read_port)
+    monkeypatch.setattr(launcher, "_probe", lambda port, timeout=2.0: {"Browser": "Chrome/155"})
+    monkeypatch.setattr(launcher.time, "sleep", sleeps.append)
+    browser = launcher.Browser("chrome", tmp_path / "chrome.exe")
+    session = launcher._launch(launcher._SILENT, browser, headed=False, wait=5)
+
+    assert session.port == 4321
+    assert sleeps == [launcher._BROWSER_POLL_INTERVAL]
+
+
 def test_ensure_browser_reuses_running_instance(monkeypatch, tmp_path: Path) -> None:
     """参数一致时复用已在跑的实例，不再启动新进程。"""
     launcher = _launcher_paths(monkeypatch, tmp_path)
@@ -622,8 +650,10 @@ def test_stop_browser_closes_over_cdp(monkeypatch, tmp_path: Path) -> None:
     browser = launcher.Browser("chrome", tmp_path / "chrome.exe")
     session = launcher.Session(browser, 1234, "ws://127.0.0.1:1234/x", headed=False)
     monkeypatch.setattr(launcher, "current_session", lambda: session)
-    monkeypatch.setattr(launcher.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(launcher, "_probe", lambda port, timeout=2.0: None)
+    sleeps: list[float] = []
+    monkeypatch.setattr(launcher.time, "sleep", sleeps.append)
+    probes = iter([{"Browser": "Chrome/155"}, None])
+    monkeypatch.setattr(launcher, "_probe", lambda port, timeout=2.0: next(probes))
 
     sent: list[str] = []
 
@@ -653,6 +683,7 @@ def test_stop_browser_closes_over_cdp(monkeypatch, tmp_path: Path) -> None:
 
     assert launcher.stop_browser(launcher._SILENT) is True
     assert sent == ["Browser.close"]
+    assert sleeps == [launcher._BROWSER_POLL_INTERVAL]
 
 
 def test_legacy_steel_hint(monkeypatch, tmp_path: Path) -> None:
@@ -2943,6 +2974,47 @@ def test_build_index_missing_dir_is_empty(tmp_path: Path) -> None:
     assert build_index(tmp_path / "nope") == {}
 
 
+def test_build_index_preserves_rglob_order_for_duplicate_names(tmp_path: Path) -> None:
+    """同名文件跨目录时仍按原先 rglob 顺序先到先得，避免索引指向悄然改变。"""
+    from bb_sync.blackboard.downloader import build_index
+
+    (tmp_path / "a" / "sub").mkdir(parents=True)
+    (tmp_path / "b").mkdir()
+    (tmp_path / "dup.txt").write_text("root")
+    (tmp_path / "a" / "sub" / "dup.txt").write_text("deep")
+    (tmp_path / "b" / "dup.txt").write_text("shallow")
+
+    index = build_index(tmp_path)
+    expected = next(
+        path for path in tmp_path.rglob("*") if path.is_file() and path.name == "dup.txt"
+    )
+    assert index["dup.txt"] == expected
+
+
+def test_build_index_prunes_git_and_venv_dirs(tmp_path: Path) -> None:
+    """遍历层剪枝 .git/.venv，但保留其他目录（如 .claude）的原有索引语义。"""
+    from bb_sync.blackboard.downloader import build_index
+
+    (tmp_path / "lectures").mkdir()
+    (tmp_path / "lectures" / "ok.pdf").write_bytes(b"x")
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "keep.pdf").write_bytes(b"k")
+    for dirname in (".git", ".venv"):
+        ignored = tmp_path / dirname
+        ignored.mkdir()
+        (ignored / "ignored.pdf").write_bytes(b"y")
+    nested = tmp_path / "lectures" / ".venv"
+    nested.mkdir()
+    (nested / "nested.pdf").write_bytes(b"z")
+
+    index = build_index(tmp_path)
+
+    assert index["ok.pdf"] == tmp_path / "lectures" / "ok.pdf"
+    assert index["keep.pdf"] == tmp_path / ".claude" / "keep.pdf"
+    assert "ignored.pdf" not in index
+    assert "nested.pdf" not in index
+
+
 # ---------------------------------------------------------------- creds
 
 
@@ -2994,6 +3066,30 @@ def test_load_credentials_handles_keyring_error(monkeypatch) -> None:
 
     monkeypatch.setattr("keyring.get_password", boom)
     assert load_credentials().ok is False
+
+
+def test_service_import_does_not_load_keyring(tmp_path: Path) -> None:
+    """run 的导入链（service → login → creds）不应在已登录时加载 keyring。"""
+    import os
+    import subprocess
+    import sys
+
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = "import sys; import bb_sync.core.service; print('keyring' in sys.modules)"
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(src) + (os.pathsep + existing if existing else "")
+    env["BB_SYNC_HOME"] = str(tmp_path / ".bb-sync")
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
 
 
 # ---------------------------------------------------------------- 版本更新检查
@@ -3262,7 +3358,7 @@ def test_build_index_ignores_part_files(tmp_path: Path) -> None:
 
 
 def test_download_skips_existing_without_fetching_body(tmp_path: Path) -> None:
-    """已存在时只做一次 HEAD 就跳过，绝不下载文件体。"""
+    """链接名已有可信扩展名且本地已存在：直接返回 exists，不 HEAD 也不下载体。"""
     from bb_sync.blackboard.downloader import DownloadSession
 
     lectures = tmp_path / "lectures"
@@ -3277,7 +3373,69 @@ def test_download_skips_existing_without_fetching_body(tmp_path: Path) -> None:
     assert (status, name) == ("exists", "Topic1.pdf")
     assert page.expect_calls == 0
     assert page.evaluated == []
-    assert [call[0] for call in request.calls] == ["fetch"]  # 只有 HEAD，没有 GET
+    assert request.calls == []  # 快路径完全不需要 HEAD/GET
+
+
+def test_download_existing_trusted_name_matches_index_without_probe(tmp_path: Path) -> None:
+    """本地索引已有同名文件时也不发 HEAD，并保持 exists 显示名。"""
+    from bb_sync.blackboard.downloader import DownloadSession, build_index
+
+    target = tmp_path / "assignments" / "hw1" / "HW1.pdf"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"x")
+    index = build_index(tmp_path)
+    request = _FakeRequestContext(head=RuntimeError("不应探测"))
+    page = _FakePage(download=_FakeDownload(b"unused"))
+    session = DownloadSession(page, request)
+
+    status, name = session.download_item(
+        _file_item("HW1.pdf"), tmp_path, dry_run=False, index=index
+    )
+
+    assert (status, name) == ("exists", "assignments/hw1/HW1.pdf")
+    assert request.calls == []
+
+
+def test_download_trusted_existing_dry_run_skips_probe(tmp_path: Path) -> None:
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    lectures = tmp_path / "lectures"
+    lectures.mkdir()
+    (lectures / "Topic1.pdf").write_bytes(b"x")
+    request = _FakeRequestContext(head=RuntimeError("不应探测"))
+    session = DownloadSession(_FakePage(), request)
+
+    assert session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=True) == (
+        "exists",
+        "Topic1.pdf",
+    )
+    assert request.calls == []
+
+
+def test_download_extensionless_existing_still_probes(tmp_path: Path) -> None:
+    """无扩展名条目仍需 HEAD + Range 嗅探，之后才能匹配本地已有文件。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7" + b"z" * 100
+    lectures = tmp_path / "lectures"
+    lectures.mkdir()
+    (lectures / "Lec 01.pdf").write_bytes(body)
+    request = _FakeRequestContext(head=_head_response(len(body)), get=_FakeAPIResponse(body=body))
+    session = DownloadSession(_FakePage(), request)
+
+    status, name = session.download_item(_file_item("Lec 01"), tmp_path, dry_run=False)
+
+    assert (status, name) == ("exists", "Lec 01.pdf")
+    assert [call[0] for call in request.calls] == ["fetch", "get"]
+
+
+def test_trusted_link_name_rejects_placeholders_and_unknown_suffixes() -> None:
+    from bb_sync.blackboard.downloader import _trusted_link_name
+
+    assert _trusted_link_name(_file_item("Lecture 1.pdf")) == "Lecture 1.pdf"
+    assert _trusted_link_name(_file_item(" bad/name?.pdf ")) == "bad_name_.pdf"
+    for name in (None, "", "Download", "untitled", "LINK", "Lec 01", "raw.bin", "raw.exe"):
+        assert _trusted_link_name(_file_item(name)) is None  # type: ignore[arg-type]
 
 
 def test_download_uses_browser_channel_and_atomic_write(tmp_path: Path) -> None:
@@ -3496,6 +3654,7 @@ class _FakeLoginPage:
         self.url = url
         self.goto_error: Exception | None = None
         self.screenshots: list[str] = []
+        self.wait_calls: list[int] = []
         self._land_on = land_on
         self._goto_url = goto_url  # 非空则 goto 后停在指定页面（模拟被踢回登录页）
 
@@ -3514,7 +3673,7 @@ class _FakeLoginPage:
         raise PWTimeout(f"waiting for {selector}")
 
     def wait_for_timeout(self, ms: int) -> None:
-        return None
+        self.wait_calls.append(ms)
 
     def expect_navigation(self, **kwargs) -> _NullNavigation:
         return _NullNavigation()
@@ -3573,6 +3732,44 @@ def test_is_logged_in_false_when_bounced_to_login() -> None:
 
     page = _FakeLoginPage(goto_url=_FakeLoginPage.LOGIN_URL)
     assert is_logged_in(page) is False  # type: ignore[arg-type]
+
+
+def test_is_logged_in_short_polls_instead_of_fixed_2s_wait() -> None:
+    """已登录时只做一次 100ms 确认窗口，不再固定盲等 2s。"""
+    from bb_sync.blackboard.login import is_logged_in
+
+    page = _FakeLoginPage(goto_url=_FakeLoginPage.PORTAL_URL)
+    assert is_logged_in(page) is True  # type: ignore[arg-type]
+    assert page.wait_calls == [100]
+
+
+def test_is_logged_in_false_wait_is_bounded() -> None:
+    from bb_sync.blackboard.login import is_logged_in
+
+    page = _FakeLoginPage(goto_url=_FakeLoginPage.LOGIN_URL)
+    assert is_logged_in(page) is False  # type: ignore[arg-type]
+    assert page.wait_calls == [100] * 20
+    assert sum(page.wait_calls) <= 2000
+
+
+def test_is_logged_in_catches_delayed_portal_redirect() -> None:
+    """短轮询期间 URL 从登录页回到门户也能识别，不靠一次性采样。"""
+    from bb_sync.blackboard.login import is_logged_in
+
+    class _DelayedPortalPage(_FakeLoginPage):
+        def __init__(self) -> None:
+            super().__init__(goto_url=_FakeLoginPage.LOGIN_URL)
+            self._remaining = 2
+
+        def wait_for_timeout(self, ms: int) -> None:
+            super().wait_for_timeout(ms)
+            self._remaining -= 1
+            if self._remaining == 0:
+                self.url = _FakeLoginPage.PORTAL_URL
+
+    page = _DelayedPortalPage()
+    assert is_logged_in(page) is True  # type: ignore[arg-type]
+    assert page.wait_calls == [100, 100, 100]
 
 
 def test_do_login_accepts_already_authenticated_portal() -> None:

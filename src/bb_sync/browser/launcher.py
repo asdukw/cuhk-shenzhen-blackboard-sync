@@ -59,6 +59,9 @@ LEASE_META_SUFFIX = ".json"
 CONTROL_LOCK_TIMEOUT = 90.0
 _LOCK_POLL_INTERVAL = 0.05
 
+#: 浏览器启动/关闭时轮询 DevTools 端口的间隔（原 250ms 偏保守）
+_BROWSER_POLL_INTERVAL = 0.1
+
 #: 同进程内已持有的锁路径（文件锁/跨线程测试都依赖它原子互斥）
 _LOCK_REGISTRY = threading.Lock()
 _HELD_LOCK_PATHS: set[str] = set()
@@ -678,7 +681,7 @@ def _launch(console: Console, browser: Browser, headed: bool, wait: float = 60.0
             session = Session(browser, port, f"ws://127.0.0.1:{port}{ws_path}", headed)
             _write_state(session, console)
             return session
-        time.sleep(0.25)
+        time.sleep(_BROWSER_POLL_INTERVAL)
     raise EnvironmentError_(
         f"{browser.label} 启动超时（{wait:.0f} 秒）",
         f"查看日志 {BROWSER_LOG}；若浏览器被安全软件或组策略拦截，"
@@ -778,7 +781,7 @@ def _stop_browser_locked(console: Console) -> bool:
 
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and _probe(session.port, timeout=1.0) is not None:
-        time.sleep(0.25)
+        time.sleep(_BROWSER_POLL_INTERVAL)
     with contextlib.suppress(OSError):
         (session.browser.profile_dir / PORT_FILE_NAME).unlink(missing_ok=True)
     _clear_state()

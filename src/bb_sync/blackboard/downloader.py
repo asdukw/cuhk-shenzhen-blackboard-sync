@@ -26,6 +26,7 @@ import contextlib
 import mimetypes
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -48,6 +49,12 @@ SIZE_DEDUP_THRESHOLD = 50_000
 
 #: 视为「没给出真实扩展名」的后缀
 _UNKNOWN_SUFFIXES = {".bin", ".exe", ".dat"}
+
+#: 链接文本只是占位名时，真实文件名要从响应头/URL 推断，不能走本地快路径。
+_PLACEHOLDER_NAMES = frozenset({"download", "untitled", "link"})
+
+#: 这些目录本来就不参与课程索引；在遍历层剪枝，避免进入 .venv/.git 白扫文件。
+_INDEX_IGNORED_DIRS = frozenset({".git", ".venv"})
 
 #: 未完成下载的临时文件后缀；``build_index`` 会忽略它
 PART_SUFFIX = ".part"
@@ -120,7 +127,7 @@ def _guess_extension(ctype: str, body: bytes, url: str) -> str | None:
 def _finalize_name(item: FileItem, headers, head: bytes, url: str) -> str:
     """由链接文本 / Content-Disposition / URL 推断并补全最终文件名。"""
     name = (item.name or "").strip()
-    if not name or name.lower() in {"download", "untitled", "link"}:
+    if not name or name.lower() in _PLACEHOLDER_NAMES:
         name = _name_from_disposition(headers) or sanitize_filename(
             unquote(url.split("?")[0].rsplit("/", 1)[-1]) or "file"
         )
@@ -141,6 +148,56 @@ def _name_needs_sniff(name: str) -> bool:
     return not suffix or suffix in _UNKNOWN_SUFFIXES
 
 
+def _trusted_link_name(item: FileItem) -> str | None:
+    """链接文本已有可信扩展名时返回最终文件名；需要探测/嗅探时返回 None。"""
+    raw = (item.name or "").strip()
+    if not raw or raw.lower() in _PLACEHOLDER_NAMES or _name_needs_sniff(raw):
+        return None
+    return sanitize_filename(raw)
+
+
+def _iter_pruned_paths(course_dir: Path) -> Iterator[Path]:
+    """按原先 ``rglob("*")`` 的顺序产出路径，但跳过 ``.git`` / ``.venv`` 目录。
+
+    pathlib 的 ``rglob`` 对 ``**`` 的遍历顺序是：先产出当前目录的直接子项，
+    再按 scandir 顺序逐个目录产出其子项并把目录压栈（LIFO 继续）。这里复刻
+    同一顺序，确保同名文件在索引里仍由同一路径先占位；区别只是被忽略目录
+    在产出其子项/入栈前就被剪掉，不会白扫其中大量文件。
+    """
+    try:
+        with os.scandir(course_dir) as iterator:
+            root_entries = list(iterator)
+    except OSError:
+        return
+    for entry in root_entries:
+        yield Path(entry.path)
+
+    stack = [course_dir]
+    while stack:
+        directory = stack.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if not is_dir or entry.name in _INDEX_IGNORED_DIRS:
+                continue
+            child_dir = Path(entry.path)
+            try:
+                with os.scandir(child_dir) as iterator:
+                    child_entries = list(iterator)
+            except OSError:
+                child_entries = []
+            for child in child_entries:
+                yield Path(child.path)
+            stack.append(child_dir)
+
+
 def build_index(course_dir: Path) -> dict[str, Path]:
     """索引课程目录下已有文件，用于增量去重。
 
@@ -148,14 +205,15 @@ def build_index(course_dir: Path) -> dict[str, Path]:
     - 键 2：``__size__<体积><后缀>`` → 路径（仅大文件，应对「同名不同内容/不同名同内容」）
 
     ``.part`` 等未完成的临时文件不参与索引，避免被误判成「已存在」。
+    遍历时直接剪掉 ``.git`` / ``.venv`` 目录，避免进入其中白扫大量非课程文件。
     """
     index: dict[str, Path] = {}
     if not course_dir.exists():
         return index
-    for path in course_dir.rglob("*"):
-        if not path.is_file() or ".git" in path.parts or ".venv" in path.parts:
-            continue
-        if path.name.endswith(PART_SUFFIX):
+    if _INDEX_IGNORED_DIRS.intersection(course_dir.parts):
+        return index
+    for path in _iter_pruned_paths(course_dir):
+        if not path.is_file() or path.name.endswith(PART_SUFFIX):
             continue
         index.setdefault(path.name.lower(), path)
         try:
@@ -278,6 +336,18 @@ class DownloadSession:
 
         状态取值：``downloaded`` / ``exists`` / ``would-download`` / ``empty``。
         """
+        # 链接文本已有可信扩展名且非占位名时，最终文件名不依赖响应头/嗅探；
+        # 先在本地索引/目标路径匹配，命中就无需再发 HEAD（及无后缀时的 Range GET）。
+        trusted_name = _trusted_link_name(item)
+        if trusted_name is not None:
+            cat_dir = category_dir(course_dir, item, name=trusted_name)
+            already = _index_match(index, trusted_name, None)
+            if already is not None:
+                return ("exists", relative_path(already, course_dir))
+            target = cat_dir / trusted_name
+            if target.exists():
+                return ("exists", target.name)
+
         name, size = self.probe(item)
         cat_dir = category_dir(course_dir, item, name=name)
 

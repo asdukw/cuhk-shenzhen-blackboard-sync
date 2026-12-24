@@ -725,7 +725,7 @@ def test_main_maps_target_closed_error_to_exit_7(monkeypatch, capsys) -> None:
 
 
 def test_help_and_version_do_not_import_heavy_modules(tmp_path: Path) -> None:
-    """新进程验证 --help / --version 不导入 playwright / pydantic / rich。"""
+    """新进程验证 --help / --version 不导入 playwright / pydantic / rich / keyring。"""
     import os
     import subprocess
 
@@ -744,7 +744,7 @@ def test_help_and_version_do_not_import_heavy_modules(tmp_path: Path) -> None:
         "                raise\n"
         "bad = sorted(\n"
         "    {m.split('.')[0] for m in sys.modules}\n"
-        "    & {'playwright', 'pydantic', 'rich'}\n"
+        "    & {'playwright', 'pydantic', 'rich', 'keyring'}\n"
         ")\n"
         "print(','.join(bad))\n"
     )
