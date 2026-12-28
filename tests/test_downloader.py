@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1053,3 +1056,619 @@ def test_downloader_propagates_target_closed_at_all_boundaries() -> None:
     assert name == "Tutorial 1" and size is None
     assert ordinary._peek_head(item.url) == b""
     assert ordinary._try_buffered(item.url, Path("unused3.part")) is False
+
+
+# ---------------------------------------------------------------- 超时、停滞恢复、资源释放与进度显示
+
+
+class _FakeArtifact:
+    def __init__(self, absolute_path: Path) -> None:
+        self.absolute_path = str(absolute_path)
+
+
+class _AsyncFakeDownloadImpl:
+    """模拟 Playwright 内部异步 Download 实现（含 _artifact / failure / save_as / cancel / delete）。"""
+
+    def __init__(
+        self,
+        *,
+        artifact_path: Path,
+        body: bytes = b"",
+        hang_forever: bool = False,
+        save_hang: bool = False,
+        failure_error: Exception | None = None,
+        save_error: Exception | None = None,
+        cancel_error: Exception | None = None,
+        delete_error: Exception | None = None,
+        write_chunks: list[tuple[float, bytes]] | None = None,
+        trickle_forever: bool = False,
+    ) -> None:
+        self._artifact = _FakeArtifact(artifact_path)
+        self._artifact_path = artifact_path
+        self._body = body
+        self._hang_forever = hang_forever
+        self._save_hang = save_hang
+        self._failure_error = failure_error
+        self._save_error = save_error
+        self._cancel_error = cancel_error
+        self._delete_error = delete_error
+        self._write_chunks = write_chunks or []
+        self._trickle_forever = trickle_forever
+        self.canceled = False
+        self.deleted = False
+        self._done_event: asyncio.Event | None = None
+        self._failure_reason: str | None = None
+
+    async def failure(self) -> str | None:
+        if self._failure_error is not None:
+            raise self._failure_error
+        self._done_event = asyncio.Event()
+        if self._hang_forever:
+            await self._done_event.wait()
+            return self._failure_reason
+        if self._trickle_forever:
+            cr = self._artifact_path.with_name(f"{self._artifact_path.name}.crdownload")
+            cr.parent.mkdir(parents=True, exist_ok=True)
+            with cr.open("ab") as fh:
+                while not self._done_event.is_set():
+                    fh.write(b"x")
+                    fh.flush()
+                    await asyncio.sleep(0.015)
+            return self._failure_reason
+        if self._write_chunks:
+            cr = self._artifact_path.with_name(f"{self._artifact_path.name}.crdownload")
+            cr.parent.mkdir(parents=True, exist_ok=True)
+            with cr.open("wb") as fh:
+                for delay, chunk in self._write_chunks:
+                    await asyncio.sleep(delay)
+                    if self._done_event.is_set():
+                        return self._failure_reason
+                    fh.write(chunk)
+                    fh.flush()
+            self._body = cr.read_bytes()
+            return None
+        return None
+
+    async def save_as(self, path: str) -> None:
+        if self._save_error is not None:
+            raise self._save_error
+        if self._save_hang:
+            await asyncio.sleep(10.0)
+        Path(path).write_bytes(self._body)
+
+    async def cancel(self) -> None:
+        self.canceled = True
+        if self._cancel_error is not None:
+            raise self._cancel_error
+        self._failure_reason = "canceled"
+        if self._done_event is not None:
+            self._done_event.set()
+
+    async def delete(self) -> None:
+        self.deleted = True
+        if self._delete_error is not None:
+            raise self._delete_error
+        for candidate in (
+            self._artifact_path,
+            self._artifact_path.with_name(f"{self._artifact_path.name}.crdownload"),
+        ):
+            candidate.unlink(missing_ok=True)
+
+
+class _AsyncFakeDownload:
+    """模拟 Playwright 同步包装器 Download：通过独立事件循环执行内部协程。"""
+
+    def __init__(self, impl: _AsyncFakeDownloadImpl, *, url: str = "") -> None:
+        self._impl_obj = impl
+        self.url = url
+
+    def _sync(self, coro: Any) -> Any:
+        return asyncio.run(coro)
+
+
+class _QueuedPage:
+    """每次 expect_download 依次弹出一个预置 Download 或异常。"""
+
+    def __init__(self, downloads: list[Any]) -> None:
+        self._downloads = list(downloads)
+        self.expect_calls = 0
+
+    def expect_download(self, timeout=None):
+        self.expect_calls += 1
+        nxt = self._downloads.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return _ExpectDownload(nxt)
+
+    def evaluate(self, script: str, arg: str | None = None):
+        return None
+
+
+class _DisposableAPIResponse(_FakeAPIResponse):
+    """记录 dispose() 调用次数的 APIResponse 替身。"""
+
+    def __init__(
+        self,
+        *,
+        body: bytes = b"",
+        headers: dict | None = None,
+        status: int = 200,
+        body_error: Exception | None = None,
+        dispose_error: Exception | None = None,
+    ) -> None:
+        super().__init__(body=body, headers=headers, status=status)
+        self._body_error = body_error
+        self._dispose_error = dispose_error
+        self.disposed = 0
+
+    def body(self) -> bytes:
+        if self._body_error is not None:
+            raise self._body_error
+        return self._body
+
+    def dispose(self) -> None:
+        self.disposed += 1
+        if self._dispose_error is not None:
+            raise self._dispose_error
+
+
+class _RecordingRequestContext(_FakeRequestContext):
+    """记录传入 timeout 与响应对象的请求上下文替身。"""
+
+    def __init__(self, *, head=None, get=None) -> None:
+        super().__init__(head=head, get=get)
+        self.timeouts: list[tuple[str, int | None]] = []
+
+    def fetch(self, url: str, method: str = "GET", timeout=None, **kwargs):
+        self.timeouts.append(("fetch", timeout))
+        return super().fetch(url, method=method, timeout=timeout, **kwargs)
+
+    def get(self, url: str, timeout=None, headers=None, **kwargs):
+        self.timeouts.append(("get", timeout))
+        return super().get(url, timeout=timeout, headers=headers, **kwargs)
+
+
+def test_browser_download_stall_timeout_cancels_and_falls_back(tmp_path: Path) -> None:
+    """浏览器下载无进度卡死时必须触发停滞超时、取消 Chrome 下载并回退兜底通道。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7\nrecovered via buffered\n"
+    artifact = tmp_path / "artifacts" / "guid-stall"
+    impl = _AsyncFakeDownloadImpl(artifact_path=artifact, hang_forever=True)
+    page = _FakePage(download=_AsyncFakeDownload(impl))
+    get_resp = _DisposableAPIResponse(body=body, headers={"content-type": "application/pdf"})
+    head_resp = _DisposableAPIResponse(headers={"content-length": str(len(body))})
+    request = _RecordingRequestContext(head=head_resp, get=get_resp)
+
+    session = DownloadSession(
+        page,
+        request,
+        stall_timeout_ms=100,
+        max_timeout_ms=1000,
+        control_timeout_ms=500,
+        poll_interval_s=0.02,
+    )
+    status, name = session.download_item(_file_item("Lecture 5_LLMs.pdf"), tmp_path, dry_run=False)
+
+    assert (status, name) == ("downloaded", "Lecture 5_LLMs.pdf")
+    assert impl.canceled is True
+    assert impl.deleted is True
+    assert get_resp.disposed == 1
+    assert head_resp.disposed == 1
+    assert (tmp_path / "lectures" / "Lecture 5_LLMs.pdf").read_bytes() == body
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_browser_download_progress_prevents_false_stall_timeout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """大文件持续增长时即便总耗时超过停滞阈值也不误超时，并在非 TTY 下输出低噪音进度。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+    from bb_sync.core.output import Console
+
+    chunks = [(0.035, b"%PDF-1.7\n" + b"a" * 2048)] + [(0.035, b"b" * 2048) for _ in range(5)]
+    total_size = sum(len(chunk) for _, chunk in chunks)
+    artifact = tmp_path / "artifacts" / "guid-large"
+    impl = _AsyncFakeDownloadImpl(artifact_path=artifact, write_chunks=chunks)
+    page = _FakePage(download=_AsyncFakeDownload(impl))
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": str(total_size)})
+    )
+    console = Console()
+    session = DownloadSession(
+        page,
+        request,
+        console,
+        stall_timeout_ms=100,
+        max_timeout_ms=2000,
+        poll_interval_s=0.02,
+        progress_delay_s=0.05,
+        progress_interval_s=0.08,
+    )
+
+    status, name = session.download_item(_file_item("Lecture 5_LLMs.pdf"), tmp_path, dry_run=False)
+    captured = capsys.readouterr()
+
+    assert (status, name) == ("downloaded", "Lecture 5_LLMs.pdf")
+    assert impl.canceled is False
+    assert impl.deleted is True
+    assert captured.out == ""
+    assert "正在下载 Lecture 5_LLMs.pdf" in captured.err
+
+
+def test_browser_download_max_timeout_aborts_trickle(tmp_path: Path) -> None:
+    """极低速持续滴流超过总超时上限时也必须中止并抛明确超时错误。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    artifact = tmp_path / "artifacts" / "guid-trickle"
+    impl = _AsyncFakeDownloadImpl(artifact_path=artifact, trickle_forever=True)
+    page = _FakePage(download=_AsyncFakeDownload(impl))
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": "999999"}),
+        get=RuntimeError("buffered unavailable"),
+    )
+    session = DownloadSession(
+        page,
+        request,
+        stall_timeout_ms=500,
+        max_timeout_ms=120,
+        control_timeout_ms=500,
+        poll_interval_s=0.02,
+    )
+
+    with pytest.raises(NetworkError, match="浏览器下载超时"):
+        session.download_item(_file_item("Huge.pdf"), tmp_path, dry_run=False)
+
+    assert impl.canceled is True
+    assert impl.deleted is True
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_browser_download_save_as_timeout_recovers(tmp_path: Path) -> None:
+    """浏览器下载完成后若 save_as 阻塞，也受 save_timeout_ms 约束并回退兜底。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7\nfallback after save timeout\n"
+    artifact = tmp_path / "artifacts" / "guid-save-hang"
+    impl = _AsyncFakeDownloadImpl(artifact_path=artifact, body=body, save_hang=True)
+    page = _FakePage(download=_AsyncFakeDownload(impl))
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": str(len(body))}),
+        get=_DisposableAPIResponse(body=body),
+    )
+    session = DownloadSession(
+        page,
+        request,
+        save_timeout_ms=80,
+        control_timeout_ms=500,
+        poll_interval_s=0.02,
+    )
+
+    status, _ = session.download_item(_file_item("Slide.pdf"), tmp_path, dry_run=False)
+
+    assert status == "downloaded"
+    assert impl.deleted is True
+    assert (tmp_path / "lectures" / "Slide.pdf").read_bytes() == body
+
+
+def test_sync_course_continues_after_single_file_download_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """单文件超时失败只记失败告警，不能阻断同门课程后续文件的正常同步。"""
+    from bb_sync.blackboard import scraper
+    from bb_sync.blackboard.downloader import DownloadSession
+    from bb_sync.blackboard.models import Course, FileItem, SyncStats
+    from bb_sync.core.config import Settings
+    from bb_sync.core.output import Console
+    from bb_sync.core.service import SyncOptions, sync_course
+
+    item_stuck = FileItem(
+        name="Lecture 5_LLMs.pdf",
+        url="https://bb.cuhk.edu.cn/bbcswebdav/stuck",
+        category="lectures",
+    )
+    item_ok = FileItem(
+        name="Lecture 6_Agents.pdf",
+        url="https://bb.cuhk.edu.cn/bbcswebdav/ok",
+        category="lectures",
+    )
+    ok_body = b"%PDF-1.7\nlecture 6 ok\n"
+
+    monkeypatch.setattr(scraper, "collect_menu_links", lambda page, course: [("u", "Content")])
+    monkeypatch.setattr(
+        scraper,
+        "find_files",
+        lambda *args, **kwargs: [item_stuck, item_ok],
+    )
+
+    class _PerUrlRequest:
+        def fetch(self, url: str, method: str = "GET", timeout=None, **kwargs):
+            if url == item_ok.url:
+                return _DisposableAPIResponse(headers={"content-length": str(len(ok_body))})
+            return _DisposableAPIResponse(headers={"content-length": "99999"})
+
+        def get(self, url: str, timeout=None, headers=None, **kwargs):
+            if url == item_ok.url:
+                return _DisposableAPIResponse(body=ok_body)
+            raise RuntimeError("Request timed out")
+
+    stuck_impl = _AsyncFakeDownloadImpl(
+        artifact_path=tmp_path / "artifacts" / "stuck",
+        hang_forever=True,
+    )
+    page = _QueuedPage([_AsyncFakeDownload(stuck_impl), _FakeDownload(ok_body)])
+    console = Console()
+    downloads = DownloadSession(
+        page,
+        _PerUrlRequest(),
+        console,
+        stall_timeout_ms=80,
+        max_timeout_ms=500,
+        control_timeout_ms=300,
+        poll_interval_s=0.02,
+    )
+    course = Course(bb_id="_1_1", title="MDS5110:NLP")
+    options = SyncOptions(
+        settings=Settings(),
+        config_path=tmp_path / "config.yaml",
+        root=tmp_path,
+        console=console,
+    )
+    stats = SyncStats()
+
+    sync_course(page, course, tmp_path / "MDS5110", options, stats, downloads)
+    captured = capsys.readouterr()
+
+    assert stats.failed == 1
+    assert stats.downloaded == 1
+    assert (tmp_path / "MDS5110" / "lectures" / "Lecture 6_Agents.pdf").read_bytes() == ok_body
+    assert "下载失败" in captured.err
+    assert "超时" in captured.err
+    assert captured.out == ""
+
+
+def test_async_download_and_dispose_propagate_target_closed(tmp_path: Path) -> None:
+    """异步下载等待、落盘、取消/清理以及 APIResponse.dispose 遇到断线必须透传。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    error = _fake_target_closed()
+
+    # 1) failure() 阶段断线
+    impl_fail = _AsyncFakeDownloadImpl(
+        artifact_path=tmp_path / "a1",
+        failure_error=error,
+    )
+    session = DownloadSession(
+        _FakePage(download=_AsyncFakeDownload(impl_fail)),
+        _RecordingRequestContext(head=_DisposableAPIResponse()),
+        poll_interval_s=0.01,
+    )
+    with pytest.raises(Exception) as got_fail:
+        session._try_browser_download("https://bb/x", tmp_path / "p1.part")
+    assert got_fail.value is error
+    assert impl_fail.deleted is False
+
+    # 2) save_as() 阶段断线
+    impl_save = _AsyncFakeDownloadImpl(
+        artifact_path=tmp_path / "a2",
+        save_error=error,
+    )
+    session2 = DownloadSession(
+        _FakePage(download=_AsyncFakeDownload(impl_save)),
+        _RecordingRequestContext(head=_DisposableAPIResponse()),
+        poll_interval_s=0.01,
+    )
+    with pytest.raises(Exception) as got_save:
+        session2._try_browser_download("https://bb/x", tmp_path / "p2.part")
+    assert got_save.value is error
+    assert impl_save.deleted is False
+
+    # 3) APIResponse.dispose() 阶段断线
+    head_bad = _DisposableAPIResponse(headers={"content-length": "10"}, dispose_error=error)
+    session3 = DownloadSession(object(), _RecordingRequestContext(head=head_bad))
+    with pytest.raises(Exception) as got_dispose:
+        session3.probe(_file_item("Doc.pdf"))
+    assert got_dispose.value is error
+
+
+def test_api_response_disposed_in_all_request_paths(tmp_path: Path) -> None:
+    """HEAD 探测、Range 嗅探、Range 版本确认与兜底 GET 无论成功失败都必须 dispose。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    head_resp = _DisposableAPIResponse(headers={"etag": '"v1"', "content-length": "16"})
+    get_resp = _DisposableAPIResponse(
+        body=b"%PDF-1.7\ncontent",
+        headers={"etag": '"v1"', "content-type": "application/pdf"},
+    )
+    request = _RecordingRequestContext(head=head_resp, get=get_resp)
+    session = DownloadSession(_FakePage(download=_FakeDownload(b"%PDF-1.7\ncontent")), request)
+    status, _ = session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=False)
+    assert status == "downloaded"
+    assert head_resp.disposed == 1
+    assert get_resp.disposed == 1  # _confirm_get_headers
+
+    # _peek_head 与 _try_buffered 即使 body() 抛异常也要 dispose
+    peek_resp = _DisposableAPIResponse(body_error=RuntimeError("read broken"))
+    buffered_resp = _DisposableAPIResponse(body_error=RuntimeError("read broken"))
+    s_peek = DownloadSession(object(), _RecordingRequestContext(get=peek_resp))
+    assert s_peek._peek_head("https://bb/a") == b""
+    assert peek_resp.disposed == 1
+
+    s_buf = DownloadSession(object(), _RecordingRequestContext(get=buffered_resp))
+    assert s_buf._try_buffered("https://bb/a", tmp_path / "x.part") is False
+    assert buffered_resp.disposed == 1
+
+
+def test_browser_validators_skip_range_get_when_accept_ranges_none(tmp_path: Path) -> None:
+    """HEAD 已声明 Accept-Ranges: none 时跳过确认 GET，避免把大文件再整包拉一遍。"""
+    from bb_sync.blackboard.downloader import DownloadSession, _read_version, _version_path
+
+    body = b"%PDF-1.7\nno range server\n"
+    head = _DisposableAPIResponse(
+        headers={
+            "content-length": str(len(body)),
+            "etag": '"v-head"',
+            "accept-ranges": "none",
+        }
+    )
+    request = _RecordingRequestContext(head=head, get=RuntimeError("should not call GET"))
+    item = _file_item("BigDeck.pdf")
+    session = DownloadSession(_FakePage(download=_FakeDownload(body)), request)
+
+    status, _ = session.download_item(item, tmp_path, dry_run=False)
+
+    assert status == "downloaded"
+    assert [call[0] for call in request.calls] == ["fetch"]
+    record = _read_version(_version_path(tmp_path, item.url))
+    assert record is not None and record["etag"] == '"v-head"'
+
+
+def test_buffered_timeout_scales_with_file_size(tmp_path: Path) -> None:
+    """兜底整块读取超时按已知文件大小动态放宽，避免大 PDF 误超时且有上限保护。"""
+    from bb_sync.blackboard.downloader import (
+        BUFFERED_TIMEOUT_MS,
+        DOWNLOAD_MAX_TIMEOUT_MS,
+        DownloadSession,
+        _buffered_timeout_ms,
+    )
+
+    assert _buffered_timeout_ms(None) == BUFFERED_TIMEOUT_MS
+    assert _buffered_timeout_ms(1024 * 1024) == BUFFERED_TIMEOUT_MS
+    mid = _buffered_timeout_ms(50 * 1024 * 1024)
+    assert BUFFERED_TIMEOUT_MS < mid < DOWNLOAD_MAX_TIMEOUT_MS
+    assert _buffered_timeout_ms(500 * 1024 * 1024) == DOWNLOAD_MAX_TIMEOUT_MS
+
+    body = b"%PDF-1.7\nok"
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": str(len(body))}),
+        get=_DisposableAPIResponse(body=body),
+    )
+    session = DownloadSession(_FakePage(error=RuntimeError("no browser")), request)
+    assert session._try_buffered(
+        "https://bb/huge.pdf",
+        tmp_path / "huge.part",
+        expected_size=50 * 1024 * 1024,
+    )
+    assert request.timeouts == [("get", mid)]
+
+
+def test_browser_circuit_breaker_tolerates_single_transient_stall_after_success(
+    tmp_path: Path,
+) -> None:
+    """浏览器通道曾成功后，单次传输停滞仅回退当前文件；连续两次失败才熔断。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7\ndata\n"
+    stall1 = _AsyncFakeDownloadImpl(artifact_path=tmp_path / "a1", hang_forever=True)
+    stall2 = _AsyncFakeDownloadImpl(artifact_path=tmp_path / "a2", hang_forever=True)
+    stall3 = _AsyncFakeDownloadImpl(artifact_path=tmp_path / "a3", hang_forever=True)
+    page = _QueuedPage(
+        [
+            _FakeDownload(body),
+            _AsyncFakeDownload(stall1),
+            _FakeDownload(body),
+            _AsyncFakeDownload(stall2),
+            _AsyncFakeDownload(stall3),
+        ]
+    )
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": str(len(body))}),
+        get=_DisposableAPIResponse(body=body),
+    )
+    session = DownloadSession(
+        page,
+        request,
+        stall_timeout_ms=60,
+        max_timeout_ms=500,
+        control_timeout_ms=300,
+        poll_interval_s=0.015,
+    )
+
+    # 第 1 个成功 -> 标记通道可用
+    assert (
+        session.download_item(_file_item("f1.pdf", url="https://bb/1"), tmp_path, False)[0]
+        == "downloaded"
+    )
+    assert session.browser_download_failed is False
+
+    # 第 2 个传输停滞 -> 回退兜底但未永久熔断
+    assert (
+        session.download_item(_file_item("f2.pdf", url="https://bb/2"), tmp_path, False)[0]
+        == "downloaded"
+    )
+    assert session.browser_download_failed is False
+
+    # 第 3 个恢复走浏览器流式成功 -> 连续失败计数归零
+    assert (
+        session.download_item(_file_item("f3.pdf", url="https://bb/3"), tmp_path, False)[0]
+        == "downloaded"
+    )
+    assert session.browser_download_failed is False
+
+    # 第 4、5 个连续两次传输停滞 -> 触发熔断，第 6 个直接走兜底不再尝试浏览器
+    assert (
+        session.download_item(_file_item("f4.pdf", url="https://bb/4"), tmp_path, False)[0]
+        == "downloaded"
+    )
+    assert session.browser_download_failed is False
+    assert (
+        session.download_item(_file_item("f5.pdf", url="https://bb/5"), tmp_path, False)[0]
+        == "downloaded"
+    )
+    assert session.browser_download_failed is True
+    calls_before = page.expect_calls
+    assert (
+        session.download_item(_file_item("f6.pdf", url="https://bb/6"), tmp_path, False)[0]
+        == "downloaded"
+    )
+    assert page.expect_calls == calls_before
+
+
+def test_download_progress_tty_vs_non_tty_quiet_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """实时进度条仅在 stderr 交互式 TTY 且非 --quiet/--json 时激活，绝不污染 stdout 或误解析方括号。"""
+    from rich.console import Console as RichConsole
+
+    from bb_sync.blackboard.downloader import DownloadSession
+    from bb_sync.core.output import Console
+
+    # 1) 交互式 TTY stderr：就地渲染并保留字面方括号，stdout 保持干净
+    monkeypatch.delenv("TERM", raising=False)
+    err_buf = io.StringIO()
+    fake_tty = RichConsole(
+        file=err_buf,
+        force_terminal=True,
+        force_interactive=True,
+        legacy_windows=False,
+        color_system="standard",
+        width=100,
+        highlight=False,
+    )
+    tty_console = Console()
+    monkeypatch.setattr(Console, "_err", property(lambda self: fake_tty))
+    assert tty_console.is_err_tty is True
+    with tty_console.download_progress("[lectures] Lecture [5]_LLMs.pdf", total=10_000) as prog:
+        assert prog.active is True
+        prog.update(4_000)
+    rendered = err_buf.getvalue()
+    assert "[lectures] Lecture [5]_LLMs.pdf" in rendered
+    assert capsys.readouterr().out == ""
+
+    # 2) --quiet 与 --json 即使在 TTY 上也彻底静默
+    for flag_console in (Console(quiet=True), Console(json_mode=True)):
+        assert flag_console.is_err_tty is False
+        with flag_console.download_progress("[lectures] x.pdf", total=10_000) as prog:
+            assert prog.active is False
+            prog.update(5_000)
+        DownloadSession(object(), object(), flag_console)._log_progress_line(
+            "lectures", "x.pdf", received=5_000, total=10_000, elapsed=10.0
+        )
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == ""
+
+    # 3) 非 TTY 环境关闭交互式进度条
+    monkeypatch.undo()
+    plain_console = Console()
+    assert plain_console.is_err_tty is False

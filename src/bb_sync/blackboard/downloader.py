@@ -35,15 +35,19 @@ cookie，不会出现「浏览器能下、脚本直连被 TLS/代理拒绝」这
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import mimetypes
 import os
 import re
 import tempfile
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 from bb_sync import paths
@@ -51,7 +55,7 @@ from bb_sync.blackboard.models import FileItem
 from bb_sync.blackboard.scraper import sanitize_filename
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import NetworkError
-from bb_sync.core.output import Console
+from bb_sync.core.output import STYLE_MUTED, Console
 
 #: 作业编号，用于归入 ``assignments/hwN/``。
 #: 英文前缀要求左侧不是字母，避免 ``dataset1`` / ``reset2`` / ``subset3`` 里的
@@ -86,8 +90,44 @@ PROBE_TIMEOUT_MS = 30_000
 #: 等待浏览器「开始下载」的超时（毫秒）；超时即认为浏览器通道不可用并熔断
 DOWNLOAD_START_TIMEOUT_MS = 15_000
 
-#: 兜底路线整块读取的超时（毫秒）
+#: 浏览器下载连续无字节增长的停滞超时（毫秒）；只要仍在传输增长就放行大文件
+DOWNLOAD_STALL_TIMEOUT_MS = 60_000
+
+#: 单个大文件下载的总超时上限（毫秒），防止极低速或半开连接无限拖死
+DOWNLOAD_MAX_TIMEOUT_MS = 600_000
+
+#: 浏览器下载完成后的本地落盘复制超时基线（毫秒）
+DOWNLOAD_SAVE_TIMEOUT_MS = 60_000
+
+#: 取消/清理浏览器下载等控制操作的超时（毫秒）
+DOWNLOAD_CONTROL_TIMEOUT_MS = 5_000
+
+#: 兜底路线整块读取的基线超时（毫秒）
 BUFFERED_TIMEOUT_MS = 60_000
+
+#: 浏览器下载轮询完成状态与磁盘字节进度的间隔（秒）
+_DOWNLOAD_POLL_INTERVAL_S = 0.5
+
+#: 非 TTY 环境下单文件耗时超过该阈值后开始输出低噪音进度提示（秒）
+DOWNLOAD_PROGRESS_DELAY_S = 5.0
+
+#: 非 TTY 环境下慢速/大文件持续下载的进度提示间隔（秒）
+DOWNLOAD_PROGRESS_INTERVAL_S = 15.0
+
+#: 交互式 TTY 下超过该延迟才启动就地进度条，避免小文件闪烁（秒）
+_TTY_PROGRESS_DELAY_S = 0.5
+
+#: 交互式 TTY 下体积不小于该阈值的文件立即显示进度条（字节，2 MiB）
+_TTY_IMMEDIATE_PROGRESS_BYTES = 2 * 1024 * 1024
+
+#: 兜底整块读取对体积不小于该阈值的文件提前给出一次低噪音下载提示（字节，10 MiB）
+LARGE_FILE_NOTICE_BYTES = 10 * 1024 * 1024
+
+#: 按已知文件体积动态放宽兜底超时时假设的保守最低速率（256 KiB/s）
+_BUFFERED_MIN_BYTES_PER_SEC = 256 * 1024
+
+#: 浏览器下载通道成功过至少一次后，允许连续传输失败多少次才熔断
+_BROWSER_CONSECUTIVE_FAIL_LIMIT = 2
 
 #: 版本记录里视为「远端版本标识」的响应头
 _VERSION_KEYS = ("etag", "last-modified")
@@ -455,19 +495,239 @@ def _display_name(target: Path, natural: Path, course_dir: Path) -> str:
     return target.name if same else relative_path(target, course_dir)
 
 
+def _format_size(num_bytes: int) -> str:
+    """将字节数格式化为紧凑可读的体积（B / KB / MB / GB）。"""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _buffered_timeout_ms(size: int | None) -> int:
+    """按已知文件体积计算兜底整块读取超时：小文件保底 60s，大文件放宽至上限。"""
+    if size is None or size <= 0:
+        return BUFFERED_TIMEOUT_MS
+    estimated_ms = int(size / _BUFFERED_MIN_BYTES_PER_SEC * 1000)
+    return min(DOWNLOAD_MAX_TIMEOUT_MS, max(BUFFERED_TIMEOUT_MS, estimated_ms))
+
+
+def _save_timeout_s(base_timeout_ms: int, size: int | None) -> float:
+    """浏览器下载完成后的本地复制超时（秒），大文件按 2 MiB/s 放宽至 5 分钟。"""
+    base_s = base_timeout_ms / 1000.0
+    if size is None or size <= 0:
+        return base_s
+    return max(base_s, min(300.0, size / (2 * 1024 * 1024)))
+
+
+def _dispose_response(resp: Any) -> None:
+    """释放 Playwright APIResponse 在 Node 侧缓存的响应体，防止大文件堆积占满内存。"""
+    dispose = getattr(resp, "dispose", None)
+    if not callable(dispose):
+        return
+    try:
+        dispose()
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
+
+
+def _artifact_path(download: Any) -> Path | None:
+    """读取 Playwright Download 对应的本地临时落盘路径；不可用时返回 None。"""
+    impl = getattr(download, "_impl_obj", None)
+    artifact = getattr(impl, "_artifact", None)
+    raw = getattr(artifact, "absolute_path", None)
+    if isinstance(raw, (str, Path)) and str(raw):
+        return Path(raw)
+    return None
+
+
+def _observed_download_bytes(artifact_path: Path | None, started_wall: float) -> int | None:
+    """观察 Chrome 正在写入的临时下载文件字节数（支持 ``.crdownload`` 与最终文件）。"""
+    if artifact_path is None:
+        return None
+    for candidate in (
+        artifact_path,
+        artifact_path.with_name(f"{artifact_path.name}.crdownload"),
+    ):
+        try:
+            return candidate.stat().st_size
+        except OSError:
+            continue
+    # 部分 Chromium 版本在确定最终文件名之前先写入 Unconfirmed *.crdownload
+    parent = artifact_path.parent
+    best_size: int | None = None
+    best_mtime = started_wall - 2.0
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".crdownload"):
+                    continue
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                if stat.st_mtime >= best_mtime:
+                    best_mtime = stat.st_mtime
+                    best_size = stat.st_size
+    except OSError:
+        return None
+    return best_size
+
+
+def _is_async_download(download: Any) -> bool:
+    """是否为携带 Playwright 内部事件循环协程接口的 Download 对象。"""
+    sync_fn = getattr(download, "_sync", None)
+    impl = getattr(download, "_impl_obj", None)
+    return (
+        callable(sync_fn)
+        and impl is not None
+        and inspect.iscoroutinefunction(getattr(impl, "failure", None))
+        and inspect.iscoroutinefunction(getattr(impl, "save_as", None))
+    )
+
+
+async def _abort_download_impl(
+    impl: Any,
+    failure_task: asyncio.Task[str | None],
+    control_timeout_s: float,
+) -> None:
+    """取消卡住的浏览器下载并回收等待任务，释放 Chrome 连接池槽位。"""
+    cancel_fn: Any = getattr(impl, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            coro: Any = cancel_fn()
+            await asyncio.wait_for(coro, timeout=control_timeout_s)
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
+    if not failure_task.done():
+        done, _ = await asyncio.wait({failure_task}, timeout=min(2.0, control_timeout_s))
+        if done:
+            try:
+                failure_task.result()
+            except Exception as exc:
+                if is_target_closed(exc):
+                    raise
+        else:
+            failure_task.cancel()
+            with contextlib.suppress(BaseException):
+                await failure_task
+
+
+async def _wait_and_save_download_impl(
+    impl: Any,
+    part: Path,
+    *,
+    artifact_path: Path | None,
+    stall_timeout_s: float,
+    max_timeout_s: float,
+    save_timeout_s: float,
+    control_timeout_s: float,
+    poll_interval_s: float,
+    on_tick: Callable[[int | None, float], None] | None = None,
+) -> None:
+    """在 Playwright 事件循环上带停滞/总超时保护地等待下载完成、落盘并清理临时副本。"""
+    started_mono = time.monotonic()
+    started_wall = time.time()
+    last_progress_mono = started_mono
+    last_bytes = 0
+    failure_task: asyncio.Task[str | None] = asyncio.create_task(impl.failure())
+    should_delete = False
+
+    try:
+        while True:
+            done, _ = await asyncio.wait({failure_task}, timeout=poll_interval_s)
+            if done:
+                reason = failure_task.result()
+                should_delete = True
+                if reason:
+                    raise OSError(f"浏览器下载失败：{reason}")
+                break
+
+            now = time.monotonic()
+            observed = _observed_download_bytes(artifact_path, started_wall)
+            if observed is not None and observed > last_bytes:
+                last_bytes = observed
+                last_progress_mono = now
+
+            elapsed = now - started_mono
+            stalled_for = now - last_progress_mono
+            if on_tick is not None:
+                reported = observed if observed is not None else (last_bytes or None)
+                on_tick(reported, elapsed)
+
+            if stalled_for >= stall_timeout_s:
+                await _abort_download_impl(impl, failure_task, control_timeout_s)
+                should_delete = True
+                raise TimeoutError(f"浏览器下载停滞超时（{int(stall_timeout_s)}s 无进度）")
+            if elapsed >= max_timeout_s:
+                await _abort_download_impl(impl, failure_task, control_timeout_s)
+                should_delete = True
+                raise TimeoutError(f"浏览器下载超时（超过 {int(max_timeout_s)}s）")
+
+        await asyncio.wait_for(impl.save_as(str(part)), timeout=save_timeout_s)
+    except Exception as exc:
+        if is_target_closed(exc):
+            should_delete = False
+        raise
+    finally:
+        if not failure_task.done():
+            failure_task.cancel()
+            with contextlib.suppress(BaseException):
+                await failure_task
+        if should_delete:
+            delete_fn: Any = getattr(impl, "delete", None)
+            if callable(delete_fn):
+                try:
+                    coro: Any = delete_fn()
+                    await asyncio.wait_for(coro, timeout=control_timeout_s)
+                except Exception as exc:
+                    if is_target_closed(exc):
+                        raise
+
+
 class DownloadSession:
-    """一次同步复用的下载器（浏览器原生通道 + 整块读取兜底）。
+    """一次同步复用的下载器（浏览器原生流式通道 + 整块读取兜底）。
 
     - ``probe`` 用 HEAD 拿文件名/大小与版本标识；名字缺扩展名时才补读文件头
-    - 需要新下载时优先用浏览器原生下载，由 Chrome 直接流式写盘
-    - 浏览器下载在本轮首次失败后熔断，后续文件直接走整块读取，不再重复等待超时
+    - 需要新下载时优先用浏览器原生下载，由 Chrome 直接流式写盘，并带停滞/总超时与进度显示
+    - 浏览器下载启动失败或连续失败后熔断，本轮后续文件改走整块读取兜底
     """
 
-    def __init__(self, page, request_ctx, console: Console | None = None) -> None:
+    def __init__(
+        self,
+        page,
+        request_ctx,
+        console: Console | None = None,
+        *,
+        stall_timeout_ms: int = DOWNLOAD_STALL_TIMEOUT_MS,
+        max_timeout_ms: int = DOWNLOAD_MAX_TIMEOUT_MS,
+        save_timeout_ms: int = DOWNLOAD_SAVE_TIMEOUT_MS,
+        control_timeout_ms: int = DOWNLOAD_CONTROL_TIMEOUT_MS,
+        poll_interval_s: float = _DOWNLOAD_POLL_INTERVAL_S,
+        progress_delay_s: float = DOWNLOAD_PROGRESS_DELAY_S,
+        progress_interval_s: float = DOWNLOAD_PROGRESS_INTERVAL_S,
+        tty_progress_delay_s: float = _TTY_PROGRESS_DELAY_S,
+    ) -> None:
         self.page = page
         self.request = request_ctx
         self.console = console
         self.browser_download_failed = False
+        self._browser_download_succeeded = False
+        self._browser_consecutive_failures = 0
+        self._last_browser_start_failed = False
+        self._last_fetch_error: str | None = None
+        self._stall_timeout_ms = stall_timeout_ms
+        self._max_timeout_ms = max_timeout_ms
+        self._save_timeout_ms = save_timeout_ms
+        self._control_timeout_ms = control_timeout_ms
+        self._poll_interval_s = poll_interval_s
+        self._progress_delay_s = progress_delay_s
+        self._progress_interval_s = progress_interval_s
+        self._tty_progress_delay_s = tty_progress_delay_s
         self._probe_headers: dict[str, dict[str, str]] = {}
         self._peek_headers: dict[str, dict[str, str]] = {}
         self._peek_urls: dict[str, str] = {}
@@ -478,6 +738,8 @@ class DownloadSession:
     def probe(self, item: FileItem) -> tuple[str, int | None]:
         """探测文件名与大小：HEAD 优先，名字缺扩展名时才补读文件头。"""
         headers: dict[str, str] = {}
+        resp = None
+        target_closed = False
         try:
             resp = self.request.fetch(
                 item.url,
@@ -489,8 +751,12 @@ class DownloadSession:
                 headers = _lower_headers(resp)
         except Exception as exc:
             if is_target_closed(exc):
+                target_closed = True
                 raise
             headers = {}
+        finally:
+            if resp is not None and not target_closed:
+                _dispose_response(resp)
         self._probe_headers[item.url] = headers
 
         head = b""
@@ -503,6 +769,8 @@ class DownloadSession:
 
     def _peek_head(self, url: str) -> bytes:
         """读取文件头用于嗅探；服务端支持 Range 时只取几 KB，并记下 GET 侧响应头。"""
+        resp = None
+        target_closed = False
         try:
             resp = self.request.get(
                 url, headers={"Range": f"bytes=0-{SNIFF_BYTES - 1}"}, timeout=PROBE_TIMEOUT_MS
@@ -514,8 +782,12 @@ class DownloadSession:
             return resp.body()[:SNIFF_BYTES]
         except Exception as exc:
             if is_target_closed(exc):
+                target_closed = True
                 raise
             return b""
+        finally:
+            if resp is not None and not target_closed:
+                _dispose_response(resp)
 
     def download_item(
         self,
@@ -559,8 +831,17 @@ class DownloadSession:
         os.close(descriptor)
         part = Path(filename)
         try:
-            if not self._fetch_body(item.url, part):
-                raise NetworkError(f"下载失败：{name}", "检查网络或登录态后重试 bb-sync run")
+            if not self._fetch_body(
+                item.url,
+                part,
+                category=item.category,
+                name=name,
+                expected_size=size,
+            ):
+                reason = f"（{self._last_fetch_error}）" if self._last_fetch_error else ""
+                raise NetworkError(
+                    f"下载失败：{name}{reason}", "检查网络或登录态后重试 bb-sync run"
+                )
 
             written = part.stat().st_size
             if written == 0:
@@ -679,17 +960,68 @@ class DownloadSession:
         )
         return _looks_like_login_page(head, name, content_type, self._body_url or url)
 
-    def _fetch_body(self, url: str, part: Path) -> bool:
-        """取回文件体：优先浏览器原生下载，失败后本轮改用整块读取。"""
+    def _log_progress_line(
+        self,
+        category: str,
+        name: str,
+        *,
+        received: int | None = None,
+        total: int | None = None,
+        elapsed: float | None = None,
+    ) -> None:
+        """非 TTY 环境下为慢速/大文件输出低噪音进度行（stderr，受 --quiet / --json 抑制）。"""
+        if self.console is None or self.console.quiet or self.console.json_mode:
+            return
+        details: list[str] = []
+        if received is not None and received > 0:
+            if total is not None and total > 0:
+                pct = min(99, int(received * 100 / total))
+                details.append(f"{_format_size(received)} / {_format_size(total)}, {pct}%")
+            else:
+                details.append(_format_size(received))
+        elif total is not None and total > 0:
+            details.append(_format_size(total))
+        if elapsed is not None and elapsed >= 1.0:
+            details.append(f"已用 {int(elapsed)}s")
+        suffix = f" ({', '.join(details)})" if details else ""
+        badge = f"[{category}] " if category else ""
+        label = name or "文件"
+        self.console.line(
+            ("    ... ", STYLE_MUTED),
+            (badge, STYLE_MUTED),
+            (f"正在下载 {label}{suffix}", STYLE_MUTED),
+        )
+
+    def _fetch_body(
+        self,
+        url: str,
+        part: Path,
+        *,
+        category: str = "",
+        name: str = "",
+        expected_size: int | None = None,
+    ) -> bool:
+        """取回文件体：优先浏览器原生流式下载，失败后按策略熔断并回退整块读取。"""
         self._body_headers = None
         self._body_url = ""
         self._body_validators = {}
+        self._last_fetch_error = None
         if not self.browser_download_failed:
-            if self._try_browser_download(url, part):
+            if self._try_browser_download(
+                url, part, category=category, name=name, expected_size=expected_size
+            ):
+                self._browser_download_succeeded = True
+                self._browser_consecutive_failures = 0
                 self._body_validators = self._resolve_browser_validators(url)
                 return True
-            self.browser_download_failed = True
-        if self._try_buffered(url, part):
+            self._browser_consecutive_failures += 1
+            if (
+                self._last_browser_start_failed
+                or not self._browser_download_succeeded
+                or self._browser_consecutive_failures >= _BROWSER_CONSECUTIVE_FAIL_LIMIT
+            ):
+                self.browser_download_failed = True
+        if self._try_buffered(url, part, category=category, name=name, expected_size=expected_size):
             self._body_validators = dict(self._body_headers or {})
             return True
         return False
@@ -705,6 +1037,10 @@ class DownloadSession:
         if not any(head.get(key) for key in _VERSION_KEYS):
             self._body_headers = head
             return {}
+        if str(head.get("accept-ranges", "")).strip().lower() == "none":
+            # 服务端声明不支持 Range，跳过探测 GET 以免把大文件重新下载一遍
+            self._body_headers = head
+            return head
         confirmed = self._confirm_get_headers(url)
         if confirmed is not None:
             self._body_headers = confirmed
@@ -714,29 +1050,51 @@ class DownloadSession:
 
     def _confirm_get_headers(self, url: str) -> dict[str, str] | None:
         """用一次 Range GET 确认 GET 侧版本标识（浏览器通道拿不到响应头）。"""
+        resp = None
+        target_closed = False
         try:
             resp = self.request.get(
                 url,
                 headers={"Range": "bytes=0-0", "Cache-Control": "no-cache"},
                 timeout=PROBE_TIMEOUT_MS,
             )
+            if not 200 <= resp.status < 300:
+                return None
+            self._body_url = str(getattr(resp, "url", "") or url)
+            return _lower_headers(resp)
         except Exception as exc:
             if is_target_closed(exc):
+                target_closed = True
                 raise
             return None
-        if not 200 <= resp.status < 300:
-            return None
-        self._body_url = str(getattr(resp, "url", "") or url)
-        return _lower_headers(resp)
+        finally:
+            if resp is not None and not target_closed:
+                _dispose_response(resp)
 
-    def _try_browser_download(self, url: str, part: Path) -> bool:
+    def _try_browser_download(
+        self,
+        url: str,
+        part: Path,
+        *,
+        category: str = "",
+        name: str = "",
+        expected_size: int | None = None,
+    ) -> bool:
         """用页面里的 ``<a download>`` 触发浏览器下载，由 Chrome 流式写盘。"""
+        self._last_browser_start_failed = True
         try:
             with self.page.expect_download(timeout=DOWNLOAD_START_TIMEOUT_MS) as info:
                 self.page.evaluate(_TRIGGER_DOWNLOAD_JS, url)
             download = info.value
-            download.save_as(str(part))
-            if download.failure() or not part.exists():
+            self._last_browser_start_failed = False
+            self._save_browser_download(
+                download,
+                part,
+                category=category,
+                name=name,
+                expected_size=expected_size,
+            )
+            if not part.exists():
                 raise OSError("浏览器下载未完成")
             self._body_url = str(getattr(download, "url", "") or url)
             return True
@@ -745,40 +1103,147 @@ class DownloadSession:
                 part.unlink()
             if is_target_closed(exc):
                 raise
+            if isinstance(exc, TimeoutError):
+                self._last_fetch_error = str(exc) or "浏览器下载超时"
             return False
 
-    def _try_buffered(self, url: str, part: Path) -> bool:
-        """兜底：用请求上下文整块读取后写盘；206 必须覆盖整个文件才接受。"""
-        try:
-            resp = self.request.get(
-                url, headers={"Cache-Control": "no-cache"}, timeout=BUFFERED_TIMEOUT_MS
+    def _save_browser_download(
+        self,
+        download: Any,
+        part: Path,
+        *,
+        category: str = "",
+        name: str = "",
+        expected_size: int | None = None,
+    ) -> None:
+        """等待浏览器下载完成并保存到 ``.part``；真实 Playwright Download 带超时与进度。"""
+        if not _is_async_download(download):
+            download.save_as(str(part))
+            if download.failure():
+                raise OSError("浏览器下载未完成")
+            delete_fn = getattr(download, "delete", None)
+            if callable(delete_fn):
+                with contextlib.suppress(Exception):
+                    delete_fn()
+            return
+
+        label = f"[{category}] {name}" if category and name else (name or "文件")
+        progress_cm = (
+            self.console.download_progress(label, total=expected_size)
+            if self.console is not None
+            else contextlib.nullcontext(None)
+        )
+        with progress_cm as progress:
+            use_tty_bar = progress is not None and progress.active
+            if (
+                use_tty_bar
+                and progress is not None
+                and expected_size is not None
+                and expected_size >= _TTY_IMMEDIATE_PROGRESS_BYTES
+            ):
+                progress.show()
+
+            next_log_elapsed = self._progress_delay_s
+
+            def _on_tick(observed: int | None, elapsed: float) -> None:
+                nonlocal next_log_elapsed
+                if use_tty_bar and progress is not None:
+                    if observed is not None and observed > 0:
+                        progress.update(observed, total=expected_size)
+                    elif elapsed >= self._tty_progress_delay_s:
+                        progress.show()
+                elif elapsed >= next_log_elapsed:
+                    self._log_progress_line(
+                        category,
+                        name,
+                        received=observed,
+                        total=expected_size,
+                        elapsed=elapsed,
+                    )
+                    next_log_elapsed = elapsed + self._progress_interval_s
+
+            download._sync(
+                _wait_and_save_download_impl(
+                    download._impl_obj,
+                    part,
+                    artifact_path=_artifact_path(download),
+                    stall_timeout_s=self._stall_timeout_ms / 1000.0,
+                    max_timeout_s=self._max_timeout_ms / 1000.0,
+                    save_timeout_s=_save_timeout_s(self._save_timeout_ms, expected_size),
+                    control_timeout_s=self._control_timeout_ms / 1000.0,
+                    poll_interval_s=self._poll_interval_s,
+                    on_tick=_on_tick,
+                )
             )
-            if not 200 <= resp.status < 300:
-                return False
-            headers = _lower_headers(resp)
-            body = resp.body()
-            if resp.status == 206:
-                if not _partial_response_complete(headers, len(body)):
+
+    def _try_buffered(
+        self,
+        url: str,
+        part: Path,
+        *,
+        category: str = "",
+        name: str = "",
+        expected_size: int | None = None,
+    ) -> bool:
+        """兜底：用请求上下文整块读取后写盘；206 必须覆盖整个文件才接受。"""
+        timeout_ms = _buffered_timeout_ms(expected_size)
+        label = f"[{category}] {name}" if category and name else (name or "文件")
+        is_large = expected_size is not None and expected_size >= LARGE_FILE_NOTICE_BYTES
+        progress_cm = (
+            self.console.download_progress(label, total=None)
+            if self.console is not None and self.console.is_err_tty and is_large
+            else contextlib.nullcontext(None)
+        )
+        resp = None
+        target_closed = False
+        try:
+            with progress_cm as progress:
+                if progress is not None and progress.active:
+                    progress.show()
+                elif is_large:
+                    self._log_progress_line(category, name, total=expected_size)
+                resp = self.request.get(
+                    url, headers={"Cache-Control": "no-cache"}, timeout=timeout_ms
+                )
+                if not 200 <= resp.status < 300:
                     return False
-            elif "content-encoding" not in headers:
-                declared = _content_length(headers)
-                if declared is not None and declared != len(body):
-                    return False
-            part.write_bytes(body)
-            self._body_headers = headers
-            self._body_url = str(getattr(resp, "url", "") or url)
+                headers = _lower_headers(resp)
+                body = resp.body()
+                if resp.status == 206:
+                    if not _partial_response_complete(headers, len(body)):
+                        return False
+                elif "content-encoding" not in headers:
+                    declared = _content_length(headers)
+                    if declared is not None and declared != len(body):
+                        return False
+                part.write_bytes(body)
+                self._body_headers = headers
+                self._body_url = str(getattr(resp, "url", "") or url)
         except Exception as exc:
             if is_target_closed(exc):
+                target_closed = True
                 raise
+            if self._last_fetch_error is None and "timeout" in str(exc).lower():
+                self._last_fetch_error = f"整块下载超时（{timeout_ms // 1000}s）"
             return False
+        finally:
+            if resp is not None and not target_closed:
+                _dispose_response(resp)
         return True
 
 
 __all__ = [
     "BUFFERED_TIMEOUT_MS",
+    "DOWNLOAD_CONTROL_TIMEOUT_MS",
+    "DOWNLOAD_MAX_TIMEOUT_MS",
+    "DOWNLOAD_PROGRESS_DELAY_S",
+    "DOWNLOAD_PROGRESS_INTERVAL_S",
+    "DOWNLOAD_SAVE_TIMEOUT_MS",
+    "DOWNLOAD_STALL_TIMEOUT_MS",
     "DOWNLOAD_START_TIMEOUT_MS",
     "DownloadSession",
     "HW_NUM",
+    "LARGE_FILE_NOTICE_BYTES",
     "PART_SUFFIX",
     "PROBE_TIMEOUT_MS",
     "SIZE_DEDUP_THRESHOLD",

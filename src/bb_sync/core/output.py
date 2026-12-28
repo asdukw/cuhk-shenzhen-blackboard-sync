@@ -25,10 +25,11 @@ stderr                  日志 / 进度 / 警告 / 错误    人读，或 ``2>/d
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 
@@ -48,6 +49,29 @@ def _rich() -> tuple[Any, Any, Any]:
     return RichConsole, Table, Text
 
 
+def _rich_progress() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    """按调用时状态取 Rich 进度条组件，避免顶层导入影响冷启动及测试热重载失配。"""
+    from rich.progress import (
+        BarColumn,
+        DownloadColumn,
+        Progress,
+        TaskProgressColumn,
+        TextColumn,
+        TimeRemainingColumn,
+        TransferSpeedColumn,
+    )
+
+    return (
+        Progress,
+        TextColumn,
+        BarColumn,
+        TaskProgressColumn,
+        DownloadColumn,
+        TransferSpeedColumn,
+        TimeRemainingColumn,
+    )
+
+
 # ---------------------------------------------------------------- 语义色板
 #
 # 只用 16 色 ANSI 基本色，不写死 256 色 / 真彩色代码：浅色和深色主题都由终端
@@ -61,6 +85,98 @@ STYLE_WARN = "yellow"  # 警告 / 待办
 STYLE_ERROR = "bold red"  # 失败 / 逾期
 STYLE_BADGE = "magenta"  # 类型徽标：测验 / 考试
 STYLE_HEADING = "bold"  # 强调的正文、关键数字
+
+
+class DownloadProgress:
+    """单文件下载的 stderr 实时进度条句柄。
+
+    - 仅在 stderr 为可交互 TTY 且非 ``--quiet`` / ``--json`` 时渲染就地进度条；
+    - 关闭 Rich 后台刷新线程（``auto_refresh=False``），由调用方在轮询循环里显式
+      ``update()`` 刷新，避免与 Playwright 单线程事件循环产生线程并发风险；
+    - 关闭 ``redirect_stdout`` / ``redirect_stderr``，绝不劫持输出通道；
+    - 使用 ``transient=True``，退出上下文时自动擦除临时进度行，由后续完成日志接管。
+    """
+
+    def __init__(self, console: Console, label: str, *, total: int | None = None) -> None:
+        self._console = console
+        self._label = label
+        self._total = total if total is not None and total > 0 else None
+        self._progress: Any = None
+        self._task_id: Any = None
+        self._started = False
+
+    @property
+    def active(self) -> bool:
+        """当前环境是否支持就地渲染 stderr 进度条。"""
+        return self._console.is_err_tty
+
+    def _ensure_started(self) -> bool:
+        if not self.active:
+            return False
+        if self._started:
+            return True
+        (
+            Progress,
+            TextColumn,
+            BarColumn,
+            TaskProgressColumn,
+            DownloadColumn,
+            TransferSpeedColumn,
+            TimeRemainingColumn,
+        ) = _rich_progress()
+        progress = Progress(
+            TextColumn("    ", markup=False),
+            TextColumn("{task.description}", markup=False),
+            BarColumn(
+                bar_width=24,
+                style=STYLE_MUTED,
+                complete_style=STYLE_ACCENT,
+                finished_style=STYLE_SUCCESS,
+                pulse_style=STYLE_ACCENT,
+            ),
+            TaskProgressColumn(style=STYLE_MUTED),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+            TimeRemainingColumn(),
+            console=self._console._err,
+            auto_refresh=False,
+            transient=True,
+            redirect_stdout=False,
+            redirect_stderr=False,
+        )
+        progress.start()
+        self._progress = progress
+        self._task_id = progress.add_task(self._label, total=self._total)
+        self._started = True
+        return True
+
+    def show(self) -> None:
+        """立即在 stderr TTY 显示进度条（非 TTY / --quiet / --json 时为空操作）。"""
+        if not self._ensure_started():
+            return
+        self._progress.refresh()
+
+    def update(self, completed: int, *, total: int | None = None) -> None:
+        """刷新已下载字节数与可选总字节数。"""
+        if total is not None and total > 0:
+            self._total = total
+        if not self._ensure_started():
+            return
+        self._progress.update(
+            self._task_id,
+            completed=max(0, completed),
+            total=self._total,
+        )
+        self._progress.refresh()
+
+    def close(self) -> None:
+        """结束并擦除临时进度条。"""
+        if self._started and self._progress is not None:
+            with contextlib.suppress(Exception):
+                self._progress.stop()
+        self._started = False
+        self._progress = None
+        self._task_id = None
 
 
 class Console:
@@ -123,6 +239,25 @@ class Console:
             self._err_cache = (RichConsole, sys.stderr, env_no_color, console)
             return console
         return cache[3]
+
+    @property
+    def is_err_tty(self) -> bool:
+        """stderr 是否为可交互 TTY 且允许显示进度条（``--quiet`` / ``--json`` 一律关闭）。"""
+        if self.quiet or self.json_mode:
+            return False
+        err = self._err
+        return bool(err.is_terminal and not err.is_dumb_terminal)
+
+    @contextlib.contextmanager
+    def download_progress(
+        self, label: str, *, total: int | None = None
+    ) -> Iterator[DownloadProgress]:
+        """创建单文件下载进度上下文；退出时自动擦除临时进度条。"""
+        handle = DownloadProgress(self, label, total=total)
+        try:
+            yield handle
+        finally:
+            handle.close()
 
     # ------------------------------------------------------------ 诊断（stderr）
     def log(self, message: str = "", *, level: str = "info") -> None:
@@ -257,4 +392,5 @@ __all__ = [
     "STYLE_TEXT",
     "STYLE_WARN",
     "Console",
+    "DownloadProgress",
 ]
