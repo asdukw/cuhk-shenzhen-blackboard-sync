@@ -15,7 +15,6 @@ from bb_sync import paths
 from bb_sync.context import Context
 from bb_sync.core import config_store
 from bb_sync.core.config import (
-    DEFAULT_CONFIG_TEXT,
     Settings,
     config_target,
     dump_settings,
@@ -88,7 +87,8 @@ def _sync_home_root(
 @app.command("path")
 def path_cmd(ctx: typer.Context) -> None:
     """显示实际生效的配置文件路径。"""
-    typer.echo(str(_target(ctx)))
+    app_ctx: Context = ctx.obj
+    app_ctx.console.print_raw(str(_target(ctx)))
 
 
 @app.command("init")
@@ -227,13 +227,4 @@ def edit(ctx: typer.Context) -> None:
     app_ctx.console.emit({"path": str(target), "opened": True})
 
 
-#: ``DEFAULT_CONFIG_TEXT`` 在 help 中被引用，导入即用，避免 linter 报未使用
-_ = DEFAULT_CONFIG_TEXT
-
-
-def register(root: typer.Typer) -> None:
-    """挂载到根 app。"""
-    root.add_typer(app, name="config")
-
-
-__all__ = ["app", "register"]
+__all__ = ["app"]

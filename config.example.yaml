@@ -3,9 +3,9 @@
 # 课程资源根目录：默认放在用户主目录下的 courses/
 # 例如 C:\Users\<你>\courses（Windows）或 /Users/<你>/courses（macOS）
 # 也可以改成任意绝对路径，或相对本文件的路径（如 .）
-root: ~/workspace
+root: ~/courses
 
-# 同步哪些课程：all = 全部（Blackboard 上当前共 8 门）
+# 同步哪些课程：all = 全部
 # 只想同步部分课程时改成列表，例如：[CSC5010, DDA5002, MDS5122]
 include: all
 

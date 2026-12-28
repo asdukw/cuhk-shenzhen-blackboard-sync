@@ -1,7 +1,7 @@
 """``bb-sync browser`` —— 后台浏览器实例的状态与关闭。
 
-浏览器按「分离进程」运行：一次同步结束后它继续待命，下次运行直接复用，
-因此需要一个显式入口来看它在不在、以及把它关掉。
+默认模式下命令结束会自动关闭隔离浏览器；传入 ``--keep-open`` 时实例会继续在后台
+待命供后续复用，本命令用于查看运行状态或显式关闭后台实例。
 
 注意本模块名与 :mod:`bb_sync.browser` 包同名，但两者是不同包下的模块，
 绝对导入下不会互相遮蔽。
@@ -82,9 +82,4 @@ def stop(ctx: typer.Context) -> None:
     console.emit({"stopped": stopped})
 
 
-def register(root: typer.Typer) -> None:
-    """挂载到根 app。"""
-    root.add_typer(app, name="browser")
-
-
-__all__ = ["app", "register", "status", "stop"]
+__all__ = ["app", "status", "stop"]

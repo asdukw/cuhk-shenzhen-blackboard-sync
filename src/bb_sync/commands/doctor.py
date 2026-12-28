@@ -12,8 +12,6 @@ from bb_sync.context import Context
 from bb_sync.core import doctor
 from bb_sync.core.errors import EnvironmentError_
 
-#: 模块对应的子命令名（供 cli.LazyGroup 识别）
-SUBCOMMAND = "doctor"
 HELP = "体检：检查前置条件（浏览器 / 网络 / 凭据等）"
 
 #: 单命令 Typer app：借 Typer 从函数签名推导参数，随后由 cli 层取出那条命令平铺
@@ -26,7 +24,7 @@ def doctor_cmd(
     list_only: bool = typer.Option(False, "--list", help="只列出检查项，不实际执行"),
     skip_network: bool = typer.Option(False, "--skip-network", help="跳过网络可达性检查"),
 ) -> None:
-    """体检：检查前置条件（git / Node / 浏览器 / 网络等）。"""
+    """体检：检查前置条件（Python / Git / 浏览器 / 网络 / 凭据等）。"""
     app_ctx: Context = ctx.obj
     console = app_ctx.console
 
@@ -62,4 +60,4 @@ def doctor_cmd(
         )
 
 
-__all__ = ["HELP", "SUBCOMMAND", "app", "doctor_cmd"]
+__all__ = ["HELP", "app", "doctor_cmd"]

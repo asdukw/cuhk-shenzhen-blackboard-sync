@@ -12,7 +12,6 @@ from bb_sync.core import service
 from bb_sync.core.output import Console
 from bb_sync.core.status import status_label
 
-SUBCOMMAND = "status"
 HELP = """只读查询 Blackboard 的作业提交状态、回执时间和文件名。
 
 数据来自课程 My Grades 与作业的 Review Submission History；不会上传、提交或修改
@@ -22,7 +21,7 @@ HELP = """只读查询 Blackboard 的作业提交状态、回执时间和文件�
   bb-sync status                         查询全部课程
   bb-sync status --course CSC5010        只看指定课程（可重复）
   bb-sync status --all                   包含未提交 / Upcoming 项
-  bb-sync status --course CSC5010 --json 输出机器可读 JSON
+  bb-sync --json status --course CSC5010 输出机器可读 JSON
   bb-sync status --headed                有头模式（首次登录 / 观察页面）
 """
 
@@ -123,4 +122,4 @@ def status(
         _print_human(console, result)
 
 
-__all__ = ["HELP", "SUBCOMMAND", "app", "status"]
+__all__ = ["HELP", "app", "status"]

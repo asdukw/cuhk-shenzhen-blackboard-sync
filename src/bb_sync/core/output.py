@@ -26,6 +26,7 @@ stderr                  日志 / 进度 / 警告 / 错误    人读，或 ``2>/d
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -74,23 +75,54 @@ class Console:
         self.json_mode = json_mode
         self.quiet = quiet
         self.verbose = verbose
+        self._out_cache: tuple[Any, Any, bool | None, bool, Any] | None = None
+        self._err_cache: tuple[Any, Any, bool, Any] | None = None
 
     @property
     def _out(self) -> Any:
         """结果通道（stdout）：人读内容可带颜色，JSON 模式绝不带颜色。"""
         RichConsole, _Table, _Text = _rich()
-        return RichConsole(
-            file=sys.stdout,
-            soft_wrap=True,
-            no_color=self.json_mode,
-            highlight=False,
-        )
+        no_color: bool | None = True if self.json_mode else None
+        env_no_color = bool(os.environ.get("NO_COLOR"))
+        cache = self._out_cache
+        if (
+            cache is None
+            or cache[0] is not RichConsole
+            or cache[1] is not sys.stdout
+            or cache[2] != no_color
+            or cache[3] != env_no_color
+        ):
+            console = RichConsole(
+                file=sys.stdout,
+                soft_wrap=True,
+                no_color=no_color,
+                highlight=False,
+            )
+            self._out_cache = (RichConsole, sys.stdout, no_color, env_no_color, console)
+            return console
+        return cache[4]
 
     @property
     def _err(self) -> Any:
         """诊断通道（stderr）：颜色随 TTY 自适应。"""
         RichConsole, _Table, _Text = _rich()
-        return RichConsole(file=sys.stderr, stderr=True, soft_wrap=True, highlight=False)
+        env_no_color = bool(os.environ.get("NO_COLOR"))
+        cache = self._err_cache
+        if (
+            cache is None
+            or cache[0] is not RichConsole
+            or cache[1] is not sys.stderr
+            or cache[2] != env_no_color
+        ):
+            console = RichConsole(
+                file=sys.stderr,
+                stderr=True,
+                soft_wrap=True,
+                highlight=False,
+            )
+            self._err_cache = (RichConsole, sys.stderr, env_no_color, console)
+            return console
+        return cache[3]
 
     # ------------------------------------------------------------ 诊断（stderr）
     def log(self, message: str = "", *, level: str = "info") -> None:
@@ -124,30 +156,35 @@ class Console:
         """阶段性标题 → stderr，如 ``[scan] 获取课程列表 ...``。"""
         if self.quiet:
             return
-        self._err.print(message, style="bold cyan", markup=False, highlight=False)
+        self._err.print(
+            message,
+            style=f"{STYLE_HEADING} {STYLE_ACCENT}",
+            markup=False,
+            highlight=False,
+        )
 
     def success(self, message: str) -> None:
         """成功提示 → stderr，带 ✓。"""
         if self.quiet:
             return
-        self._err.print(f"✓ {message}", style="green", markup=False, highlight=False)
+        self._err.print(f"✓ {message}", style=STYLE_SUCCESS, markup=False, highlight=False)
 
     def warn(self, message: str) -> None:
         """警告 → stderr，``--quiet`` 时仍显示。"""
-        self._err.print(f"! {message}", style="yellow", markup=False, highlight=False)
+        self._err.print(f"! {message}", style=STYLE_WARN, markup=False, highlight=False)
 
     def error(self, message: str) -> None:
         """错误 → stderr，始终显示。"""
-        self._err.print(f"✗ {message}", style="bold red", markup=False, highlight=False)
+        self._err.print(f"✗ {message}", style=STYLE_ERROR, markup=False, highlight=False)
 
     def hint(self, message: str) -> None:
         """修复建议 → stderr，缩进显示在错误下方。"""
-        self._err.print(f"  → {message}", style="dim", markup=False, highlight=False)
+        self._err.print(f"  → {message}", style=STYLE_MUTED, markup=False, highlight=False)
 
     def debug(self, message: str) -> None:
         """调试信息 → stderr，仅 ``--verbose`` 显示。"""
         if self.verbose and not self.quiet:
-            self._err.print(f"[debug] {message}", style="dim", markup=False, highlight=False)
+            self._err.print(f"[debug] {message}", style=STYLE_MUTED, markup=False, highlight=False)
 
     def rule(self, title: str = "") -> None:
         """分隔线 → stderr：标题加粗，线条淡色（装饰性，不与内容抢注意力）。"""
@@ -197,7 +234,7 @@ class Console:
             self._write_json(json_data)
             return
         _RichConsole, Table, _Text = _rich()
-        table = Table(title=title or None, header_style="bold", box=None, pad_edge=False)
+        table = Table(title=title or None, header_style=STYLE_HEADING, box=None, pad_edge=False)
         for col in columns:
             table.add_column(str(col))
         for row in rows:

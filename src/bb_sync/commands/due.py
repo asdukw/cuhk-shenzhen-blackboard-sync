@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import typer
 
-from bb_sync import paths
 from bb_sync.context import Context
 from bb_sync.core import service
-from bb_sync.core.config import ensure_config_file
-from bb_sync.core.errors import ConfigError
+from bb_sync.core.config import load_or_init_settings
 
-SUBCOMMAND = "due"
 HELP = """扫描课程主页 Due / To Do 与公告，生成按优先级排列的 due.md。
 
 公告里带日期的课堂测验与考试（quiz / exam）也会整理成待办，并在 due.md 中分别标记为
@@ -45,15 +42,10 @@ def due(
     console = app_ctx.console
 
     overrides = {"root": root, "include": course or None}
-    settings, config_path = app_ctx.load_settings(cli_overrides=overrides)
-
-    if not config_path.exists():
-        if app_ctx.config_file:
-            raise ConfigError(
-                f"未找到配置文件：{config_path}", "检查 --config 路径，或省略该参数用默认配置"
-            )
-        ensure_config_file(paths.BB_SYNC_HOME / "config.yaml")
-        settings, config_path = app_ctx.load_settings(cli_overrides=overrides)
+    settings, config_path, created = load_or_init_settings(
+        app_ctx.config_file, cli_overrides=overrides
+    )
+    if created:
         console.log(f"[info] 已生成默认配置 {config_path}（可按需修改）")
 
     options = service.DueOptions(
@@ -68,4 +60,4 @@ def due(
     console.emit(stats.as_dict())
 
 
-__all__ = ["HELP", "SUBCOMMAND", "app", "due"]
+__all__ = ["HELP", "app", "due"]

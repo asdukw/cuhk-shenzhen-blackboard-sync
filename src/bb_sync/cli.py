@@ -15,7 +15,7 @@
 
     bb-sync run                    # 增量同步全部课程
     bb-sync run --course CSC5010   # 只同步一门课
-    bb-sync course list --json     # 机器可读地列出课程
+    bb-sync --json course list     # 机器可读地列出课程
     bb-sync submit --url <作业页> --file <文件> --yes   # 代提交作业
     bb-sync config set root ~/University/courses
     bb-sync doctor
@@ -79,6 +79,32 @@ def _notify_update_after_command(result: Any, **_: Any) -> Any:
     except Exception:  # 更新检查是附加功能，不能影响正常命令
         pass
     return result
+
+
+def _format_help_text(text: str) -> str:
+    """整理子命令多行帮助，避免 Click 把缩进示例段重排成一整行。"""
+    paragraphs = text.strip().split("\n\n")
+    formatted: list[str] = []
+    for para in paragraphs:
+        lines = para.splitlines()
+        if any(line.startswith("  ") for line in lines) and not lines[0].startswith("\b"):
+            formatted.append("\b\n" + para)
+        else:
+            formatted.append(para)
+    return "\n\n".join(formatted)
+
+
+def _normalize_target_closed(exc: BaseException) -> BaseException:
+    """把 Playwright 断线异常统一转换为可操作的 :class:`EnvironmentError_`。"""
+    from bb_sync.browser.errors import is_target_closed
+
+    if is_target_closed(exc):
+        return EnvironmentError_(
+            f"浏览器在命令执行途中被关闭：{exc}",
+            "请重新运行命令重试；执行期间不要手动关闭 bb-sync 打开的浏览器窗口，"
+            "也避免并发切换 --headed 模式或运行 bb-sync browser stop",
+        )
+    return exc
 
 
 def _as_click_group(obj: Any) -> Any:
@@ -216,7 +242,12 @@ class LazyGroup(click.Group):
 
         mod = importlib.import_module(f"bb_sync.commands.{module}")
         sub = _module_command(mod, cmd_name)
-        sub.help = SUBCOMMANDS[cmd_name][1]
+        mod_help = getattr(mod, "HELP", None)
+        if isinstance(mod_help, str) and mod_help.strip():
+            sub.help = _format_help_text(mod_help)
+        elif not (sub.help and sub.help.strip()):
+            sub.help = SUBCOMMANDS[cmd_name][1]
+        sub.short_help = SUBCOMMANDS[cmd_name][1]
         self.add_command(sub, cmd_name)
         apply_help_style(sub)
         return self.commands.get(cmd_name)
@@ -317,14 +348,7 @@ def main() -> None:
             raise SystemExit(int(getattr(exc, "exit_code", ExitCode.USAGE_ERROR))) from None
         if isinstance(exc, SystemExit):
             raise
-        from bb_sync.browser.errors import is_target_closed
-
-        if is_target_closed(exc):
-            exc = EnvironmentError_(
-                f"浏览器在命令执行途中被关闭：{exc}",
-                "请重新运行命令重试；执行期间不要手动关闭 bb-sync 打开的浏览器窗口，"
-                "也避免并发切换 --headed 模式或运行 bb-sync browser stop",
-            )
+        exc = _normalize_target_closed(exc)
         if isinstance(exc, BbSyncError):
             from bb_sync.core.output import Console
 

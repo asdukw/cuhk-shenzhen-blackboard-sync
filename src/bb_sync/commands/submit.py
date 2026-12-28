@@ -15,7 +15,6 @@ from bb_sync.core import service
 from bb_sync.core.errors import UsageError
 from bb_sync.core.output import STYLE_ACCENT, STYLE_MUTED, STYLE_TEXT
 
-SUBCOMMAND = "submit"
 HELP = """把本地文件提交到 Blackboard 作业页（复用 bb-sync 的浏览器登录态）。
 
 默认只打印提交计划，加 --yes 才真正提交；提交后以站点回执为准。
@@ -121,4 +120,4 @@ def submit(
     console.emit(result.as_dict())
 
 
-__all__ = ["HELP", "SUBCOMMAND", "app", "submit"]
+__all__ = ["HELP", "app", "submit"]

@@ -44,7 +44,9 @@ class Settings(BaseModel):
     course_dirs: dict[str, str] = Field(default_factory=dict)
     """课程代码 → 本地文件夹名的显式映射。"""
 
-    keywords: dict[str, list[str]] = Field(default_factory=lambda: dict(DEFAULT_KEYWORDS))
+    keywords: dict[str, list[str]] = Field(
+        default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEYWORDS.items()}
+    )
     """内容归类关键词。"""
 
     announcements: bool = True
@@ -84,10 +86,7 @@ def config_target(explicit: str | None = None) -> Path:
     """配置文件位置：``--config`` > 当前目录 config.yaml > ``~/.bb-sync/``。"""
     if explicit:
         return Path(explicit).expanduser()
-    cwd_candidate = Path.cwd() / paths.CONFIG_NAME
-    if cwd_candidate.exists():
-        return cwd_candidate
-    return paths.BB_SYNC_HOME / paths.CONFIG_NAME
+    return paths.find_config_file()
 
 
 #: 首次运行自动生成的默认配置（带注释，供用户手改）
@@ -142,6 +141,21 @@ def read_raw(path: Path) -> dict[str, Any]:
     return data
 
 
+def _parse_env_value(key: str, field_name: str, raw: str) -> Any:
+    """按目标字段类型解析环境变量值。
+
+    纯 ``str`` 字段（如 ``root``）保留原始字符串，避免路径或特殊字符被 YAML 误解析；
+    其余字段（列表、映射、布尔、整数等）按 YAML 解析，与配置文件写法保持一致。
+    """
+    field = Settings.model_fields[field_name]
+    if field.annotation is str:
+        return raw
+    try:
+        return yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"环境变量 {key} 格式错误：{raw!r}", str(exc)) from exc
+
+
 def _env_overrides() -> dict[str, Any]:
     """收集 ``BB_SYNC_*`` 环境变量（键名小写，下划线保留）。"""
     out: dict[str, Any] = {}
@@ -150,8 +164,30 @@ def _env_overrides() -> dict[str, Any]:
             continue
         name = key[len(ENV_PREFIX) :].lower()
         if name in Settings.model_fields:
-            out[name] = raw
+            out[name] = _parse_env_value(key, name, raw)
     return out
+
+
+def load_or_init_settings(
+    explicit: str | None = None,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+) -> tuple[Settings, Path, bool]:
+    """加载配置；未显式指定 ``--config`` 且配置文件缺失时自动生成默认配置。
+
+    返回 ``(Settings, 实际配置文件路径, 是否本次新建了默认配置)``。
+    显式传入 ``--config`` 但目标文件不存在时直接抛出 :class:`ConfigError`。
+    """
+    target = config_target(explicit)
+    created = False
+    if not target.exists():
+        if explicit:
+            raise ConfigError(
+                f"未找到配置文件：{target}", "检查 --config 路径，或省略该参数用默认配置"
+            )
+        created = ensure_config_file(target)
+    settings, config_path = load_settings(target, cli_overrides=cli_overrides)
+    return settings, config_path, created
 
 
 def load_settings(
@@ -200,6 +236,7 @@ __all__ = [
     "config_target",
     "dump_settings",
     "ensure_config_file",
+    "load_or_init_settings",
     "load_settings",
     "read_raw",
 ]

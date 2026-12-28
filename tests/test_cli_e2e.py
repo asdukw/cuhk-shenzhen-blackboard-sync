@@ -46,8 +46,10 @@ def test_no_args_prints_help_and_exit_zero(cli) -> None:
         "config",
         "auth",
         "course",
+        "sis",
         "submit",
         "status",
+        "cte",
         "skill",
         "browser",
     ):
@@ -221,6 +223,27 @@ def test_subcommand_help_exits_zero(cli, args: list[str]) -> None:
     result = cli(args)
     assert result.exit_code == 0
     assert "Usage" in result.stdout or "用法" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_snippet"),
+    [
+        (["run", "--help"], "bb-sync --json run"),
+        (["due", "--help"], "bb-sync --json due"),
+        (["status", "--help"], "bb-sync --json status --course CSC5010"),
+        (["submit", "--help"], "bb-sync submit --url"),
+        (["sis", "--help"], "bb-sync sis course MDS5111"),
+        (["cte", "--help"], "bb-sync cte --dry-run"),
+    ],
+)
+def test_subcommand_help_shows_multiline_examples(
+    cli, args: list[str], expected_snippet: str
+) -> None:
+    """子命令帮助应保留模块定义的多行说明与示例段落。"""
+    result = cli(args)
+    assert result.exit_code == 0
+    assert "示例：" in result.stdout
+    assert expected_snippet in result.stdout
 
 
 def test_course_list_help_shows_list(cli) -> None:

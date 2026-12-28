@@ -23,7 +23,14 @@
 bb-sync --json <子命令> [参数...]
 ```
 
-启用 `--json` 后，命令成功时 stdout 有且仅有一个合法 JSON 文档；命令失败时 stdout 保持为空，错误详情写向 stderr 并返回非零退出码。脚本应先检查退出码，再解析 stdout。
+启用 `--json` 后，命令成功时 stdout 有且仅有一个合法 JSON 文档（`config path` 除外，它始终输出单行纯文本路径）。
+
+大多数命令失败时 stdout 保持为空，错误详情写向 stderr 并返回非零退出码；两类带逐项报告的命令例外：
+
+- `doctor`：必查项缺失时先向 stdout 输出完整体检 JSON，再以退出码 7 结束。
+- `cte`：部分课程评教失败时先向 stdout 输出逐门结果 JSON，再以退出码 1 结束。
+
+脚本应先检查退出码，再按命令约定决定是否解析 stdout。
 
 Windows PowerShell：
 

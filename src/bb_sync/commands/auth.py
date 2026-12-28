@@ -72,9 +72,4 @@ def status(ctx: typer.Context) -> None:
             console.emit(payload)
 
 
-def register(root: typer.Typer) -> None:
-    """挂载到根 app。"""
-    root.add_typer(app, name="auth")
-
-
-__all__ = ["app", "register"]
+__all__ = ["app"]

@@ -139,7 +139,7 @@ def cli(monkeypatch: pytest.MonkeyPatch):
     计算进程级退出码，再包成 :class:`CliResult` 返回——``exit_code`` / ``stderr``
     断言即等价于断言真实 ``bb-sync`` 的 ``$?`` 与 stderr。
     """
-    from bb_sync.cli import _build_cli, _clickish_exception
+    from bb_sync.cli import _build_cli, _clickish_exception, _normalize_target_closed
     from bb_sync.core.errors import BbSyncError
 
     runner = CliRunner()
@@ -150,6 +150,9 @@ def cli(monkeypatch: pytest.MonkeyPatch):
         code = result.exit_code
         stderr = result.stderr
         rendered: list[str] = []
+
+        if exc is not None:
+            exc = _normalize_target_closed(exc)
 
         if isinstance(exc, BbSyncError):
             code = int(exc.exit_code)
