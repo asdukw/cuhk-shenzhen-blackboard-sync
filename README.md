@@ -2,7 +2,7 @@
 
 **港中深（香港中文大学·深圳 / CUHK-Shenzhen / CUHKSZ）Blackboard 课件下载与课程资源自动同步 CLI**
 
-登录 `bb.cuhk.edu.cn`，把课件、作业和指导 / 实验（tutorial / lab）增量下载到本地，把公告和全部课程的待办整理成 Markdown。重复运行时会跳过已经下载的文件。
+登录 `bb.cuhk.edu.cn`，把课件、作业和指导 / 实验（tutorial / lab）增量下载到本地，把公告和全部课程的待办整理成 Markdown。重复运行时会核验远端版本：未更新的跳过，远端更新则替换未修改的本地文件，本地改过的文件原样保留并另存远端副本。
 
 *Blackboard course material sync CLI for CUHK-Shenzhen students.*
 
@@ -21,12 +21,12 @@
 
 Blackboard 上的东西散在「课程内容」「作业」「公告」几个入口，一学期下来几十上百个文件，靠手动点、手动记截止日期很容易漏。bb-sync 把这些收进本地一个目录：
 
-- 课件、作业、指导按课程归好类。重跑只下新增的，结束时逐条列出本轮真正新下载的文件。
+- 课件、作业、指导按课程归好类。重跑会按远端 `ETag` / `Last-Modified` 与本地摘要增量核验：未更新的跳过，老师原地替换的同名附件自动更新，本地改过的文件原样保留并将远端版本另存提醒；结束时逐条列出本轮新落盘的文件。
 - 有公告的课程会生成一份 `announcements.md`。没有公告的课程不生成，`bb-sync due` 也不写这个文件。
 - 全部课程的待办汇总成一份 `due.md`，按「已逾期 → 今天 → 明天 → 未来 7 天 → 之后 → 日期未知 → 已过期事件」排好序。公告里带日期的课堂测验、考试和作业截止时间也一并计入。每条待办都是可勾选的任务列表（`- [ ]`），做完勾上 `- [x]`，下次同步保留完成状态。生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，标记之外你自己加的待办、笔记和完成记录会原样保留。
 - To Do 名称与公告写法对不上时（例如教务把 HW4 的作业容器命名成 `Assignment 5`），条目会渲染成 `Assignment 5（公告称 Homework assignment 4）`，两个来源的名字都保留，不静默二选一。
 
-它不回传作业、不代签到；`status` 只读展示你本来就能看到的成绩与提交状态，不会修改站点内容，也绕不过任何权限。
+`run` / `due` / `status` / `sis course` / `sis cart` 对站点只做只读访问，不修改任何内容；`submit` 必须显式加 `--yes` 才会上传提交，`sis add` / `remove` 只改购物车不正式选课，`cte` 支持先 `--dry-run` 预览。工具不代签到，也绕不过任何权限。
 
 ## 长什么样
 
@@ -242,7 +242,7 @@ Windows 也可以使用 `bb-sync config set root "D:/University/courses"`。更�
 | `bb-sync doctor` | 检查环境是否就绪（`--skip-network` 跳过网络检查） |
 | `bb-sync --help` | 查看完整帮助 |
 
-`--headed` / `--keep-open` 对 `bb-sync due` / `bb-sync status` 同样适用。用 `--course` 时，`due.md` 的生成区只保留所选课程的待办；标记之外的手动内容仍原样保留。
+`--headed` / `--keep-open` 对 `due` / `status` / `submit` / `sis` / `cte` 同样适用（`course list` 也支持 `--keep-open`）。用 `--course` 时，`due.md` 的生成区只保留所选课程的待办；标记之外的手动内容仍原样保留。
 
 ### 代提交作业
 
@@ -353,8 +353,10 @@ npx skills update bb-sync -g
 
 ## 文档
 
-- [docs/config.md](docs/config.md)：配置文件、目录映射与全部配置项
+- [docs/config.md](docs/config.md)：配置文件、环境变量、目录映射与全部配置项
 - [docs/scripting.md](docs/scripting.md)：`--json` 输出结构与退出码，方便接脚本
+- [docs/architecture.md](docs/architecture.md)：模块职责与核心实现约定（面向开发者）
+- [docs/testing.md](docs/testing.md)：离线测试分层、隔离夹具与手工验证（面向开发者）
 - [CONTRIBUTING.md](CONTRIBUTING.md)：开发流程与质量门禁
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录
 

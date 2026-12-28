@@ -40,9 +40,12 @@ uv run pyright
 
 ## 测试分层
 
-- `tests/test_units.py`：纯逻辑单元测试，覆盖配置分层与行级编辑、文件名和分类推断、异常与退出码映射等。
-- `tests/test_cli_e2e.py`：把完整命令链跑在进程内的端到端测试，覆盖命令行契约、退出码、stdout/stderr 分流和配置读写。
-- `tests/test_sis.py`：SIS 课程查询的纯解析与 CLI 契约。
+- `tests/test_units.py`：纯逻辑单元测试，覆盖配置分层与行级编辑、文件名和分类推断、下载版本核验与冲突保护、待办合并、浏览器租约锁及异常与退出码映射等。
+- `tests/test_cli_e2e.py`：把完整命令链跑在进程内的端到端测试，覆盖命令行契约、退出码、stdout/stderr 分流、配置读写与冷启动防线。
+- `tests/test_sis.py`：SIS 课程查询与购物车的纯解析与 CLI 契约。
+- `tests/test_skill.py`：随包 agent skill 的安装、状态检查、哈希防覆盖与自动更新。
+- `tests/test_status.py`：作业提交状态与回执的纯解析与 CLI 契约。
+- `tests/test_submit.py`：作业页 URL 解析、预览与 `--resubmit` 提交流程的 CLI 契约。
 - `tests/test_update_e2e.py`：自动更新提示的通道行为。
 
 测试环境通过 `tests/conftest.py` 隔离 `BB_SYNC_HOME`、工作目录、系统钥匙串和浏览器 profile 路径，
@@ -58,7 +61,7 @@ uv run pyright
 - Pyright；
 - pytest；
 
-以上四项跑在 Ubuntu、macOS 与 Windows 三平台矩阵上；另有干净容器里的安装冒烟测试（Ubuntu）。
+以上四项在 `quality-matrix` 跑在 Ubuntu、macOS 与 Windows 三平台矩阵上，并由 `quality` 聚合门禁汇总；另有干净容器里的 `install-smoke` 安装冒烟测试（Ubuntu）。
 
 启动浏览器、登录 Blackboard 和真实下载不属于默认离线测试范围。修改相关逻辑时，请在本地补充可重复的手工验证步骤。
 
@@ -80,6 +83,5 @@ uv run pyright
 
 ## 发布
 
-- 版本号写在 `pyproject.toml`，发布前在本地跑完整四件套（见上文「常用检查」）；
-- 打 `v*` tag 触发 `.github/workflows/release.yml`：发布会校验 wheel 文件名与 tag 一致，
-  并同步更新 `CHANGELOG.md`。
+- 版本号写在 `pyproject.toml`，发布前在本地同步更新 `CHANGELOG.md` 并跑完整四件套与 `uv build` 校验产物版本；
+- 推送 `v*` tag 触发 `.github/workflows/release.yml`：工作流自动构建 wheel/sdist、校验产物版本号与 tag 一致、创建 GitHub Release 并通过 Trusted Publishing（OIDC）发布到 PyPI。

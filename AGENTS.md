@@ -6,11 +6,11 @@
 
 ## 项目速览
 
-- 港中深课程工具 CLI：登录 `bb.cuhk.edu.cn`（ADFS SSO）同步课程资源，经
-  `vpn.cuhk.edu.cn` 只读查询 `sis.cuhk.edu.cn` 的课程信息，以及完成 `octe.cuhk.edu.cn`
+- 港中深课程工具 CLI：登录 `bb.cuhk.edu.cn`（ADFS SSO）同步课程资源、整理待办、查询提交状态与代提交作业；经
+  `vpn.cuhk.edu.cn` 访问 `sis.cuhk.edu.cn` 查询课程信息与操作选课购物车（不执行最终 Enroll）；以及完成 `octe.cuhk.edu.cn`
   的 OCTE 评教。
-- **只适配** 港中深自有站点：`bb.cuhk.edu.cn`（课程同步）、`vpn.cuhk.edu.cn` +
-  `sis.cuhk.edu.cn`（SIS 课程查询，VPN 登录后走 ADFS SSO）、`octe.cuhk.edu.cn`（OCTE 评教）；
+- **只适配** 港中深自有站点：`bb.cuhk.edu.cn`（课程同步与作业状态/代提交）、`vpn.cuhk.edu.cn` +
+  `sis.cuhk.edu.cn`（SIS 课程查询与购物车，VPN 登录后走 ADFS SSO）、`octe.cuhk.edu.cn`（OCTE 评教）；
   不要为其他站点引入通用化假设。
 - 目标平台 Windows 10/11（PowerShell）与 macOS（Intel / Apple Silicon，zsh / bash）；
   Python ≥3.11，技术栈 Typer + Click、pydantic v2、PyYAML、rich、keyring、Playwright。

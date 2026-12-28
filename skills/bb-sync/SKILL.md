@@ -68,7 +68,7 @@ bb-sync run --course CSC5010 --dry-run
 bb-sync run --course CSC5010
 ```
 
-`run` 会增量下载课件/作业/指导，并更新 `announcements.md` 与 `due.md`。不要删除用户已有的课程文件；`due.md` 的生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，手动区要保留。
+`run` 会增量下载课件/作业/指导，并更新 `announcements.md` 与 `due.md`；同名附件远端更新时会替换未修改的本地文件，本地改过或无版本记录且内容不同的文件会保留原文件并将远端版本另存。不要删除用户已有的课程文件；`due.md` 的生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，手动区要保留。
 
 ### 看截止日期和待办
 
@@ -76,7 +76,7 @@ bb-sync run --course CSC5010
 bb-sync --json due --course CSC5010
 ```
 
-读取 `.items[]` 的 `title`、`due_date`、`kind` 和 `aliases`。`kind` 可能是 `task`、`quiz`、`exam`；作业截止也可能来自公告，别只看 To Do。
+读取 `.items[]` 的 `title`、`due_date`、`kind` 和 `aliases`。`kind` 可能是 `task`、`quiz`、`exam` 或 `assignment`；作业截止也可能来自公告，别只看 To Do。
 
 ### 查询是否提交成功
 
@@ -121,8 +121,9 @@ bb-sync --json sis remove 1124
 参数是 Class Nbr（课程详情里的 `Class Number`），不是课程代码。`add` 只把教学班放进购物车，
 不会点 Enroll 正式选课；`remove` 只从购物车移除，不影响已正式选上的课。
 
-先看 `message` 再判断结果：SIS 拒绝时（例如 `The class number entered is not valid for this term.`
-或 `The last day to enroll has passed.`）会带上原文，此时 `count` 不变，不要报告成功。
+先看退出码再读 stdout：SIS 拒绝时（例如 `The class number entered is not valid for this term.`
+或 `The last day to enroll has passed.`）命令以退出码 1 结束、stdout 为空，SIS 原文与中文建议输出到 stderr，
+不要报告成功。操作被 SIS 接受时才输出 JSON（含 `message`、`hint`、`count`、`items`）。
 购物车跟随当前开放选课的学期：非该学期的课号会被拒绝，选课窗口未开或已过截止时间也会被拒绝。
 要加另一学期的课，先等对应学期开放选课，并用 `sis course` 确认 class number。
 
