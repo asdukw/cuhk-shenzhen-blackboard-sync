@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 from dataclasses import replace
 
 from playwright.sync_api import Page
@@ -27,9 +26,6 @@ from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
 
 GRADEBOOK_PATH = "/webapps/gradebook/do/student/viewGrades"
-
-#: Blackboard 内部 ID 形如 ``_691169_1``
-_ID_RE = re.compile(r"content_id=(_[0-9A-Za-z]+_1)")
 
 _GRADE_ROW_JS = """
 els => els.map(row => {
@@ -119,61 +115,35 @@ def _collect_area_links(
     menu_ids: set[str] | None = None,
 ) -> None:
     """递归收集一个内容区（含子文件夹）里的作业提交入口。"""
-    if depth > max_depth or url in visited:
-        return
-    visited.add(url)
-    try:
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        _check_login(page)
-        if resp and resp.status >= 400:
-            return
-        page.wait_for_timeout(300)
-    except AuthError:
-        raise
-    except PWTimeout:
-        return
-    except Exception as exc:
-        if is_target_closed(exc):
-            raise
-        return
 
-    anchors = page.eval_on_selector_all("a[href*='uploadAssignment']", _ANCHOR_JS)
-    for anchor in anchors:
-        href = str(anchor.get("href") or "")
-        match = _ID_RE.search(href)
-        if not match:
-            continue
-        content_id = match.group(1)
-        if content_id in seen:
-            continue
-        title = (
-            str(anchor.get("text") or "").strip()
-            or str(anchor.get("title") or "").strip()
-            or content_id
-        )
-        seen.add(content_id)
-        links.append(AssignmentLink(title=title, url=href, content_id=content_id))
+    def _collect(current_page: Page, _area: str) -> None:
+        anchors = current_page.eval_on_selector_all("a[href*='uploadAssignment']", _ANCHOR_JS)
+        for anchor in anchors:
+            href = str(anchor.get("href") or "")
+            cid = scraper.content_id(href)
+            if not cid or cid in seen:
+                continue
+            title = (
+                str(anchor.get("text") or "").strip()
+                or str(anchor.get("title") or "").strip()
+                or cid
+            )
+            seen.add(cid)
+            links.append(AssignmentLink(title=title, url=href, content_id=cid))
 
-    if depth >= max_depth:
-        return
-    subs = page.eval_on_selector_all("a[href*='listContent.jsp']", _ANCHOR_JS)
-    for sub in subs:
-        sub_url = str(sub.get("href") or "")
-        if not sub_url:
-            continue
-        match = _ID_RE.search(sub_url)
-        if match and menu_ids and match.group(1) in menu_ids:
-            continue
-        _collect_area_links(
-            page,
-            sub_url,
-            depth + 1,
-            max_depth,
-            visited,
-            links,
-            seen,
-            menu_ids=menu_ids,
-        )
+    scraper.walk_content_tree(
+        page,
+        url,
+        "",
+        depth,
+        max_depth,
+        visited,
+        _collect,
+        menu_ids=menu_ids,
+        check_page=_check_login,
+        wait_page=lambda p: p.wait_for_timeout(300),
+        ignore_goto_errors=True,
+    )
 
 
 def scrape_assignment_links(
@@ -193,7 +163,7 @@ def scrape_assignment_links(
     links: list[AssignmentLink] = []
     seen: set[str] = set()
     visited: set[str] = set()
-    menu_ids = {match.group(1) for url, _ in menu if (match := _ID_RE.search(url))}
+    menu_ids = {cid for url, _ in menu if (cid := scraper.content_id(url))}
     for area_url, _area_name in menu:
         _collect_area_links(
             page,
