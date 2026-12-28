@@ -11,7 +11,7 @@
 | `src/bb_sync/paths.py` | 运行时根目录 `BB_SYNC_HOME`（默认 `~/.bb-sync`）与 `config.yaml` 查找顺序 |
 | `src/bb_sync/creds.py` | 系统钥匙串（keyring）凭据读写与账号脱敏 |
 | `src/bb_sync/commands/` | 12 个子命令模块，按命令拆分：`run`、`due`、`doctor`、`config`、`auth`、`course`、`sis`、`submit`、`status`、`cte`、`skill`、`browser` |
-| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步与待办编排）、`due`（`due.md` 合并与渲染）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（24 小时缓存的新版本提示） |
+| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步与待办编排）、`due`（`due.md` 合并与渲染）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（`gh` 风格非阻塞更新检查：24 小时缓存、后台刷新、安装方式检测与 stderr 升级提示） |
 | `src/bb_sync/blackboard/` | Blackboard 站点交互：`login`（ADFS SSO）、`scraper`（课程、内容区、公告与待办抓取）、`downloader`（版本核验、冲突保护与流式下载）、`submitter`（作业上传与 Start New 追加提交）、`status`（My Grades 与提交回执查询）、`models`（领域模型与序列化） |
 | `src/bb_sync/sis/` | SIS 站点交互：`client`（VPN + ADFS 登录、Class Search 与 Shopping Cart 操作）、`parsing`（页面解析与拒收提示）、`models`（查询与购物车模型） |
 | `src/bb_sync/octe/` | OCTE 评教交互：`client`（复用 ADFS 登录态调用 `/admin-api/cte/**`）、`survey`（问卷答卷与提交负载构建） |
@@ -47,6 +47,19 @@
 `cli.py`、`context.py` 与 `commands/__init__.py` 顶层不得导入 `playwright`、`pydantic`、`rich` 或 `keyring`，保证 `bb-sync --version` 与 `bb-sync --help` 快速返回。
 
 `cli.py` 通过 `LazyGroup` 实现两级延迟加载：渲染根帮助列表时仅用 `SUBCOMMANDS` 元信息构造占位命令，不导入任何子命令模块；实际执行某条子命令或查看其 `--help` 时，才导入对应的 `bb_sync.commands.<name>` 模块。回归防线位于 `tests/test_cli_e2e.py`，新增命令或帮助逻辑时需保持该测试通过。
+
+## 更新检查与提示约定
+
+源码位置：`src/bb_sync/core/update.py`、`src/bb_sync/cli.py`。
+
+更新检查只做锦上添花的版本提醒，不能影响主命令的结果、退出码或冷启动：
+
+- **零重依赖**：`update.py` 顶层只导入标准库与 `bb_sync.paths` / `__version__`，不得导入 `rich`、`playwright`、`pydantic` 或 `keyring`；
+- **24 小时本地缓存 + 后台刷新**：结果（含网络失败）原子写入 `BB_SYNC_HOME/update-check.json`（临时文件 + `os.replace`）。缓存有效期内不发起任何网络请求；缓存缺失或过期时在命令分发阶段启动后台 daemon 线程，以短超时（`REQUEST_TIMEOUT_SECONDS`）异步查询 GitHub Releases 并写回缓存；主命令结束只读取已完成结果或上次缓存，最多等待 `MAX_NOTIFY_WAIT_SECONDS`（50ms），慢网络 / 断网时立即退出，结果留给下次运行；
+- **严格静默**：仅在命令成功结束且 `stderr` 为交互式 TTY 时输出到 `stderr`；`--json` / `--quiet`、`--help` / `--version` / shell 补全、常见 CI 环境变量（`CI`、`GITHUB_ACTIONS`、`GITLAB_CI`、`CIRCLECI`、`BUILDKITE`、`JENKINS_URL` 等）或禁用开关（`BB_SYNC_NO_UPDATE_CHECK`、`BB_SYNC_NO_UPDATE_NOTIFIER`、`NO_UPDATE_NOTIFIER`）生效时完全静默且不发起检查；非零退出或被中断时不在错误后追加提示；
+- **gh 风格提示**：仅 1–2 行，显示 `当前版本 → 最新版本`，并根据检测到的安装方式（`uv tool` / `pip` / `pipx` / 可编辑源码）给出一行可直接复制的升级命令与 Release 链接；所有网络 / DNS / SSL / 解析 / IO 异常静默吞掉，绝不改变退出码。
+
+`cli.py` 通过根回调启动后台检查、通过 Click `result_callback` 在成功结束后读取结果，并保留 `update.py` 既有公开符号（`ReleaseInfo`、`UpdateInfo`、`is_outdated`、`fetch_latest_release`、`check_for_update`、`notify_if_outdated` 等）供兼容调用。
 
 ## 配置分层与行级编辑约定
 

@@ -29,7 +29,8 @@
 | `tests/test_skill.py` | agent skill 管理：随包源发现、`install` / `update` / `status` 状态机、内容哈希防覆盖与首次运行自动同步 |
 | `tests/test_status.py` | My Grades 与提交回执的纯解析、`status` 默认过滤与 `--all` 行为及 `--json` 输出 |
 | `tests/test_submit.py` | 作业页 URL 解析、预览模式与 `--yes` / `--resubmit` 提交流程及错误分支 |
-| `tests/test_update_e2e.py` | 自动更新检查：版本比较、24 小时缓存、`BB_SYNC_NO_UPDATE_CHECK` 开关与 stderr 通道隔离 |
+| `tests/test_update.py` | 更新检查纯逻辑：24 小时缓存、后台异步刷新与原子写缓存、安装方式检测与升级命令映射、网络异常静默、冷启动重依赖隔离 |
+| `tests/test_update_e2e.py` | 自动更新提示 CLI 端到端：缓存命中零请求、慢网络不阻塞退出、TTY / `--json` / `--quiet` / CI / 禁用环境变量静默、失败命令不追加提示与 stderr 通道隔离 |
 
 ## 提交前质量门禁
 

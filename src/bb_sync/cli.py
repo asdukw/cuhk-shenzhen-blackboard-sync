@@ -55,6 +55,10 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
 #: 其余模块用 ``app = typer.Typer(...)`` 声明为命令组
 FLAT_COMMANDS = frozenset({"run", "due", "doctor", "submit", "status", "cte"})
 
+#: 根 Context.meta 中保存原始子命令参数与更新检查句柄的键。
+_RAW_ARGS_META_KEY = "bb_sync_raw_subcommand_args"
+_UPDATE_HANDLE_META_KEY = "bb_sync_update_check_handle"
+
 
 def _ensure_skill_silently() -> None:
     """首次运行普通命令时自动安装技能，后续自动更新；失败不影响命令结果。"""
@@ -66,16 +70,46 @@ def _ensure_skill_silently() -> None:
         pass
 
 
+def _start_update_check_early(ctx: click.Context, *, json_mode: bool, quiet: bool) -> None:
+    """在子命令真正执行前启动非阻塞更新检查；元命令 / 脚本模式直接跳过。"""
+    if json_mode or quiet or ctx.invoked_subcommand is None:
+        return
+    raw_args = ctx.meta.get(_RAW_ARGS_META_KEY, ())
+    if isinstance(raw_args, (list, tuple)) and any(
+        isinstance(arg, str) and arg in {"-h", "--help", "--version"} for arg in raw_args
+    ):
+        return
+    try:
+        from bb_sync.core.update import start_update_check
+
+        handle = start_update_check(json_mode=json_mode, quiet=quiet)
+    except Exception:  # 更新检查是附加功能，不能影响正常命令
+        return
+    if handle is not None:
+        ctx.meta[_UPDATE_HANDLE_META_KEY] = handle
+
+
 def _notify_update_after_command(result: Any, **_: Any) -> Any:
-    """普通命令成功后检查更新；提示失败绝不改变命令结果。"""
+    """普通命令成功后读取后台更新检查结果；提示失败绝不改变命令结果。"""
     ctx = click.get_current_context(silent=True)
-    app_ctx = ctx.obj if ctx is not None else None
-    if app_ctx is None or getattr(app_ctx, "quiet", False):
+    if ctx is None:
+        return result
+    root = ctx.find_root()
+    app_ctx = root.obj if root.obj is not None else ctx.obj
+    if app_ctx is None:
+        return result
+    handle = root.meta.get(_UPDATE_HANDLE_META_KEY)
+    if handle is None:
         return result
     try:
         from bb_sync.core.update import notify_if_outdated
 
-        notify_if_outdated(app_ctx.console)
+        notify_if_outdated(
+            app_ctx.console,
+            handle=handle,
+            json_mode=bool(getattr(app_ctx, "json_mode", False)),
+            quiet=bool(getattr(app_ctx, "quiet", False)),
+        )
     except Exception:  # 更新检查是附加功能，不能影响正常命令
         pass
     return result
@@ -211,6 +245,13 @@ class LazyGroup(click.Group):
         #: 正在渲染根帮助（此时只需命令名与一句话说明，不必导入模块）
         self._listing = False
 
+    def invoke(self, ctx: click.Context) -> Any:
+        """记录解析后的原始子命令参数，供根回调识别 --help / --version 等元命令。"""
+        raw_args = [*getattr(ctx, "_protected_args", []), *ctx.args]
+        if raw_args:
+            ctx.meta.setdefault(_RAW_ARGS_META_KEY, list(raw_args))
+        return super().invoke(ctx)
+
     def list_commands(self, ctx: click.Context) -> list[str]:
         return sorted(SUBCOMMANDS)
 
@@ -300,6 +341,7 @@ def _build_cli() -> LazyGroup:
             verbose=verbose,
             config_file=config_file,
         )
+        _start_update_check_early(ctx, json_mode=json_mode, quiet=quiet)
         if ctx.invoked_subcommand not in {None, "skill"}:
             _ensure_skill_silently()
         if ctx.invoked_subcommand is None:
