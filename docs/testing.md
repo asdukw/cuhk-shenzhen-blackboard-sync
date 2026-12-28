@@ -6,7 +6,7 @@
 ## 离线红线
 
 默认测试套件**不登录、不下载、不起浏览器、不碰真实钥匙串**。
-只有真实运行 `run` / `course list` / `doctor`（未加 `--skip-network`）才需要本机的
+只有真实运行 `run` / `due` / `course list` / `doctor`（未加 `--skip-network`）才需要本机的
 Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
 
 `tests/conftest.py` 自动把这些边界隔离掉，新测试直接用既有 fixture，不要连接真实环境：
@@ -22,16 +22,25 @@ Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
 
 ## 测试分层
 
-- `tests/test_units.py`：纯逻辑。配置分层与行级编辑、文件名与分类推断、待办解析与排序、
-  异常与退出码映射等。
-- `tests/test_cli_e2e.py`：把完整命令链跑在进程内，覆盖命令行契约、退出码、stdout / stderr
-  分流、配置读写、冷启动与 help 样式。
-- `tests/test_sis.py`：SIS 查询的纯解析与 CLI 契约（课程代码、学期 / career 解析、教学班标题、
-  课程详情 JSON 结构和错误分支）。
-- `tests/test_update_e2e.py`：自动更新提示的通道行为（提示走 stderr，stdout 保持干净）。
+通用逻辑放在 `tests/test_units.py`。命令行契约、退出码、输出分流与冷启动由
+`tests/test_cli_e2e.py` 验证。SIS、提交、状态查询、技能安装与更新提示各有独立测试。
 
-新行为要带测试：纯逻辑进 `test_units.py` 或对应模块的测试文件，CLI 契约 / 退出码 / 输出分流进
-`test_cli_e2e.py` 或对应命令的测试文件。
+### 待办同步
+
+按下表选择 `tests/` 下的测试文件。`conftest.py` 提供模拟课程（`courses`）、带勾选与笔记的旧清单（`previous`）、原生作业及评分列（`native_deadlines`）和固定扫描日（`fixed_scan_day`）。
+
+| 文件 | 核对重点 |
+| --- | --- |
+| `test_due_protection.py` | `due` 与 `run` 的扫描范围、缺项复查、旧清单保护、勾选与手写笔记保留 |
+| `test_content_scan.py` | 目录遍历、深度限制、附件、公告与 To Do 的分批加载和局部重试 |
+| `test_content_tasks.py` | 正文、VeriGuide 与公告里的作业、交付步骤、免交范围和资料误判 |
+| `test_deadline_time.py` | 截止日期与时刻、跨年区间、改期和多来源冲突 |
+| `test_announcement_events.py` | 公告归属、测验和考试场次、改期与取消、只依赖公告的命令行输出 |
+| `test_columns_and_deadlines.py` | 评分列分页与归属、My Grades 截止栏、详情回读与加速条件 |
+
+## 可选的线上只读核对
+
+在获得授权后，用 `bb-sync --json due --root <新的私人目录>` 与真实页面比对。核对各课的 `due_coverage`，检查同正文、不同课程的入口各出现一次，分开核对日期区间与交付步骤。检查评分列替代数与实际详情页数，并分别记录登录和数据读取耗时。对照 My Grades 的 Due 和详情里的 Due Date，记录冲突并检查是否误用了 Last Activity。若 `due_complete` 为假，应保留原清单并查看预览。请勿把真实课程内容或结果文件加入测试仓库。
 
 ## 提交前门禁（改动必须全绿）
 
@@ -64,6 +73,14 @@ uv run pyright
 SIS 查询的真实站点验证使用只读命令，例如
 `bb-sync --json sis course MDS5111 --term 2026-27-2`，期望退出码为 0，JSON 中
 `courses[0].code` 为 `MDS5111` 且包含至少一个 `sections` 项；不要用真实命令执行选课或退课。
+
+### 验证待办保护
+
+离线测试运行 `uv run pytest tests/test_due_protection.py -v`。如需在 Blackboard 试用，请新建一个专用输出目录，避免改动日常清单。以下命令在 PowerShell 和 zsh / bash 中通用，请将课程代码替换成实际选修的课程。
+
+1. 用 `bb-sync --json due --root ./due-trial` 扫描至少两门课。完整扫描后应看到 `written`。如果出现 `skipped_incomplete`，先核对提示中缺失的课程或来源，此时不会生成清单。
+2. 在测试清单中勾选一项，并在 `<!-- bb-sync:end -->` 后加一行笔记。运行 `bb-sync --json due --course CSC5010 --root ./due-trial`。单课扫描正常时应返回 `skipped_scope`，原文件和修改时间保持不变。
+3. 恢复第一步的范围再扫描。确认仍存在的同一任务保留勾选，手写笔记保留。还可以运行 `bb-sync --json run --dry-run --root ./due-trial`，确认预览不会改写文件。
 
 ## 测试相关常见坑
 

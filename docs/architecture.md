@@ -12,13 +12,13 @@
 | `src/bb_sync/paths.py` | `BB_SYNC_HOME`（默认 `~/.bb-sync`）与配置文件查找 |
 | `src/bb_sync/creds.py` | keyring 凭据读写 |
 | `src/bb_sync/commands/` | 子命令，一个命令一个模块：run / due / doctor / config / auth / course / sis / submit / status / skill / browser |
-| `src/bb_sync/core/` | config（分层加载）、config_store（行级 YAML 编辑）、service（同步编排）、due（待办生成）、status（提交状态纯解析）、skill（随包技能安装 / 更新）、doctor、output（Console 与语义色板）、errors（退出码）、help（help 样式）、update（版本检查） |
-| `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（列表 / 内容抓取）、downloader、submitter（作业代提交）、status（提交状态 / 回执只读查询）、models |
+| `src/bb_sync/core/` | config（分层加载）、config_store（行级 YAML 编辑）、service（同步编排）、content_tasks（正文作业解析）、submission（提交与免交表达）、project（项目阶段标识）、deadline_time（多来源截止时间比对）、column_plan（评分列与详情回读决策）、due（跨来源合并与待办生成）、status（提交状态纯解析）、skill（随包技能安装 / 更新）、doctor、output（Console 与语义色板）、errors（退出码）、help（help 样式）、update（版本检查） |
+| `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（课程、公告和 To Do）、events（测验与考试场次变更）、content（共用目录遍历、正文和附件链接提取）、deadlines（My Grades 及原生作业的只读截止栏）、columns（课程评分列）、retry（只读单页重试）、downloader、submitter（作业代提交）、status（提交状态 / 回执只读查询）、models |
 | `src/bb_sync/sis/` | SIS 课程查询：VPN + ADFS 登录、Class Search / Class Detail 只读抓取、结果模型与纯解析 |
 | `skills/` | 标准 agent skill 源（供 GitHub、skills.sh、Magpie 发现）；wheel 构建时复制到 `bb_sync/skills/` |
 | `src/bb_sync/browser/launcher.py` | 本机浏览器探测 / 分离启动 / CDP 接入、持久 profile、会话租约与实例控制锁 |
 | `src/bb_sync/browser/errors.py` | 不导入 Playwright 的 `TargetClosedError` 识别 helper（守住入口冷启动） |
-| `tests/` | 全部离线：`test_units.py`（纯逻辑）、`test_cli_e2e.py`（进程内 CLI 契约）、`test_sis.py`（SIS 解析与 CLI）、`test_update_e2e.py`（更新提示通道） |
+| `tests/` | 离线单元测试与进程内 CLI 测试。待办同步各模块的覆盖范围见[测试分层](testing.md#测试分层) |
 | `scripts/debug_*.py` | 手工调试脚本，会真实登录 / 访问站点；不属于测试，不要在 CI 或非必要时运行 |
 | `docs/` | 用户与开发者文档：`config.md`、`scripting.md`、`architecture.md`（本文）、`testing.md` |
 

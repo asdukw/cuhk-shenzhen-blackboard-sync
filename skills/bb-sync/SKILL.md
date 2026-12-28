@@ -76,7 +76,11 @@ bb-sync run --course CSC5010
 bb-sync --json due --course CSC5010
 ```
 
-读取 `.items[]` 的 `title`、`due_date`、`kind` 和 `aliases`。`kind` 可能是 `task`、`quiz`、`exam`；作业截止也可能来自公告，别只看 To Do。
+对 `run` 和 `due` 的 JSON 先检查 `due_complete` 和各课的 `due_coverage`，逐项核对 To Do、公告、Content、My Grades 和系统截止时间。分开报告评分列替代数 `columns_used`、详情实读数 `detail_pages` 和局部重试次数，留意 `column_notes` 的秒差和回读原因。若为 `false`，主动说明 `due_file_status` 对应的原因和需核对的课程。此时未更新 `due.md`，本次结果仅供预览，不据此清除旧提醒或断言没有待办。若因范围缩小而跳过写入，可恢复原课程范围，或用 `--root` 指定单独目录。
+
+查看 `content_rechecks`、`content_errors`、`announcement_rechecks` 和 `announcement_error` 中的旧任务缺失记录。多门课复查公告共用一次全局读取。复查后仍缺公告任务时提示用户核对原公告和旧清单，不能直接认定老师已撤回。单列 `unmatched_columns` 中未归属的截止时间和 `ambiguous_announcements` 中的公告标题，请用户核对。不要为缺少入口的评分列推断任务、擅自勾选旧任务或把一条归属不明的公告复制到多门课。
+
+读取 `due` 的 `.items[]` 或 `run` 的 `.due_items[]`，保留 `title`、`kind`、`aliases`、`sources` 和 `source_url`。`kind` 包含 `task`、`assignment`、`quiz` 和 `exam`。即使读取完整，也要单列 `needs_review` 的项目，给出 `review_reasons`、交付步骤与要求。仅有 `due_window` 时保留区间，不能自行选一天作为个人截止日期。入口、勾选和日期已过均无法证明已交或未交。命令优先读取可靠的评分列，缺少证据时只读原生作业详情的截止栏。不得点击新建尝试或提交文件。先报告 `date_conflict` 的各方 `deadline_evidence`，不得选用某一个冲突值更新日历。无冲突时显示 `due_date` 与 `due_time`，缺少时刻时不能假定当天 23:59。
 
 ### 查询是否提交成功
 

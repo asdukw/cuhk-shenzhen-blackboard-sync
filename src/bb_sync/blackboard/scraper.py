@@ -15,24 +15,53 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterator
-from contextlib import suppress
+from collections import Counter
+from collections.abc import Callable, Hashable, Iterator
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
+from typing import TypedDict
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
+from bb_sync.blackboard import events
 from bb_sync.blackboard.models import (
     _PORTAL_COURSES,
     _PORTAL_HOME,
     BASE,
+    PAST_EVENT_RETENTION_DAYS,
     Course,
+    DeadlineEvidence,
     DueItem,
+    EventChange,
     FileItem,
 )
+from bb_sync.blackboard.retry import TransientReadError, http_error, read_coverage, stable_view
+from bb_sync.core.deadline_time import (
+    content_day,
+    extract_times,
+    has_unparsed_clock,
+    resolve_deadline,
+)
+from bb_sync.core.errors import NetworkError
 from bb_sync.core.output import Console
+from bb_sync.core.project import PROJECT_STAGE, project_stage
+from bb_sync.core.submission import (
+    ACTION,
+    CLAUSE_BREAK,
+    EXAMPLE,
+    EXTENSION,
+    NEGATED,
+    RESULT_RELEASE,
+    SUBMIT,
+    different_copy,
+    independent_requirement,
+    is_student_request,
+)
 
 # ---------------------------------------------------------------- 文本工具
 
@@ -132,25 +161,29 @@ def make_slug(course: Course) -> str:
 # ---------------------------------------------------------------- 页面抓取
 
 
-def _wait_for_content(page: Page, selector: str, timeout_ms: int, *, settle_ms: int = 300) -> None:
+def _wait_for_content(page: Page, selector: str, timeout_ms: int, *, settle_ms: int = 300) -> bool:
     """等待关键内容渲染，最多不超过原来的固定等待时间。
 
     原实现用固定 ``wait_for_timeout`` 盲等：快页面浪费时间，慢页面又可能不够。
     改为等目标选择器出现，再等网络空闲以排除「只渲染了一半」的窗口；选择器未出现（空列表等）
-    时等满 ``timeout_ms`` 后继续，与原来的固定等待等价，不会更慢。
+    时等满 ``timeout_ms`` 后继续。返回 False 表示未确认网络空闲，需要更谨慎地核对快照。
     """
     deadline = time.monotonic() + timeout_ms / 1000
     try:
         page.wait_for_selector(selector, timeout=timeout_ms, state="attached")
     except PWTimeout:
-        return
+        return False
     remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-    if remaining_ms:
-        with suppress(PWTimeout):
-            page.wait_for_load_state("networkidle", timeout=remaining_ms)
+    if not remaining_ms:
+        return False
+    try:
+        page.wait_for_load_state("networkidle", timeout=remaining_ms)
+    except PWTimeout:
+        return False
     remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-    if remaining_ms:
+    if remaining_ms and settle_ms:
         page.wait_for_timeout(min(settle_ms, remaining_ms))
+    return bool(remaining_ms)
 
 
 def _course_links(page: Page, console: Console) -> list[tuple[str, str]]:
@@ -230,15 +263,19 @@ def sanitize_filename(name: str) -> str:
     return name[:150] or "untitled"
 
 
-_DUE_DATE_RE = re.compile(r"(\d{1,2}/\d{1,2}/\d{2,4})")
+_DUE_DATE_RE = re.compile(r"(?<!\d)(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2}))(?!\d)")
 
 
 def parse_due_date(text: str) -> date | None:
-    """解析 Blackboard Due 文本里的 ``MM/DD/YY`` 或 ``MM/DD/YYYY`` 日期。"""
-    match = _DUE_DATE_RE.search(text or "")
-    if not match:
+    """系统截止栏只接受一个明确日期。缺年或出现不同日期时留给用户核对。"""
+    dates = _find_dated_parts(text or "", date.today())
+    days = {day for _, day, _ in dates}
+    if len(days) != 1 or any(inferred for _, _, inferred in dates):
         return None
-    raw = match.group(1)
+    return dates[0][1]
+
+
+def _slash_date(raw: str) -> date | None:
     for fmt in ("%m/%d/%y", "%m/%d/%Y"):
         try:
             return datetime.strptime(raw, fmt).date()
@@ -249,8 +286,8 @@ def parse_due_date(text: str) -> date | None:
 
 def parse_due_entries(entries: list[dict[str, str]], course: Course) -> list[DueItem]:
     """把浏览器提取的原始 Due 行整理成领域对象，并去掉跨区块重复项。"""
-    items: list[DueItem] = []
-    seen: set[tuple[str, str]] = set()
+    items: dict[tuple[str, str], DueItem] = {}
+    clocks: dict[tuple[str, str], dict[tuple[str, str], DeadlineEvidence]] = {}
     for entry in entries:
         title = re.sub(r"\s+", " ", str(entry.get("title") or "")).strip()
         due_text = re.sub(r"\s+", " ", str(entry.get("due_text") or "")).strip()
@@ -258,20 +295,28 @@ def parse_due_entries(entries: list[dict[str, str]], course: Course) -> list[Due
             continue
         due_date = parse_due_date(due_text)
         key = (title, due_date.isoformat() if due_date else due_text)
-        if key in seen:
-            continue
-        seen.add(key)
-        items.append(
-            DueItem(
+        if key not in items:
+            items[key] = DueItem(
                 course_id=course.bb_id,
                 course_code=course.code,
                 course_title=course.title,
                 title=title,
                 due_date=due_date,
                 due_text=due_text,
+                sources=("todo",),
             )
-        )
-    return items
+        # 未识别的截止栏同样保留原文，防止合并其他来源时丢失核对依据。
+        stamps = clocks.setdefault(key, {})
+        uncertain = has_unparsed_clock(due_text)
+        for clock in extract_times(due_text) or ("",):
+            # 异常行要单独保留，避免被分组中另一条相同时刻的记录消掉。
+            identity = (clock, due_text if uncertain else "")
+            stamps.setdefault(identity, DeadlineEvidence("todo", due_date, due_text, clock))
+    for key, stamps in clocks.items():
+        if len(stamps) > 1:
+            stamps.pop(("", ""), None)
+        items[key] = resolve_deadline(replace(items[key], deadline_evidence=tuple(stamps.values())))
+    return list(items.values())
 
 
 def find_files(
@@ -292,80 +337,173 @@ def find_files(
     ``menu_ids`` 是课程左侧顶层菜单的 content_id——每个内容页上都能看到这些链接，
     递归时必须排除，否则第一个内容区会提前吞掉其它顶层区并耗尽 ``max_depth``。
     """
-    if depth > max_depth or url in visited:
-        return []
-    visited.add(url)
-    try:
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        _wait_for_content(page, "a[href*='bbcswebdav']", 1000)
-        if resp and resp.status >= 400:
-            return []
-    except PWTimeout:
-        return []
+    # 兼容旧的附件接口。run / due 使用一次完整的 scan_content_tree。
+    from bb_sync.blackboard.content import _walk
 
-    items: list[FileItem] = []
-    # 附件：优先级「文件名关键词 > 内容区路径关键词」
-    files = page.eval_on_selector_all(
-        "a[href*='bbcswebdav']", "els => els.map(e => [e.href, (e.innerText || '').trim()])"
-    )
-    for href, name in files:
-        cat = match_category(name, keywords) or match_category(area_name, keywords) or "lectures"
-        items.append(
-            FileItem(
-                name=sanitize_filename(name) if name else None,
-                url=href,
-                category=cat,
-                folder_hint=area_name,
-            )
-        )
+    return _walk(
+        page,
+        [(url, area_name)],
+        course_id=None,
+        max_depth=max_depth,
+        keywords=keywords,
+        collect_files=True,
+        visited=visited,
+        menu_ids=menu_ids or set(),
+        depth=depth,
+    ).files
 
-    # 子文件夹：内容区里的 listContent.jsp 条目；排除左侧顶层菜单链接
-    if depth < max_depth:
-        subs = page.eval_on_selector_all(
-            "a[href*='listContent.jsp']",
-            "els => els.map(e => [e.href, (e.innerText || '').trim()])",
-        )
-        seen_sub: set[str] = set()
-        for href, sub_name in subs:
-            cid = content_id(href)
-            if not cid or cid in seen_sub:
-                continue
-            if menu_ids and cid in menu_ids:
-                continue
-            seen_sub.add(cid)
-            label = sub_name.strip() if sub_name else cid
-            child_area = area_name if not label or label == area_name else f"{area_name} / {label}"
-            items += find_files(
-                page,
-                href,
-                child_area,
-                depth + 1,
-                max_depth,
-                keywords,
-                visited,
-                menu_ids=menu_ids,
-            )
-    return items
+
+class _DueView(TypedDict):
+    id: str
+    busy: bool
+    empty: bool
+    counts: list[tuple[int | None, int]]
+    dates: int
+    entries: list[dict[str, str]]
+
+
+class IncompleteDueError(TransientReadError):
+    """模块不完整时保留能辨认的条目，仅供本次预览。"""
+
+    def __init__(self, reason: str, items: list[DueItem]) -> None:
+        super().__init__(reason)
+        self.items = items
+
+
+def _due_keys(views: list[_DueView]) -> Counter[Hashable]:
+    """分区分别核对。折叠组即使还没渲染出任何叶子行，也已声明应有的数量。"""
+    keys: Counter[Hashable] = Counter()
+    for view in views:
+        section = view["id"]
+        # 分组可重排或继续增长。按大小降序核对下限，不能用别组多出来的行填补缺组。
+        sizes = [
+            max(pair[0] or 0, pair[1])
+            for pair in view["counts"]
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ]
+        for index, size in enumerate(sorted(sizes, reverse=True)):
+            keys[section, "group", index] = size
+        keys[section, "rows"] = max(view["dates"], len(view["entries"]))
+        for row in view["entries"]:
+            if title := " ".join(row["title"].split()):
+                keys[section, "title", title] += 1
+                if parse_due_date(row["due_text"]):
+                    keys[section, "dated", title] += 1
+    return keys
+
+
+def _due_view_problem(view: _DueView) -> str | None:
+    """逐组核对原始行数，避免跨组重复项被去重后误报，或不同组的差额互相抵消。"""
+    if view["busy"]:
+        return "模块仍在加载"
+    if view["empty"] and view["dates"]:
+        return "分区同时出现待办和空列表提示"
+    for pair in view["counts"]:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return "无法识别分组计数格式"
+        expected, found = pair
+        if expected is None:
+            return "无法识别分组数量"
+        if expected != found:
+            return f"分组标有 {expected} 项，实际读到 {found} 项"
+    if view["counts"] and sum(n for _, n in view["counts"]) != view["dates"]:
+        return "分组行数之和与分区内截止日期数量不符"
+    if not view["dates"] and not (view["empty"] or view["counts"]):
+        return "未找到待办行或明确的空列表提示"
+    if view["dates"] != len(view["entries"]):
+        return "有截止日期无法对应到待办行"
+    if any(not row["title"] or not row["due_text"] for row in view["entries"]):
+        return "待办行缺少标题或日期文本"
+    return None
+
+
+def _check_module_location(page: Page, course: Course | None = None) -> None:
+    """课程主页允许从 launcher 跳到本课模块页。公告只接受「我的公告」全局页。"""
+    actual = urlsplit(page.url)
+    params = parse_qs(actual.query, keep_blank_values=True)
+    if course is None:
+        expected = urlsplit(_ANNOUNCEMENT_URL)
+        if actual[:3] != expected[:3] or params != parse_qs(expected.query):
+            raise NetworkError("页面离开了全局公告列表")
+        return
+    if actual[:2] == urlsplit(BASE)[:2]:
+        if actual.path == "/webapps/blackboard/execute/launcher":
+            if params.get("type") == ["Course"] and params.get("id") == [course.bb_id]:
+                return
+        elif actual.path == "/webapps/blackboard/execute/modulepage/view" and params.get(
+            "course_id"
+        ) == [course.bb_id]:
+            return
+    raise NetworkError("To Do 页面离开了当前课程主页")
 
 
 def scrape_due_items(page: Page, course: Course, console: Console) -> list[DueItem]:
     """抓取课程主页 To Do 模块中的逾期与待办项目。"""
     home_url = f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}"
     resp = page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
-    _wait_for_content(page, "#pastDueView li, #dueView li", 1200)
+    _check_module_location(page, course)
     if resp and resp.status >= 400:
-        raise RuntimeError(f"课程主页返回 HTTP {resp.status}")
+        raise http_error(resp.status)
+    settled = _wait_for_content(page, "#pastDueView li, #dueView li", 1200, settle_ms=0)
 
-    entries = page.eval_on_selector_all(
-        "#pastDueView li, #dueView li",
-        """els => els
-            .filter(e => e.querySelector('.due') && !e.querySelector('li'))
-            .map(e => ({
-                title: (e.querySelector('a:not(.cmimg)')?.innerText || '').trim(),
-                due_text: (e.querySelector('.due')?.innerText || '').trim(),
-            }))""",
-    )
-    items = parse_due_entries(entries, course)
+    # 同一次 DOM 取样读取分组计数与叶子行。已折叠但加载齐全的行也可直接读。
+    # 经典版页面可能覆盖 Array.from，忽略映射函数。先展开节点，再逐个读取。
+    script = r"""roots => roots.map(root => ({
+            id: root.id,
+            busy: !!(root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]')),
+            // 零项分组有自己的空提示，不能据此判定整个分区为空。
+            empty: [...root.querySelectorAll('.noItems')].some(node => {
+                const group = node.closest('ul.blockGroups > li');
+                return !group?.querySelector('.newItemCount') || !!group.querySelector('.due');
+            }),
+            counts: [...root.querySelectorAll('.newItemCount')].map(marker => {
+                const n = marker.textContent.match(/\d+/);
+                const group = marker.closest('ul.blockGroups > li');
+                return [n ? Number(n[0]) : null, group?.querySelectorAll('.due').length ?? 0];
+            }),
+            dates: root.querySelectorAll('.due').length,
+            entries: [...root.querySelectorAll('li')]
+                .filter(e => e.querySelector('.due') && !e.querySelector('li'))
+                .map(e => {
+                    const text = node => (node?.innerText || node?.textContent || '').trim();
+                    return {
+                        title: text(e.querySelector('a:not(.cmimg)')),
+                        due_text: text(e.querySelector('.due')),
+                    };
+                }),
+        }))"""
+    preview: list[dict[str, str]] = []
+    tracker = read_coverage()
+    problem = ""
+
+    def read() -> list[_DueView] | None:
+        nonlocal preview, problem
+        views: list[_DueView] = page.eval_on_selector_all("#pastDueView, #dueView", script)
+        _check_module_location(page, course)
+        entries = [row for view in views for row in view["entries"]]
+        if len(entries) >= len(preview):
+            preview = entries
+        if not tracker.covers(_due_keys(views)):
+            problem = "刷新时部分待办行、日期或分组消失"
+            return None
+        if len(views) != 2 or {v["id"] for v in views} != {"pastDueView", "dueView"}:
+            problem = "未读全 To Do 的逾期和待办两个分区"
+            return None
+        for view in views:
+            if reason := _due_view_problem(view):
+                problem = reason
+                return None
+        problem = ""
+        return views
+
+    # 保留原有约四秒的慢加载余量。只比较同一次取样的完整分区，不跨帧拼接。
+    try:
+        views = stable_view(page, read, settled, attempts=16)
+    except TransientReadError as exc:
+        raise IncompleteDueError(
+            problem or exc.message, parse_due_entries(preview, course)
+        ) from exc
+    items = parse_due_entries([row for view in views for row in view["entries"]], course)
     console.debug(f"[due] {course.code or course.title}: {len(items)} 项")
     return items
 
@@ -388,47 +526,48 @@ _MONTH_BY_PREFIX = {
     "dec": 12,
 }
 
+# 星期可能夹在月日和年份之间，如 December 18 (Friday), 2026。
+_EN_YEAR = (
+    r"(?:\s*(?:[,，]?\s*[(（]\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.?\s*[)）])?"
+    r"\s*[,，]?\s*(?P<year>\d{4})(?!\d))?"
+)
 #: 英文日期两种语序；分隔允许空格或点（Oct.13 / Oct 13 / 13 November 2026）。
 _MONTH_DAY_RE = re.compile(
-    r"\b(?P<month>[A-Za-z]{3,12})\.?[ \t]*(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)"
-    r"(?:\s*,?\s*(?P<year>\d{4})(?!\d))?",
+    r"\b(?P<month>[A-Za-z]{3,12})\.?[ \t]*(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)" + _EN_YEAR,
     re.IGNORECASE,
 )
 _DAY_MONTH_RE = re.compile(
-    r"\b(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)\s+(?P<month>[A-Za-z]{3,12})\.?"
-    r"(?:\s*,?\s*(?P<year>\d{4})(?!\d))?",
+    # 12:15 December 27 的 15 是分钟，不能再作为日期。
+    r"(?<![\d][:：])\b(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)\s+(?P<month>[A-Za-z]{3,12})\.?"
+    + _EN_YEAR,
     re.IGNORECASE,
 )
+_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
 _CN_DATE_RE = re.compile(
     r"(?:(?P<year>\d{4})\s*年\s*)?(?P<month>\d{1,2})\s*月\s*(?P<day>\d{1,2})\s*日"
-)
-
-#: 公告里的课堂测验关键词；\b 防止把 coding_quiz-1.zip 这类内部下划线文件名当测验。
-_QUIZ_RE = re.compile(r"\bquiz\w*|小测|随堂测|测验", re.IGNORECASE)
-
-#: 考试关键词：exam 系词（含 examination）与中文说法，外加 midterm / final 与
-#: test 的组合（Final Test、Midterm Make-up Test）。单独出现的 midterm / final /
-#: test 不算——「final report」「test your code」这类日常措辞太容易误报。
-#: exam 后必须直接收尾，否则 \bexam\w* 会把「for example」也算成考试。
-_EXAM_RE = re.compile(
-    r"\bexam(?:s|ination|inations)?\b|考试|考卷|(?:期中|期末)考"
-    r"|\b(?:mid[\s-]?term|final)\b[^.\n]{0,20}?\btest\w*",
-    re.IGNORECASE,
-)
-
-#: 待办类型 → 公告关键词；顺序即归类优先级：一条公告同时提到考试和测验时按考试算
-#: （「Final Exam 覆盖 Quiz 1-3 内容」应归为考试）。
-_ANNOUNCEMENT_KIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("exam", _EXAM_RE),
-    ("quiz", _QUIZ_RE),
 )
 
 #: 公告里的作业 / 项目名（带编号）：HW4、Assignment 2、Problem Set 3。
 _ASSIGNMENT_NUMBERED_RE = re.compile(
     r"\b(?:homework|hw|assignment|project|lab|problem\s+set|pset)"
-    r"\s*(?:assignment\s*)?#?\s*\d{1,2}\b",
+    r"\s*(?:assignment\s*)?#?\s*\d{1,2}(?:[ \t]*[-–—][ \t]*\d{1,2})?\b",
     re.IGNORECASE,
 )
+
+# 仅在明确的编号边界处截断，“作业一般……”中的“一”不是编号。
+_TASK_NUMBER = re.compile(
+    rf"{PROJECT_STAGE.pattern}|{_ASSIGNMENT_NUMBERED_RE.pattern}"
+    + r"|作业[ \t]*(?:[一二三四五六七八九十]{1,3}|\d{1,2})(?=$|[\s,，、。:：和与及截须需])",
+    re.I,
+)
+_ADMIN_DEADLINE_RE = events.ADMIN_DEADLINE
+_WORK_OBJECT_RE = re.compile(
+    r"\b(?:assignment|homework|hw|lab|problem set|project|pset|report|paper|slides?|code|zip|"
+    r"submission deadline|files?|deliverables?)\d*\b"
+    r"|作业|论文|报告|代码",
+    re.I,
+)
+_EVALUATION_RE = re.compile(r"\b(?:CTE|teaching evaluation)\b|评教", re.I)
 
 #: 不带编号的作业名（Homework on Probabilistic Reasoning、Lab on sorting）。
 #: 编号不再是硬性要求：教务也会用主题式命名，强制编号会把这类截止整条漏掉。
@@ -447,26 +586,131 @@ _ASSIGNMENT_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: 截止表达；与日期出现在同一行才算作业 deadline。
-_DEADLINE_RE = re.compile(r"\b(?:due|deadline|submit|submission)\b|截止|提交", re.IGNORECASE)
-
-#: 关键词之后最多检查这么多字符，避免把远处的日期牵强算成考试/测验日期。
-_KEYWORD_DATE_WINDOW = 240
-
-#: 公告里的一次性事件（测验 / 考试）过了日期后仍然收录这么多天，更早的视为历史。
-#: 公告页会列出整学期的公告，没有这条限制的话考完的测验会一直堆在 due.md 里。
-_PAST_EVENT_RETENTION_DAYS = 7
-
-#: 关键词出现在这些语境里只是背景说明（考场调整、CET 考试准备等），不是这场考试本身。
-#: 例如：「Due to the university's preparations for the CET-4 and CET-6 exams, our
-#: DDA5002 class on Friday, December 11, will be moved…」不该生成一条考试待办。
-_KIND_META_CONTEXT_RE = re.compile(
-    r"(?:preparations?|prep)\s+for\b|CET-[46]\b|conflict\s+with\b|because\s+of\b",
-    re.IGNORECASE,
+# 独立的论文或报告标题可以充当作业名。仅有通用提交要求时另列候选。
+_PAPER_RE = re.compile(
+    r"\b(?:final|term|midterm|research|course|project|lab|group|individual)\s+"
+    r"(?:project\s+)?(?:paper|essay|report)\b"
+    r"|(?:期末|期中|课程|学期|小组|个人|研究|实验|项目)(?:课程)?(?:论文|报告)",
+    re.I,
 )
-
-#: 只看关键词前这么多个字符，足够覆盖「preparations for the CET-4 and CET-6」这类定语。
-_KIND_CONTEXT_WINDOW = 80
+_ASSIGNMENT_LINK = re.compile(
+    r"(?:\b(?:under|via|to|in) (?:the )?assignment(?: (?:named|called))?|作业入口|作业名为)"
+    r"\s*[:：]?\s*[“\"「]([^”\"」\n]{1,150})[”\"」]",
+    re.I,
+)
+_PROJECT_SCOPE = re.compile(
+    r"\b(?:final|course|group|capstone|term|midterm) project\b(?!\s*(?:#?\d|part\b))", re.I
+)
+_PROJECT_VIDEO = re.compile(
+    r"\b(?:(?:introduct(?:ion|ory)|demo|presentation|project) )?video(?: demo)?\b|(?:项目)?视频",
+    re.I,
+)
+_PROJECT_REPORT = re.compile(_PAPER_RE.pattern + r"|\breport\b|报告", re.I)
+# 并列的不同作业或交付物有各自的日期时，后半句可省略前半句的提交动作。
+_SHARED_TASK = re.compile(
+    rf"\s*and\s+(?:(?:the|your)\s+)?(?:{_TASK_NUMBER.pattern}|{_PROJECT_VIDEO.pattern}|"
+    rf"{_PROJECT_REPORT.pattern})\s+(?:by|on|before)\s+",
+    re.I,
+)
+_VIDEO_NOTE = "公告未给出视频对应的作业入口，请核对视频要求及提交状态"
+_UNNAMED_WORK = re.compile(
+    _WORK_OBJECT_RE.pattern
+    + r"|\b(?:work|essay|document|pdf|veriguide|answers?|hard copy|soft copy)\b"
+    r"|电子版|纸质版|幻灯片|文档|附件|答卷|视频|\bvideo\b",
+    re.I,
+)
+# 区分“参考解答已发布”和“参考示例，提交自己的作业”。
+_REFERENCE_TITLE = re.compile(
+    r"\b(?:examples?|templates?|solutions?|answer key|sample answers?)\b"
+    r"|示例|样例|参考(?:答案|解答)|习题解答|答案发布|上传教程",
+    re.I,
+)
+_REFERENCE_NOTICE = re.compile(
+    r"^(?:the )?(?:sample|reference) (?:answers?|solutions?)\b"
+    r"|\b(?:for example|how to (?:upload|submit)|solutions? (?:to|for)|"
+    r"(?:assignment|homework|hw|lab)\s*\d+ solutions?)\b"
+    r"|^(?:答案发布|习题解答|参考解答|参考答案)|(?:例如|示例|样例)\s*[:：]",
+    re.I,
+)
+_TEACHER_UPLOAD = re.compile(
+    r"\b(?:I|we|instructors?|teachers?|TAs?)\s+(?:(?:will|shall|can|may|plan to)\s+)?"
+    r"(?:upload|(?:post|share|release|publish|send)\b.{0,45}\b(?:link|portal|solutions?|answers?|templates?))\b"
+    r"|\b(?:submission|upload) (?:link|portal|template)\s+(?:(?:that|which)\s+)?(?:(?:is|was|will be|has been)\s+)?"
+    r"(?:posted|shared|released|available|published|uploaded)\b"
+    r"|\bdownload\s+(?:the |a )?(?:submission |upload )?templates?\b|下载(?:提交)?模板"
+    r"|(?:教师|老师|助教|我们).{0,32}(?:上传|发布|提供|发送).{0,12}(?:讲义|课件|资料|答案|解答|链接|入口|模板)"
+    r"|(?:上传|提交)(?:链接|入口).{0,18}(?:发布|提供|发送)",
+    re.I,
+)
+# 申请延期的期限不代表教师已给出新的交付日期。
+_NON_DELIVERY = re.compile(
+    _TEACHER_UPLOAD.pattern
+    + r"|\b(?:requests?(?: for)?|apply for|application for|registration|denied)\s+"
+    r"(?:an? |the )?(?:submission )?deadline extensions?\b"
+    r"|\b(?:submission )?deadline extensions?\s+(?:requests?|applications?)\b",
+    re.I,
+)
+_OWN_SOLUTION = re.compile(
+    r"\b(?:submit|upload|hand in|turn in)\s+(?:your|their)\s+(?:own\s+)?"
+    r"(?:(?:assignment|homework|hw|lab)\s*\d+\s+)?(?:solutions?|answers?)\b"
+    r"|(?:提交|上传)(?:自己|个人)的?(?:答案|解答)",
+    re.I,
+)
+_DATE_CHANGE_RE = re.compile(
+    EXTENSION
+    + "|"
+    + r"\b(?:extended|postponed|moved|changed|revised)\b[^;；。\n]{0,80}?\b(?:to|until)\b"
+    r"|\bnow\s+due\b|(?:延期|延长|推迟|更改|调整|改)[至为到]",
+    re.I,
+)
+_CLOSING_RE = re.compile(
+    EXTENSION
+    + "|"
+    + r"\b(?:closes?|closing|ends?|deadline(?!\s+extensions?\b)|due(?!\s+to\b))\b|截止|关闭",
+    re.I,
+)
+_OPENING_RE = re.compile(r"\b(?:opens?|opening|starts?|begins?)\b|开放|开始", re.I)
+# 只有省略主语、指回前句或明确指截止日期时，后句才能改写前一句的日期。
+_CHANGE_PREFIX_RE = re.compile(
+    r"(?:(?:the\s+)?(?:due date|(?:submission )?deadline)|it|this)?\s*"
+    r"(?:(?:is|was|has been|will be)\s*)?(?:now\s*)?"
+    r"|(?:作业)?(?:提交)?(?:截止(?:时间|日期)?)?(?:现已|现|已|将)?",
+    re.I,
+)
+# “Lecture on Assignment 1” 的主语是讲座，不能因宾语中出现作业名就更改交付日期。
+_CLASS_SUBJECT_RE = re.compile(
+    r"^(?:the )?(?:lecture|tutorial|class|office hours|session)\b|^(?:讲座|课堂|课程|答疑|上课)(?:时间)?",
+    re.I,
+)
+_DELIVERY_SUBJECT_RE = re.compile(
+    _ASSIGNMENT_NUMBERED_RE.pattern
+    + r"|\b(?:report|paper|slides?|code|(?:soft|hard) copy)\b|报告|论文|幻灯片|代码|电子版|纸质版",
+    re.I,
+)
+_UNSCHEDULED_RE = re.compile(
+    r"\s*(?:TBD\b|TBA\b|to be (?:determined|announced)\b|待定|另行通知)", re.I
+)
+_DATE_LIST_RE = re.compile(r"\b(?:or|and)\b|或", re.I)
+_CLOSE_FOLLOW_RE = re.compile(
+    r"(?:(?:the )?submission(?: (?:window|portal|link))? |it )?(?:will )?(?:closes?|ends?)\b"
+    r"|(?:提交)?(?:截止|关闭)|(?:将?于)?[\d年月日号时分秒上下午早中晚凌晨间傍点整半钟一三刻 :：-]{1,42}(?:截止|关闭)",
+    re.I,
+)
+_DEADLINE_HEADING_RE = re.compile(
+    r"(?:\bdeadline(?: extension)?|\bdue(?: date)?|截止(?:日期|时间)?)\s*[:：]?$", re.I
+)
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?:[;；。]|(?<=\.)\s+(?!\d)|[,，](?!\s*\d{4}\b))\s*(?:(?:and|but|while)\s+)?"
+    r"|\s+(?:and|but|while)\s+|$",
+    re.I,
+)
+_TIME_BOUNDARY_RE = re.compile(
+    r"[;；。]|(?<=\.)\s+(?!\d)|\b(?:opens?|starts?|begins?|released|available)\b|开放|开始"
+    r"|[,，]\s*(?:and\s+)?(?:lecture|office hours|class|tutorial|上课|答疑|讲座)"
+    + "|"
+    + RESULT_RELEASE.pattern,
+    re.I,
+)
 
 
 def _month_number(word: str) -> int | None:
@@ -497,16 +741,18 @@ def _make_date(year: int | None, month: int, day: int, reference: date) -> date 
         return None
 
 
-def _find_dates(text: str, reference: date) -> list[tuple[int, date]]:
-    """提取文本里的日期，返回按出现位置排序的 ``(位置, 日期)``；无效日期忽略。"""
-    found: dict[int, date] = {}
+def _find_dated_parts(text: str, reference: date) -> list[tuple[int, date, bool]]:
+    """返回位置、日期及年份是否由参考日推断，供正文和公告共用。"""
+    found: dict[int, tuple[date, bool]] = {}
 
-    def add(pos: int, value: date | None) -> None:
+    def add(pos: int, value: date | None, inferred: bool = False) -> None:
         if value is not None and pos not in found:
-            found[pos] = value
+            found[pos] = value, inferred
 
+    for iso in _ISO_DATE_RE.finditer(text):
+        add(iso.start(), _make_date(int(iso[1]), int(iso[2]), int(iso[3]), reference))
     for match in _DUE_DATE_RE.finditer(text):
-        add(match.start(), parse_due_date(match.group(1)))
+        add(match.start(), _slash_date(match[1]))
     for match in _CN_DATE_RE.finditer(text):
         raw_year = match.group("year")
         add(
@@ -517,6 +763,7 @@ def _find_dates(text: str, reference: date) -> list[tuple[int, date]]:
                 int(match.group("day")),
                 reference,
             ),
+            not raw_year,
         )
     for pattern in (_MONTH_DAY_RE, _DAY_MONTH_RE):
         for match in pattern.finditer(text):
@@ -532,8 +779,14 @@ def _find_dates(text: str, reference: date) -> list[tuple[int, date]]:
                     int(match.group("day")),
                     reference,
                 ),
+                not raw_year,
             )
-    return sorted(found.items())
+    return [(pos, day, inferred) for pos, (day, inferred) in sorted(found.items())]
+
+
+def _find_dates(text: str, reference: date) -> list[tuple[int, date]]:
+    """按出现位置返回有效日期。"""
+    return [(pos, day) for pos, day, _ in _find_dated_parts(text, reference)]
 
 
 def parse_announcement_date(text: str, *, reference: date | None = None) -> date | None:
@@ -544,125 +797,193 @@ def parse_announcement_date(text: str, *, reference: date | None = None) -> date
     return dates[0][1] if dates else None
 
 
-def _pick_future_date(candidates: list[tuple[int, date]], posted: date | None) -> date | None:
-    """取第一个不早于公告发布时间的日期；全部早于发布时间视为历史信息。"""
-    if posted is None:
-        return candidates[0][1] if candidates else None
-    for _, value in candidates:
-        if value >= posted:
-            return value
-    return None
-
-
-def _announcement_kind(text: str) -> tuple[str, re.Pattern[str]] | None:
-    """判断公告属于哪类待办，返回 ``(kind, 关键词正则)``；都不命中返回 None。"""
-    for kind, pattern in _ANNOUNCEMENT_KIND_PATTERNS:
-        if any(_event_matches(pattern, text)):
-            return kind, pattern
-    return None
-
-
-def _event_matches(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
-    """逐个返回像「事件本身」的关键词命中，跳过背景说明里的泛泛提及。"""
-    for match in pattern.finditer(text):
-        context = text[max(0, match.start() - _KIND_CONTEXT_WINDOW) : match.start()]
-        if _KIND_META_CONTEXT_RE.search(context):
+def _event_dates(text: str, reference: date) -> Iterator[tuple[int, int, date]]:
+    """给事件分句提供完整日期边界，避免在 Dec. 27 或年份前的逗号处断句。"""
+    dates = _find_dates(text, reference)
+    for i, (pos, day) in enumerate(dates):
+        if (
+            i + 1 < len(dates)
+            and (overlap := _DAY_MONTH_RE.match(text, pos))
+            and overlap.start("month") == dates[i + 1][0]
+        ):
+            # Quiz 1 December 27 中的 1 是编号。
             continue
-        yield match
+        for pattern in (_ISO_DATE_RE, _DUE_DATE_RE, _CN_DATE_RE, _MONTH_DAY_RE, _DAY_MONTH_RE):
+            if match := pattern.match(text, pos):
+                yield pos, match.end(), day
+                break
 
 
-def _extract_keyword_date(
-    title: str, body: str, posted: date | None, pattern: re.Pattern[str]
-) -> date | None:
-    """从公告里定位关键词附近的日期。
+def _project_references(items: list[DueItem]) -> list[DueItem]:
+    """公告明确写出组合入口时，将同项目同日的报告简称作为补充依据。
 
-    只取关键词**之后** ``_KEYWORD_DATE_WINDOW`` 个字符内的日期：日期必须写在
-    测验 / 考试名称后面，避免把关键词之前的作业截止日期误当成考试日期。
-
-    不按空行截断：常见写法是「标题一行 + 空行 + Date: …」（期中考试公告尤其如此），
-    截断到第一段会把紧跟着的考试日期丢掉——DDA5002 / MDS5020 的期中就是这样漏报的。
+    只在本课程公告内部比对。入口名、项目名和交付物都必须匹配，候选不唯一
+    时保留各行，不把同日的视频或其他项目并入报告。
     """
-    reference = posted or date.today()
-    if any(_event_matches(pattern, title)):
-        chosen = _pick_future_date(_find_dates(title, reference), posted)
-        if chosen:
-            return chosen
-    text = f"{title}\n{body}" if body else title
-    for match in _event_matches(pattern, text):
-        window = text[match.end() : match.end() + _KEYWORD_DATE_WINDOW]
-        chosen = _pick_future_date(_find_dates(window, reference), posted)
-        if chosen:
-            return chosen
-    return None
-
-
-def _announcement_label_from_body(body: str, pattern: re.Pattern[str]) -> str:
-    """标题为空时，用正文里带关键词的那一行兜底做条目标题。"""
-    for line in body.splitlines():
-        if any(_event_matches(pattern, line)):
-            return line.strip()[:120]
-    return ""
+    result = list(items)
+    linked: set[int] = set()
+    for index, item in enumerate(items):
+        if item.kind != "assignment" or not item.due_date:
+            continue
+        scope, sep, name = item.title.partition(" · ")
+        if not sep or not _PROJECT_SCOPE.fullmatch(scope) or not _PAPER_RE.fullmatch(name):
+            continue
+        destination = re.compile(
+            rf"{re.escape(scope)}\s*[-–—:：]\s*{re.escape(name)}(?:\s+(?:and|&)\s+.+)?", re.I
+        )
+        candidates = [
+            n
+            for n, other in enumerate(items)
+            if other.kind == "assignment"
+            and other.due_date == item.due_date
+            and destination.fullmatch(other.title)
+        ]
+        if len(candidates) == 1:
+            n = candidates[0]
+            target = result[n]
+            result[n] = replace(
+                target,
+                evidence=tuple(dict.fromkeys((*target.evidence, *item.evidence))),
+                deadline_evidence=tuple(
+                    dict.fromkeys((*target.deadline_evidence, *item.deadline_evidence))
+                ),
+            )
+            linked.add(index)
+    return [item for i, item in enumerate(result) if i not in linked]
 
 
 def parse_announcement_due_items(
-    entries: list[dict[str, str]], course: Course, *, today: date | None = None
+    entries: list[dict[str, str]],
+    course: Course,
+    *,
+    today: date | None = None,
+    changes: list[EventChange] | None = None,
 ) -> list[DueItem]:
     """把公告里可预期的日期整理成待办条目。
 
     两类来源：
 
-    - **测验 / 考试**：命中关键词后取关键词之后的日期（见 :func:`_extract_keyword_date`）；
-    - **作业 deadline**：逐行找同时含日期与截止表达的行，并要求行内（或上一行、
-      公告标题）能认出作业名：``HW4`` / ``Assignment 2`` 这类带编号写法，或
-      ``Homework on Probabilistic Reasoning`` 这类主题式写法都可以。没有作业语境的
-      日期太容易是别的事情，宁可不收。
+    - **测验 / 考试**：先逐场匹配编号和日期，再分别过滤过期事件；
+    - **作业截止**：识别作业编号、项目阶段、论文或报告名。只有提交动作、
+      交付对象和期限而缺少可靠名称时，保留原文并标为待核对。
 
-    读不出日期、日期早于公告发布时间、或日期已过去超过 ``_PAST_EVENT_RETENTION_DAYS``
-    天的条目一律跳过：避免把「复习资料里提到 quiz」误当成待办；已经考完的测验 / 考试
-    只值得回看，不该继续占着待办位。
+    七天回看限制仅适用于测验和考试，已过期的明确作业日期仍用于核对历史记录。
     """
-    oldest = (today or date.today()) - timedelta(days=_PAST_EVENT_RETENTION_DAYS)
+    day = today or date.today()
+    oldest = day - timedelta(days=PAST_EVENT_RETENTION_DAYS)
+    schedule = events.Schedule()
     items: list[DueItem] = []
-    seen: set[tuple[str, str]] = set()
+    seen: dict[tuple[str, date | None, str], int] = {}
     for entry in entries:
         title = _clean_announcement_text(str(entry.get("title") or "")).replace("\n", " ").strip()
         body = _clean_announcement_text(str(entry.get("body_markdown") or entry.get("body") or ""))
         if not title and not body:
             continue
-        posted = parse_announcement_date(str(entry.get("posted_on") or ""))
+        posting = _find_dated_parts(str(entry.get("posted_on") or ""), day)
+        posted = posting[0][1] if posting else None
 
-        matched = _announcement_kind(f"{title}\n{body}" if body else title)
-        if matched is not None:
-            kind, pattern = matched
-            due_date = _extract_keyword_date(title, body, posted, pattern)
-            if due_date is not None and due_date >= oldest:
-                label = (
-                    title
-                    or _announcement_label_from_body(body, pattern)
-                    or course.code
-                    or course.title
+        if not _EVALUATION_RE.search(title):
+            schedule.read(
+                _announcement_text(title),
+                _announcement_text(body),
+                posted,
+                lambda text, reference=posted or day: _event_dates(text, reference),
+                len(items),
+            )
+
+        # 同一公告里的同名交付物先收齐日期再去重，以免不同日期的同一时刻互相覆盖。
+        assignments: dict[tuple[str, bool], list[DeadlineEvidence]] = {}
+        for label, deadline in _extract_assignment_deadlines(title, body, posted or day):
+            due_date = deadline.day
+            if due_date and deadline.year_inferred:
+                if posting and not posting[0][2]:
+                    deadline = replace(deadline, year_inferred=False)
+                else:
+                    due_date = content_day(course.title, day, due_date)
+                    deadline = replace(deadline, day=due_date)
+            # 相同的 Reminder 标题可能对应不同交付物，不可仅按公告标题合并勾选。
+            name = label or f"未命名提交 · {deadline.text}"
+            assignments.setdefault((name, label is None), []).append(deadline)
+        for (label, uncertain), stamps in assignments.items():
+            days = {stamp.day for stamp in stamps}
+            due_date = stamps[0].day if len(days) == 1 else None
+            for stamp in stamps:
+                _append_announcement_item(
+                    items,
+                    seen,
+                    course,
+                    label,
+                    due_date,
+                    "assignment",
+                    stamp,
+                    title,
+                    uncertain=uncertain,
                 )
-                _append_announcement_item(items, seen, course, label, due_date, kind)
-
-        for due_date, label in _extract_assignment_deadlines(title, body, posted):
-            if due_date >= oldest:
-                _append_announcement_item(items, seen, course, label, due_date, "assignment")
-    return items
+    # 在去重和回看过滤之前先处理改期。较早的场次过期不应影响后面的编号与日期。
+    for position, event in reversed(schedule.resolve(oldest, changes)):
+        items.insert(
+            position,
+            DueItem(
+                course.bb_id,
+                course.code,
+                course.title,
+                event.title,
+                event.day,
+                kind=event.kind,
+                sources=("announcement",),
+            ),
+        )
+    return [resolve_deadline(item) for item in _project_references(items)]
 
 
 def _append_announcement_item(
     items: list[DueItem],
-    seen: set[tuple[str, str]],
+    seen: dict[tuple[str, date | None, str], int],
     course: Course,
     label: str,
-    due_date: date,
+    due_date: date | None,
     kind: str,
+    deadline: DeadlineEvidence | None = None,
+    title: str = "",
+    *,
+    uncertain: bool = False,
 ) -> None:
-    """按「日期 + 标题」去重后新增条目（同一公告里两处提到同一件事只留一条）。"""
-    key = (due_date.isoformat(), label.casefold())
+    """同日同名作业只列一次，但保留不同公告的时间依据，避免漏掉时刻冲突。"""
+    key = (kind, due_date, label.casefold())
+    evidence = (_announcement_text(title)[:240],) if title else ()
+    video = label.endswith(" · 视频提交")
     if key in seen:
+        index = seen[key]
+        item = items[index]
+        if deadline and (video or " · " in label and _PROJECT_SCOPE.match(label)):
+            # 同一项目可能有多条不同交付说明，不按时间去重原文。
+            items[index] = replace(
+                item,
+                evidence=tuple(dict.fromkeys((*item.evidence, *evidence))),
+                deadline_evidence=tuple(dict.fromkeys((*item.deadline_evidence, deadline))),
+            )
+            return
+        # 标题常只有日期，正文才有时刻。同日同名的重复说明优先保留含时刻的原句。
+        by_time = {
+            (stamp.day, stamp.time, stamp.clock_unparsed): stamp for stamp in item.deadline_evidence
+        }
+        if deadline:
+            when = deadline.day, deadline.time, deadline.clock_unparsed
+            prior = by_time.get(when)
+            if not prior or (prior.year_inferred and not deadline.year_inferred):
+                by_time[when] = deadline
+            if any(day == deadline.day and clock for day, clock, _ in by_time):
+                by_time.pop((deadline.day, "", False), None)
+        items[index] = replace(
+            item,
+            evidence=tuple(dict.fromkeys((*item.evidence, *evidence))),
+            deadline_evidence=tuple(by_time.values()),
+        )
         return
-    seen.add(key)
+    seen[key] = len(items)
+    reasons = ("公告未明确作业名称，请核对交付要求",) if uncertain else ()
+    if video:
+        reasons = (_VIDEO_NOTE,)
     items.append(
         DueItem(
             course_id=course.bb_id,
@@ -671,6 +992,10 @@ def _append_announcement_item(
             title=label,
             due_date=due_date,
             kind=kind,
+            sources=("announcement",),
+            evidence=evidence,
+            deadline_evidence=(deadline,) if deadline else (),
+            review_reasons=reasons,
         )
     )
 
@@ -682,47 +1007,541 @@ def _clean_assignment_label(text: str) -> str:
     return label.strip(" -—:：*。.,;")
 
 
-def _assignment_label(line: str, previous: str, title: str) -> str | None:
-    """从截止行、上一行或公告标题里取出作业名；都认不出时返回 None。
+def _numbered_tasks(text: str) -> list[str]:
+    """仅紧邻的并列编号共享日期。提交动作前的背景示例和动作后的参考材料不参与。"""
+    matches = list(_TASK_NUMBER.finditer(text))
+    if not matches:
+        return []
+    if action := SUBMIT.search(text):
+        after = [m for m in matches if m.start() >= action.end()]
+        if after:
+            matches = after
+    names = [matches[0][0]]
+    for left, right in pairwise(matches):
+        if not events.EVENT_JOIN.fullmatch(text[left.end() : right.start()]):
+            break
+        names.append(right[0])
+    return [project_stage(name, full=True) or _clean_assignment_label(name) for name in names]
 
-    先找带编号的写法（``HW4``、``Assignment 2``），再接受不带编号的主题式写法
-    （``Homework on Probabilistic Reasoning``）。上一行的兜底对应「小节标题 + 单独一行
-    Deadline」的写法，例如 ``2. Coding Assignment 2 Release`` 下面才是
-    ``- Deadline: 23:59, November 2, 2026``；主题式名字优先取公告标题，避免把
-    ``Homework on X is assigned.`` 整句当成任务名。
-    """
-    for source in (line, previous, title):
-        match = _ASSIGNMENT_NUMBERED_RE.search(source)
-        if match:
-            return _clean_assignment_label(match.group(0))
+
+def _project_labels(scope: str, request: str) -> list[str]:
+    """区分独立提交的报告与视频。打包提交时，压缩包内文件不单独建项。"""
+    # “看完视频后交报告”只交报告，反过来亦然。被动句和中文把字句的交付物可在动作前。
+    action = SUBMIT.search(request)
+    separate = bool(
+        re.search(r"\bseparately\b|另行|单独", request, re.I)
+        or (action and SUBMIT.search(request, action.end()))
+    )
+    if action:
+        after = request[action.end() :]
+        if _PROJECT_VIDEO.search(after) or _PROJECT_REPORT.search(after):
+            request = after
+    video = _PROJECT_VIDEO.search(request)
+    paper = _PROJECT_REPORT.search(request)
+    # 单份视频可要求以压缩包格式提交，整包交付则保持项目入口。
+    if (
+        not separate
+        and re.search(r"\b(?:zip|archive)\b|压缩包", request, re.I)
+        and (
+            (video and paper)
+            or not re.search(r"\bas (?:a |an )?(?:zip|archive)\b|打包成", request, re.I)
+        )
+    ):
+        return []
+    if video and paper:
+        first, second = sorted((video, paper), key=lambda m: m.start())
+        middle = request[first.end() : second.start()]
+        if not separate and not re.fullmatch(
+            r"[\s,，、]*(?:and|&|和|与|及)\s*(?:(?:the|your)\s+)?", middle, re.I
+        ):
+            return [f"{scope} · 视频提交" if first is video else f"{scope} · {paper[0]}"]
+    labels = []
+    if video:
+        labels.append(f"{scope} · 视频提交")
+    if paper:
+        labels.append(f"{scope} · {paper[0]}")
+    return labels
+
+
+def _assignment_labels(line: str, previous: str, title: str) -> list[str]:
+    """同句的明确入口或编号优先。仅在本句缺少名称时才向前寻找小节或公告标题。"""
+    if links := _ASSIGNMENT_LINK.findall(line):
+        return [name.strip() for name in links]
+
+    # 截止时间后的扣分说明可能再提到报告等名称，不能用它取代前一行的提交入口。
+    lead = re.split(r"(?<=\.)\s+(?!\d)|[。；;]", line, maxsplit=1)[0]
+    if _CLOSING_RE.search(lead):
+        line = lead
+
+    # “请提交视频”与“截止时间”可分行，但不可复用前一条已带日期的入口。
+    request = line
+    if not (
+        SUBMIT.search(line)
+        or _TASK_NUMBER.search(line)
+        or _PROJECT_VIDEO.search(line)
+        or _PROJECT_REPORT.search(line)
+    ):
+        if links := _ASSIGNMENT_LINK.findall(previous):
+            return [name.strip() for name in links]
+        request = previous
+    elif _ASSIGNMENT_LINK.search(previous):
+        previous = ""
+
+    for source in dict.fromkeys((line, previous, title)):
+        if not source or _ADMIN_DEADLINE_RE.search(source):
+            continue
+        if names := _numbered_tasks(source):
+            result = []
+            for name in names:
+                parts = _project_labels(name, request) if "project" in name.casefold() else []
+                result.extend(parts or [name])
+            return result
+        if (
+            source == title
+            and (scope := _PROJECT_SCOPE.search(title))
+            and (not _PAPER_RE.search(title) or _PROJECT_VIDEO.search(request))
+            and (labels := _project_labels(scope[0], request))
+        ):
+            return labels
 
     for source in (title, line, previous):
-        match = _ASSIGNMENT_TOPIC_RE.search(source)
-        if match:
-            label = _clean_assignment_label(match.group(0))
-            if label:
-                return label
+        if _ADMIN_DEADLINE_RE.search(source):
+            continue
+        if (match := _ASSIGNMENT_TOPIC_RE.search(source)) and (
+            label := _clean_assignment_label(match.group(0))
+        ):
+            return [label]
+        if match := _PAPER_RE.search(source):
+            return [match[0]]
+        if match := re.fullmatch(
+            r"(论文|报告|paper|essay|report)(?:提交(?:通知|要求)?| submission)?", source, re.I
+        ):
+            return [match[1]]
+    return []
+
+
+def _announcement_text(text: str) -> str:
+    """公告证据只保留可读文本，不传递链接里的临时参数。"""
+    plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text).replace("**", "")
+    plain = re.sub(r"(?:https?://|/webapps/|/bbcswebdav/)\S+", "", plain, flags=re.I)
+    return plain.strip()
+
+
+def _isolate_clauses(line: str, marker: re.Pattern[str], boundary: str) -> Iterator[str]:
+    """只在命中标记的分句两侧切开，保留相邻的作业片段及其原始标点。"""
+    if not marker.search(line):
+        yield line
+        return
+    # before 和 after 指向上一个分隔符的两端，start 指向尚未输出的原文开头。
+    start = before = after = 0
+    for sep in re.finditer(boundary + r"|$", line, re.I):
+        fragment = line[after : sep.start()]
+        if marker.search(fragment):
+            if clause := line[start:before].strip():
+                yield clause
+            yield fragment.strip()
+            start = sep.end()
+        before, after = sep.span()
+    if clause := line[start:].strip():
+        yield clause
+
+
+# 学生经已发布的入口提交时，发布说明只是修饰语。它本身的日期不能成为交付时间。
+_CHANNEL_NOTE = re.compile(
+    r"\b(?:via|using|through|at|to)\s+(?:the\s+)?(?:submission|upload) (?:link|portal)\s+"
+    r"(?:(?:that|which)\s+(?:is|was|has been)\s+)?(?:posted|shared|released|published|uploaded|available)\b"
+    r".*?(?=\b(?:by|before|until|due|deadline|no later than)\b|[;；。]|(?<=\.)\s+(?!\d)|$)"
+    r"|(?:通过|使用)(?:(?:老师|教师|助教|我们)(?:已)?(?:发布|提供|发送)的(?:提交|上传)(?:链接|入口)"
+    r"|(?:已)?(?:发布|提供)的(?:提交|上传)(?:链接|入口))",
+    re.I,
+)
+
+
+def _without_channel(text: str) -> str:
+    """留下原文位置，便于后续从原句提取依据。"""
+    if not _TEACHER_UPLOAD.search(text) or not is_student_request(text):
+        return text
+    return _CHANNEL_NOTE.sub(lambda m: " " * len(m[0]), text)
+
+
+def _excluded_notice(text: str) -> bool:
+    """排除免交、说明示例和教学资料发布。学生提交自己的答案仍是有效动作。"""
+    if NEGATED.search(text) or EXAMPLE.search(text) or _NON_DELIVERY.search(_without_channel(text)):
+        return True
+    # “submit your solutions to ...” 中答案是交付物。反过来的“答案：请提交”可能是原题引用。
+    reference = _REFERENCE_NOTICE.search(text)
+    if not reference:
+        return False
+    own = _OWN_SOLUTION.search(text)
+    return not (own and own.start() < reference.start() < own.end())
+
+
+def _deadline_clauses(line: str) -> Iterator[str]:
+    """有多种要求时隔离各自的日期。其余通知保留原文，包括截止时间后的扣分说明。"""
+    if not (
+        _ADMIN_DEADLINE_RE.search(line) or _REFERENCE_NOTICE.search(line) or _excluded_notice(line)
+    ):
+        yield line
+        return
+    # 保留 Dec. 27, 2026, at 23:59 等日期，单独处理夹在作业要求间的事务通知。
+    boundary = r"，|,(?!\s*(?:\d|at\b|on\b))|\s+(?:and|but|while)\s+"
+    for sentence in re.split(r"[;；。]|(?<=\.)(?<!e\.g\.)\s+(?!\d)", line):
+        for clause in _isolate_clauses(sentence, _ADMIN_DEADLINE_RE, boundary):
+            # 教师发资料与学生提交可能用 and 连接，示例中的操作不能单独变成任务。
+            if EXAMPLE.search(clause):
+                yield clause
+                continue
+            for part in _isolate_clauses(clause, _NON_DELIVERY, boundary):
+                pieces = [part]
+                if _REFERENCE_NOTICE.search(part):
+                    # 只在新的明确作业主语前切分，避免把答案中的操作示例变成新作业。
+                    pieces = re.split(
+                        r"\s+(?:and|but|while)\s+(?=(?:assignment|hw|homework|lab|project)\s*#?\d)",
+                        part,
+                        flags=re.I,
+                    )
+                for piece in pieces:
+                    yield from _isolate_clauses(piece, NEGATED, CLAUSE_BREAK)
+
+
+def _deadline_fragments(
+    line: str, reference: date, *, split_tasks: bool = False
+) -> Iterator[tuple[str, str]]:
+    """只在另一份日期或改期说明前断开，避免拆散英文月日、年份和同日多个时刻。"""
+    start = 0
+    separator = " "
+    for sep, following in pairwise(_CLAUSE_BOUNDARY_RE.finditer(line)):
+        next_part = line[sep.end() : following.start()]
+        shared = split_tasks and _SHARED_TASK.match(line, sep.start())
+        # “submit the report by … and the slides by …” 的后半句共用提交动作。
+        if (
+            not shared
+            and re.search(r"\band\b", sep[0], re.I)
+            and _DELIVERY_SUBJECT_RE.search(next_part)
+            and re.search(r"\b(?:by|before)\b", next_part, re.I)
+            and not ACTION.search(next_part)
+        ):
+            continue
+        # 关闭语句可能仅有时刻，或把日期放在星期后的逗号之后。
+        # 迟交扣分条款也会提及 deadline，单凭这个词不能截断原文。
+        previous = line[start : sep.start()]
+        if not (
+            _DATE_CHANGE_RE.search(next_part)
+            or _find_dated_parts(next_part, reference)
+            or (
+                _CLOSING_RE.search(next_part)
+                and (_OPENING_RE.search(previous) or extract_times(next_part))
+            )
+        ):
+            continue
+        if not _find_dated_parts(previous, reference):
+            continue
+        yield separator, previous.strip()
+        # 保留连词作为可核对的原文，后句只承接动作，不承接日期、时刻或作业入口。
+        separator = " " if shared else sep[0]
+        start = sep.start() if shared else sep.end()
+    yield separator, line[start:].strip()
+
+
+# 只续接整行的时刻，防止把 “At 8 PM we meet ...” 或成绩发布时间归给上一行。
+_CLOCK_LINE = re.compile(
+    r"(?:at\s+)?(?:[0-9:：. \t]+(?:[ap]\.?\s*m\.?|noon)?|noon|midday|midnight|"
+    r"[零〇一二两三四五六七八九十\d上下午早晨晚间傍凌正中午夜点时刻钟整半分秒 :：]+)"
+    r"(?:\s*[(（]?(?:UTC|GMT|HKT|CST|Hong Kong time|北京时间)(?:[+-]\d{1,2}(?::\d\d)?)?[)）]?)?[。.，,]?",
+    re.I,
+)
+
+
+def _continues_deadline(previous: str, text: str, reference: date) -> bool:
+    """带有明确主语的改期说明只能接在同一交付物之后，不能借用上一句的作业名。"""
+    if (
+        _CLOCK_LINE.fullmatch(text)
+        and (extract_times(text) or has_unparsed_clock(text))
+        and not previous.endswith(("。", ".", ";", "；"))
+        and (dates := _find_dates(previous, reference))
+        and not _TIME_BOUNDARY_RE.search(previous, dates[-1][0])
+        and not extract_times(previous[dates[-1][0] :])
+        and not has_unparsed_clock(previous[dates[-1][0] :])
+    ):
+        return True
+    if _OPENING_RE.search(previous) and _CLOSE_FOLLOW_RE.match(text):
+        return True
+    if change := _DATE_CHANGE_RE.search(text):
+        prefix = text[: change.start()].strip()
+        if _CLASS_SUBJECT_RE.match(prefix):
+            return False
+        if _CHANGE_PREFIX_RE.fullmatch(prefix):
+            return True
+        subjects = _DELIVERY_SUBJECT_RE.findall(prefix.casefold())
+        return bool(subjects) and subjects == _DELIVERY_SUBJECT_RE.findall(previous.casefold())
+    return bool(_DEADLINE_HEADING_RE.search(previous) and _find_dated_parts(text, reference))
+
+
+def _deadline_groups(
+    lines: list[str], reference: date, *, split_tasks: bool = False
+) -> Iterator[str]:
+    """公告和正文共用。只有明确承接的关闭或改期说明才和上一句一起解析。"""
+    previous = ""
+    for line in lines:
+        for separator, text in _deadline_fragments(line, reference, split_tasks=split_tasks):
+            if not text:
+                continue
+            if (
+                previous
+                and ACTION.search(previous)
+                and not _ADMIN_DEADLINE_RE.search(previous)
+                and _continues_deadline(previous, text, reference)
+            ):
+                previous += separator + text
+                continue
+            if previous:
+                yield previous
+            previous = text
+    if previous:
+        yield previous
+
+
+# 项目截止清单的表头提供交付语境。只接受“交付物 — [星期] 日期”的紧邻结构，
+# 不从资料发布日或后一句关于入口的通知推测截止日期。
+_LIST_HEADING = re.compile(r"\b(?:submission )?deadlines?\b|提交截止", re.I)
+_LIST_ITEM = re.compile(
+    rf"^(?:[-*•]\s*)?(?:{_PAPER_RE.pattern}|{_PROJECT_VIDEO.pattern})\s*[-–—:：]\s*"
+    r"(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?",
+    re.I,
+)
+
+
+def _deadline_stamps(
+    text: str,
+    reference: date,
+    *,
+    source: str = "announcement",
+    source_url: str = "",
+    deadline_list: bool = False,
+    shared: bool = False,
+) -> Iterator[DeadlineEvidence]:
+    """改期取新日期，开放与关闭并列时取关闭日期。时刻只从对应分句读取。"""
+    original = text
+    text = _without_channel(text)
+    request = ACTION.search(text)
+    if shared and not request:
+        request = _SHARED_TASK.match(text)
+    if deadline_list and not request and (listed := _LIST_ITEM.match(text)):
+        parts = _find_dated_parts(text, reference)
+        if parts and parts[0][0] == listed.end():
+            request = listed
+    changes = list(_DATE_CHANGE_RE.finditer(text))
+    change = changes[-1] if changes else None
+    if not request:
+        if not change:
+            return
+        subject = text[: change.start()].strip()
+        if _CLASS_SUBJECT_RE.match(subject) or not (
+            _CHANGE_PREFIX_RE.fullmatch(subject) or _WORK_OBJECT_RE.search(subject)
+        ):
+            return
+    opening = _OPENING_RE.search(text)
+    marker = _CLOSING_RE.search(text, opening.end() if opening else 0)
+    if not marker and opening:
+        # 仅有开放日期不能生成截止日。
+        marker = _CLOSING_RE.search(text) or re.search(r"\b(?:by|before|until)\b", text, re.I)
+        if not marker:
+            return
+    marker = change or marker or request
+    assert marker
+    dates = _find_dated_parts(text, reference)
+    # 原句中尚有旧日期和时刻时也必须明确作废。
+    if change and (
+        _UNSCHEDULED_RE.match(text[change.end() :])
+        or (
+            not any(pos >= change.end() for pos, _, _ in dates)
+            and not extract_times(text[change.end() :])
+        )
+    ):
+        yield DeadlineEvidence(
+            source, None, original[max(0, change.start() - 120) :][:320], url=source_url
+        )
+        return
+    if not dates:
+        return
+    # 英文通常先写截止词，中文也可能「于 12 月 27 日 23:59 前提交」。
+    index = next((i for i, (pos, _, _) in enumerate(dates) if pos >= marker.end()), -1)
+    if index == -1:
+        index = len(dates) - 1
+        if not (change or opening) and _DATE_LIST_RE.search(text, dates[0][0], dates[-1][0]):
+            # “于 27 日或 28 日前提交”的动词在两个备选日期之后。
+            index = 0
+        if change or (not index and opening and opening.start() < marker.start()):
+            # 共用同一天，开放时刻和改期前的时刻都不属于新的截止时间。
+            start = marker.end()
+            if not change and opening and marker[0] in ("截止", "关闭"):
+                # “上午8点开放提交，晚上8点截止”里时刻在截止词前，限于最后一个分句。
+                tail = text[opening.end() : marker.start()]
+                if part := re.search(r"[,，。；;]\s*([^,，。；;]+)$", tail):
+                    start = opening.end() + part.start(1)
+        else:
+            start = dates[index][0] if index else 0
+    else:
+        start = marker.end()
+    for i in range(index, len(dates)):
+        pos, due, inferred = dates[i]
+        end = dates[i + 1][0] if i + 1 < len(dates) else len(text)
+        if stop := _TIME_BOUNDARY_RE.search(text, max(start, pos), end):
+            end = stop.start()
+        # 摘录保留改期前后的完整上下文，不能再用整段摘录反推时刻。
+        excerpt = original[max(0, pos - 220) :][:320]
+        segment = text[start:end]
+        uncertain = has_unparsed_clock(segment)
+        for clock in extract_times(segment) or ("",):
+            yield DeadlineEvidence(
+                source,
+                due,
+                excerpt,
+                clock,
+                source_url,
+                year_inferred=inferred,
+                clock_unparsed=uncertain,
+            )
+        if stop or not _DATE_LIST_RE.search(text, pos, end):
+            break
+        start = end
+
+
+def _notice_context(title: str) -> str | None:
+    """资料标题不能把题面原有期限变为待办，也不能挡住另一份作业的发布。"""
+    ref = _REFERENCE_TITLE.search(title)
+    if not ref or (is_student_request(title) and _OWN_SOLUTION.search(title)):
+        return title
+    # 保留明确的交付小节。不要让第一份已发布答案的作业给下一份作业命名。
+    if section := re.search(r"(?:\band\b|[&、，]|以及|及|与)\s*(.+)$", title[ref.end() :], re.I):
+        subject = section[1]
+        if _ASSIGNMENT_NUMBERED_RE.search(subject) or re.search(
+            r"\bsubmission\b|提交(?:要求|方式|时间|说明)", subject, re.I
+        ):
+            return subject if _ASSIGNMENT_NUMBERED_RE.search(subject) else title
+    if re.search(r"\bsubmission template\b|提交模板", title, re.I):
+        return title
     return None
 
 
+def _notice_clauses(title: str, lines: list[str], reference: date) -> list[str]:
+    """免交和示例不提供日期。仅豁免特定副本时，保留前一句独立的必交要求。"""
+    parts: list[str] = []
+    waiver = ""
+    for line in [title, *lines]:
+        # 带引号的入口只约束本句。后一句若单写截止时间，仍可从上一句取回名称。
+        sentences = (
+            re.split(r"(?<=\.)\s+(?!\d)|(?<=[。；;])\s*", line)
+            if _ASSIGNMENT_LINK.search(line)
+            else [line]
+        )
+        for part in (part for sentence in sentences for part in _deadline_clauses(sentence)):
+            if not _excluded_notice(part):
+                if waiver and independent_requirement(part, waiver):
+                    # 允许“免交纸质版。PDF due ...”，不允许将同一份免交件重新激活。
+                    parts.pop()
+                elif (
+                    waiver
+                    and SUBMIT.search(waiver)
+                    and _CLOSING_RE.search(part)
+                    and not is_student_request(part)
+                    and not re.match(r"(?:is|are|will be)\s+(?:now\s+)?due\b", part, re.I)
+                ):
+                    # 即使复述完整标题，也不能靠同一免交件的日期重新生成待办。
+                    waiver = ""
+                    continue
+                waiver = ""
+                parts.append(part)
+                continue
+            waiver = part if NEGATED.search(part) else ""
+            if (
+                parts
+                and waiver
+                and different_copy(parts[-1], part)
+                and is_student_request(parts[-1])
+                and not _find_dates(parts[-1], reference)
+                and not _ASSIGNMENT_NUMBERED_RE.search(part)
+            ):
+                waiver = ""
+                continue
+            parts.append("。")
+    return parts
+
+
 def _extract_assignment_deadlines(
-    title: str, body: str, posted: date | None
-) -> list[tuple[date, str]]:
-    """逐行找出「日期 + 截止表达 + 可识别作业名」的作业 deadline。"""
-    reference = posted or date.today()
-    found: list[tuple[date, str]] = []
+    title: str, body: str, reference: date
+) -> Iterator[tuple[str | None, DeadlineEvidence]]:
+    """从正文或标题中抽取明确的作业截止时间和依据。"""
     previous = ""
-    for line in body.splitlines():
-        text = line.strip()
-        if not text:
+    original = _announcement_text(title)
+    heading = _notice_context(original)
+    # 资料公告中可以另行发布新编号作业。即使存在新编号，也不复活原题引用的旧日期。
+    source = _ASSIGNMENT_NUMBERED_RE.search(original) if heading != original else None
+    if heading is None and not source:
+        return
+    title = heading or ""
+    # 同一公告可逐句发布多份作业或交付要求，保留日期缩写。
+    lines = re.split(
+        r"\n+|(?<=[.;])\s+(?=(?:homework|hw|assignment|(?:final )?project|lab)\s*(?:#?\d|part\b))",
+        _announcement_text(body),
+        flags=re.I,
+    )
+    deadline_list = bool(_LIST_HEADING.search(title))
+    excerpts: dict[str, str] = {}
+    if deadline_list:
+        for line in lines:
+            if not _LIST_ITEM.match(line):
+                continue
+            # 无日期的后续入口说明仍留在原文中，但不得参与时间解析。
+            parts = list(_deadline_clauses(line))
+            if (
+                len(parts) == 2
+                and _TEACHER_UPLOAD.search(parts[1])
+                and not (_find_dates(parts[1], reference) or extract_times(parts[1]))
+            ):
+                excerpts[parts[0]] = line.strip()[:320]
+    clauses = _notice_clauses(title, lines, reference)
+    for text in _deadline_groups(clauses, reference, split_tasks=True):
+        context, previous = previous, text
+        if _ADMIN_DEADLINE_RE.search(text) or text == "。":
             continue
-        if _DEADLINE_RE.search(text):
-            dates = _find_dates(text, reference)
-            label = _assignment_label(text, previous, title)
-            if dates and label:
-                found.append((dates[0][1], label))
-        previous = text
-    return found
+        if source:
+            task = _ASSIGNMENT_NUMBERED_RE.search(text) or _ASSIGNMENT_NUMBERED_RE.search(context)
+            if (not task and not title) or (task and task[0].casefold() == source[0].casefold()):
+                continue
+        if _ADMIN_DEADLINE_RE.search(context) and not _WORK_OBJECT_RE.search(text):
+            continue
+        if context == "。" and not (
+            SUBMIT.search(text)
+            or _ASSIGNMENT_NUMBERED_RE.search(text)
+            or _PAPER_RE.search(text)
+            or re.match(r"(?:is|are|will be)\s+(?:now\s+)?due\b", text, re.I)
+        ):
+            continue
+        shared = bool(
+            _SHARED_TASK.match(text) and ACTION.search(context) and _find_dates(context, reference)
+        )
+        for stamp in _deadline_stamps(text, reference, deadline_list=deadline_list, shared=shared):
+            if text in excerpts:
+                stamp = replace(stamp, text=excerpts[text])
+            section = "" if _find_dates(context, reference) else context
+            if labels := _assignment_labels(text, section, title):
+                for label in labels:
+                    yield label, stamp
+                continue
+            # “请上传代码”和“截止时间”可以分两行写。没有明确名称时，
+            # 须有交付动作和对象，不能仅凭 Reminder 和一行日期产生待办。
+            request = text
+            if (
+                not SUBMIT.search(text)
+                and _CLOSING_RE.search(text)
+                and not _find_dates(context, reference)
+            ):
+                request = f"{context} {text}".strip()
+            if SUBMIT.search(request) and _UNNAMED_WORK.search(request):
+                if request != text:
+                    stamp = replace(stamp, text=f"{context[:100]} {stamp.text}")
+                yield None, stamp
 
 
 def _clean_announcement_text(value: str) -> str:
@@ -761,14 +1580,82 @@ _ANNOUNCEMENT_URL = (
 _ANNOUNCEMENT_COURSE_CODE_RE = re.compile(r"[A-Z]{3,4}\d{4}[A-Z]?")
 
 
+class _PendingAnnouncements(TypedDict):
+    entries: list[dict[str, str]]
+    expected: int
+
+
+# 重绘时只跟踪交付线索的类型，不记录具体日期、时刻或句子。允许正常补全、改写与改期。
+_DELIVERY_SIGNALS = {
+    "printed": re.compile(r"\b(?:hard|printed|paper) cop(?:y|ies)\b|纸质版|纸本", re.I),
+    "digital": re.compile(r"\b(?:soft|digital|electronic) cop(?:y|ies)\b|电子版", re.I),
+    "format": re.compile(r"\b(?:pdf|docx?|latex|zip)\b|\d+\s*(?:字|页|words?|pages?)", re.I),
+    "report": _PROJECT_REPORT,
+    "video": _PROJECT_VIDEO,
+    "code": re.compile(r"\bsource code\b|源代码|源码", re.I),
+}
+
+
+def body_evidence(text: str) -> tuple[str, ...]:
+    """保留同一条目正文中曾出现的交付、日期和钟点，避免非空残页通过检查。"""
+    signals: list[str] = []
+    if ACTION.search(text) or _DATE_CHANGE_RE.search(text):
+        signals.append("action")
+        signals.extend(key for key, pattern in _DELIVERY_SIGNALS.items() if pattern.search(text))
+    if any(char.isdigit() for char in text):
+        signals.extend("date" for _ in {day for _, day in _find_dates(text, date.today())})
+    signals.extend("clock" for _ in extract_times(text))
+    return tuple(signals)
+
+
+def announcement_keys(
+    entries: list[dict[str, str]], *, evidence_for: Callable[[str], tuple[str, ...]] | None = None
+) -> Iterator[tuple[str, ...]]:
+    """同名公告可重复。允许正文稍后出现或改期，已加载的正文不能再变空。"""
+    for entry in entries:
+        yield ("row",)
+        target = _announcement_target_key(_posted_to(entry))
+        if not target:
+            continue
+        title = " ".join((entry.get("title") or "").split())
+        posted = " ".join((entry.get("posted_on") or "").split())
+        body = (entry.get("body_markdown") or entry.get("body") or "").strip()
+        identities: list[tuple[str, ...]] = [(target,)]
+        if title:
+            identities.append((target, title))
+        if posted:
+            identities.append((target, "posted", posted))
+            if title:
+                identities.append((target, "title", title, posted))
+        # 只有同一次页面读取和局部重试共用这些线索。独立复查允许明确改期或取消。
+        evidence = evidence_for(body) if evidence_for and body else ()
+        for key in identities:
+            yield ("notice", *key)
+            if body:
+                yield ("body", *key)
+                for signal in evidence:
+                    yield ("evidence", signal, *key)
+
+
 def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
     """抓取「我的公告」全局页的结构化条目（不落盘；失败抛异常，由调用方处理）。"""
-    page.goto(_ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=20000)
-    _wait_for_content(page, "#announcementList > li", 1000)
+    resp = page.goto(_ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=20000)
+    _check_module_location(page)
+    if resp and resp.status >= 400:
+        raise http_error(resp.status)
+    settled = _wait_for_content(page, "#announcementList > li", 1000, settle_ms=0)
     # 经典版公告页的 li 本身没有 announcement class；唯一可靠的容器是列表本身。
-    entries: list[dict[str, str]] = page.eval_on_selector_all(
-        "#announcementList > li",
-        """els => {
+    script = """els => {
+                const root = document.querySelector('#announcementList, #announcementForm');
+                if (!root) return null;
+                const rows = els.filter(li => !li.matches('.noItems'));
+                const pending = root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]') ||
+                    !!rows.length === !!root.querySelector('.noItems') ||
+                    rows.some((li, i) =>
+                        !li.querySelector('h3') || !li.querySelector('.details .vtbegenerated') ||
+                        (li.hasAttribute('aria-setsize') && Number(li.getAttribute('aria-setsize')) !== rows.length) ||
+                        (li.hasAttribute('aria-posinset') && Number(li.getAttribute('aria-posinset')) !== i + 1)
+                    );
                 const toMarkdown = root => {
                     const render = node => {
                         if (!node) return '';
@@ -814,7 +1701,7 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
                         .replace(/\\n{3,}/g, '\\n\\n')
                         .trim();
                 };
-                return els.map(li => {
+                const entries = rows.map(li => {
                     const details = li.querySelector('.details');
                     const body = details?.querySelector('.vtbegenerated');
                     const info = li.querySelector('.announcementInfo');
@@ -834,9 +1721,54 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
                         posted_to: postedTo,
                     };
                 });
-            }""",
-    )
-    return entries
+                if (!pending) return entries;
+                // 加载占位、空态和模板行不能当作已见公告。
+                let expected = 0;
+                const known = entries.filter((entry, i) => {
+                    if (!entry.posted_to || !(entry.title || entry.body_markdown)) return false;
+                    expected = Math.max(expected, Number(rows[i].getAttribute('aria-setsize')) || 0,
+                        Number(rows[i].getAttribute('aria-posinset')) || 0);
+                    return true;
+                });
+                return {entries: known, expected};
+            }"""
+    tracker = read_coverage()
+    problem = ""
+
+    @lru_cache(maxsize=256)
+    def evidence_for(body: str) -> tuple[str, ...]:
+        return body_evidence(_announcement_text(body))
+
+    def read() -> list[dict[str, str]] | None:
+        nonlocal problem
+        entries: list[dict[str, str]] | _PendingAnnouncements | None = page.eval_on_selector_all(
+            "#announcementList > li", script
+        )
+        _check_module_location(page)
+        if isinstance(entries, dict):
+            keys = Counter(announcement_keys(entries["entries"], evidence_for=evidence_for))
+            keys[("row",)] = max(keys[("row",)], entries["expected"])
+            tracker.covers(keys)
+            entries = None
+        if entries is None:
+            problem = "公告模块未就绪，无法确认公告列表是否完整"
+            return None
+        if not tracker.covers(announcement_keys(entries, evidence_for=evidence_for)):
+            problem = "刷新时部分公告或正文消失"
+            return None
+        if any(not e["title"] and not e["body_markdown"] for e in entries):
+            problem = "公告行缺少标题和正文"
+            return None
+        if any(not _posted_to(e) for e in entries):
+            problem = "公告缺少投递目标，无法核对所属课程"
+            return None
+        problem = ""
+        return entries
+
+    try:
+        return stable_view(page, read, settled)
+    except TransientReadError as exc:
+        raise TransientReadError(problem or "公告内容持续变化，无法确认读取完整") from exc
 
 
 def _posted_to(entry: dict[str, str]) -> str:
@@ -858,19 +1790,22 @@ def _announcement_target_key(text: str) -> str:
 
 def _posted_course_codes(posted_to: str) -> set[str]:
     """提取 ``Posted to:`` 冒号前缀里的课程代码（兼容交叉列出的多个代码）。"""
-    prefix = posted_to.split(":", 1)[0]
-    return {match.group(0).upper() for match in _ANNOUNCEMENT_COURSE_CODE_RE.finditer(prefix)}
+    prefix = posted_to.split(":", 1)[0].upper()
+    return {match.group(0) for match in _ANNOUNCEMENT_COURSE_CODE_RE.finditer(prefix)}
 
 
 def group_announcement_entries(
-    entries: list[dict[str, str]], courses: list[Course]
+    entries: list[dict[str, str]],
+    courses: list[Course],
+    *,
+    ambiguous: dict[str, list[str]] | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """把全局公告按 ``Posted to:`` 分发到课程，返回 ``{course.bb_id: entries}``。
 
     优先按规范化后的课程标题精确匹配；交叉列出课程在「我的课程」与公告页的标题
     不同（如只显示 MDS5122，而公告写 ``AIR5011/MDS5122:...``），再按 ``Posted to:``
-    前缀里的课程代码兜底。只有唯一命中才分发：机构公告、未选课程和歧义命中都忽略，
-    避免把公告写错课程。
+    前缀里的课程代码兜底。只有唯一命中才分发。多门已选课同时命中时，按课程 ID
+    将待核对的公告标题追加到 ``ambiguous``。机构公告和未选课程不影响扫描完整性。
     """
     groups: dict[str, list[dict[str, str]]] = {course.bb_id: [] for course in courses}
     by_title: dict[str, list[Course]] = {}
@@ -889,6 +1824,12 @@ def group_announcement_entries(
             matches = [course for course in courses if course.code and course.code.upper() in codes]
         if len(matches) == 1:
             groups[matches[0].bb_id].append(entry)
+        elif matches and ambiguous is not None:
+            # 诊断只保留单行标题，避免把临时链接、正文或发布人写入日志和 JSON。
+            plain = _announcement_text(entry.get("title") or "")
+            title = " ".join(re.sub(r"(?:\w*://|//|www\.)\S+", "", plain, flags=re.I).split())
+            for course in matches:
+                ambiguous.setdefault(course.bb_id, []).append(title[:120] or "(无标题)")
     return groups
 
 
@@ -905,9 +1846,11 @@ def write_announcements(
         return count
     try:
         course_dir.mkdir(parents=True, exist_ok=True)
-        (course_dir / "announcements.md").write_text(
-            build_announcements_markdown(course.title, entries), encoding="utf-8"
-        )
+        path = course_dir / "announcements.md"
+        text = build_announcements_markdown(course.title, entries)
+        if path.is_file() and path.read_text(encoding="utf-8") == text:
+            return count
+        path.write_text(text, encoding="utf-8")
         console.log(f"    公告 x{count} → announcements.md")
     except Exception as exc:
         console.warn(f"公告写入失败（{course.code or course.title}）: {exc}")
@@ -916,6 +1859,7 @@ def write_announcements(
 
 
 __all__ = [
+    "announcement_keys",
     "categorize",
     "build_announcements_markdown",
     "collect_menu_links",

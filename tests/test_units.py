@@ -1078,6 +1078,7 @@ def test_scrape_due_items_extracts_only_leaf_rows() -> None:
     class FakePage:
         def goto(self, url: str, **kwargs):
             assert "id=_18482_1" in url
+            self.url = url
             return None
 
         def wait_for_selector(
@@ -1092,9 +1093,26 @@ def test_scrape_due_items_extracts_only_leaf_rows() -> None:
             assert timeout <= 300
 
         def eval_on_selector_all(self, selector: str, script: str):
-            assert selector == "#pastDueView li, #dueView li"
+            assert selector == "#pastDueView, #dueView"
             assert "querySelector('.due')" in script
-            return [{"title": "Homework 1", "due_text": "- Due 10/10/26"}]
+            return [
+                {
+                    "id": "pastDueView",
+                    "busy": False,
+                    "empty": True,
+                    "counts": [],
+                    "dates": 0,
+                    "entries": [],
+                },
+                {
+                    "id": "dueView",
+                    "busy": False,
+                    "empty": False,
+                    "counts": [[1, 1]],
+                    "dates": 1,
+                    "entries": [{"title": "Homework 1", "due_text": "- Due 10/10/26"}],
+                },
+            ]
 
     course = Course(bb_id="_18482_1", title="CSC5010: Artificial Intelligence")
     items = scrape_due_items(FakePage(), course, Console(quiet=True))  # type: ignore[arg-type]
@@ -1279,12 +1297,14 @@ def test_parse_announcement_due_items_recognizes_exams() -> None:
         ("exam", "Midterm Test"),
         ("exam", "期末考试安排"),
         ("exam", "Mid-term Examination"),
+        ("assignment", "Final project report"),
     ]
     assert [item.due_date.isoformat() for item in items if item.due_date] == [
         "2026-12-15",
         "2026-11-03",
         "2026-12-20",
         "2026-12-20",
+        "2026-12-01",
     ]
 
 
@@ -2079,6 +2099,7 @@ def test_scrape_and_write_announcements_from_global_page(tmp_path: Path) -> None
         def goto(self, url: str, **kwargs):
             assert "viewChoice=3" in url
             assert "course_id=" not in url
+            self.url = url
             return None
 
         def wait_for_selector(
@@ -2422,8 +2443,11 @@ def test_run_sync_integrates_due_markdown(monkeypatch, tmp_path: Path, dry_run: 
     )
     monkeypatch.setattr(service, "sync_playwright", lambda: FakePlaywrightContext())
     monkeypatch.setattr(service, "ensure_login", lambda *args, **kwargs: None)
-    monkeypatch.setattr(service, "sync_course", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        service, "sync_course", lambda *args, **kwargs: service.ContentScan(pages=1)
+    )
     monkeypatch.setattr(service.scraper, "scrape_courses", lambda page, include, console: [course])
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
     monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: [])
 
@@ -2477,6 +2501,7 @@ def test_run_sync_fetches_announcements_once_and_distributes(monkeypatch, tmp_pa
 
     def fake_sync_course(page, course, course_dir, options, stats, downloads, announcements=None):
         seen[course.bb_id] = [entry["title"] for entry in announcements or []]
+        return service.ContentScan(pages=1)
 
     monkeypatch.setattr(service.launcher, "ensure_browser", lambda *args, **kwargs: object())
     monkeypatch.setattr(
@@ -2490,6 +2515,7 @@ def test_run_sync_fetches_announcements_once_and_distributes(monkeypatch, tmp_pa
     monkeypatch.setattr(
         service.scraper, "scrape_courses", lambda page, include, console: [course_a, course_b]
     )
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
     monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
 
@@ -2540,17 +2566,23 @@ def test_scan_due_items_merges_quiz_and_tracks_failures(monkeypatch) -> None:
         course_b.bb_id: [{"quiz": "entry"}],
         course_c.bb_id: [],
     }
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
     monkeypatch.setattr(service.scraper, "scrape_due_items", fake_due)
     monkeypatch.setattr(service.scraper, "parse_announcement_due_items", fake_parse)
 
     scan = service._scan_due_items(
-        None, [course_a, course_b, course_c], Console(quiet=True), announcements
+        None,
+        [course_a, course_b, course_c],
+        Console(quiet=True),
+        announcements,
+        content_scans={c.bb_id: service.ContentScan(pages=1) for c in (course_a, course_b)},
     )
 
     assert [item.title for item in scan.items] == ["Homework 1", "In-Class Quiz-1 (Oct.13)"]
     assert scan.todo_failed == 2
     assert scan.announcement_failed == 1
-    assert scan.both_failed == 1
+    assert scan.content_failed == 1
+    assert scan.all_failed == 1
     assert scan.incomplete == 2
 
 
@@ -2563,13 +2595,20 @@ def test_scan_due_items_global_announcement_failure_marks_all_courses(monkeypatc
         Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence"),
         Course(bb_id="_2_1", title="MDS5020:Data Mining_L01"),
     ]
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
 
-    scan = service._scan_due_items(None, courses, Console(quiet=True), None)
+    scan = service._scan_due_items(
+        None,
+        courses,
+        Console(quiet=True),
+        None,
+        content_scans={c.bb_id: service.ContentScan(pages=1) for c in courses},
+    )
 
     assert scan.todo_failed == 0
     assert scan.announcement_failed == len(courses)
-    assert scan.both_failed == 0
+    assert scan.all_failed == 0
     assert scan.incomplete == len(courses)
 
 
@@ -2703,9 +2742,10 @@ def test_sync_course_records_new_files_with_course_and_category(
     item = FileItem(name="Homework 1", url="https://bb/bbcswebdav/hw1", category="assignments")
 
     monkeypatch.setattr(
-        service.scraper, "collect_menu_links", lambda page, course: [("https://bb/area", "内容")]
+        service.content,
+        "scan_content_tree",
+        lambda *args, **kwargs: service.ContentScan(files=[item], pages=1),
     )
-    monkeypatch.setattr(service.scraper, "find_files", lambda *args, **kwargs: [item])
 
     class FakeDownloads:
         def download_item(self, item, course_dir, dry_run, index):
@@ -2752,10 +2792,9 @@ def test_sync_course_prefers_specific_category_for_duplicate_names(
             return ("downloaded", "Project.zip")
 
     monkeypatch.setattr(
-        service.scraper, "collect_menu_links", lambda page, course: [("https://bb/area", "内容")]
-    )
-    monkeypatch.setattr(
-        service.scraper, "find_files", lambda *args, **kwargs: [lecture, assignment]
+        service.content,
+        "scan_content_tree",
+        lambda *args, **kwargs: service.ContentScan(files=[lecture, assignment], pages=1),
     )
     service.sync_course(
         None,
@@ -2784,9 +2823,10 @@ def test_saved_files_are_not_recorded_when_skipped(monkeypatch, tmp_path: Path) 
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
     item = FileItem(name="Lec 1.pdf", url="https://bb/bbcswebdav/lec1", category="lectures")
     monkeypatch.setattr(
-        service.scraper, "collect_menu_links", lambda page, course: [("https://bb/area", "内容")]
+        service.content,
+        "scan_content_tree",
+        lambda *args, **kwargs: service.ContentScan(files=[item], pages=1),
     )
-    monkeypatch.setattr(service.scraper, "find_files", lambda *args, **kwargs: [item])
 
     class FakeDownloads:
         def download_item(self, item, course_dir, dry_run, index):
@@ -3909,11 +3949,10 @@ def test_sync_course_propagates_target_closed_and_keeps_ordinary_failure(
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
     item = FileItem("Tutorial 1", "https://bb/t1", "tutorials")
     monkeypatch.setattr(
-        service.scraper,
-        "collect_menu_links",
-        lambda page, course: [("https://bb/area", "Tutorials")],
+        service.content,
+        "scan_content_tree",
+        lambda *args, **kwargs: service.ContentScan(files=[item], pages=1),
     )
-    monkeypatch.setattr(service.scraper, "find_files", lambda *args, **kwargs: [item])
 
     class _FakeDownloads:
         def __init__(self, exc: Exception) -> None:
@@ -3990,7 +4029,7 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         service.scraper, "scrape_due_items", lambda *args: (_ for _ in ()).throw(error)
     )
     with pytest.raises(Exception) as got:
-        service._scan_due_items(object(), [course], console)
+        service._scan_due_items(object(), [course], console, content_scans={})
     assert got.value is error
 
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda *args: [])
@@ -4000,7 +4039,13 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         lambda *args: (_ for _ in ()).throw(error),
     )
     with pytest.raises(Exception) as got_ann:
-        service._scan_due_items(object(), [course], console, {course.bb_id: []})
+        service._scan_due_items(
+            object(),
+            [course],
+            console,
+            {course.bb_id: []},
+            content_scans={course.bb_id: service.ContentScan(pages=1)},
+        )
     assert got_ann.value is error
 
     monkeypatch.setattr(
@@ -4009,7 +4054,13 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         lambda *args: (_ for _ in ()).throw(RuntimeError("todo down")),
     )
     monkeypatch.setattr(service.scraper, "parse_announcement_due_items", lambda *args: [])
-    scan = service._scan_due_items(object(), [course], console, {course.bb_id: []})
+    scan = service._scan_due_items(
+        object(),
+        [course],
+        console,
+        {course.bb_id: []},
+        content_scans={course.bb_id: service.ContentScan(pages=1)},
+    )
     assert scan.todo_failed == 1 and scan.announcement_failed == 0
 
 

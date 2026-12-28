@@ -39,8 +39,8 @@ bb-sync --json doctor       | jq '.ok'
 | 命令 | stdout 的 JSON |
 | --- | --- |
 | `course list` | 数组：`[{"id","code","title","folder"}, ...]` |
-| `run` | 对象：`{"downloaded","exists","would_download","empty","failed","courses","files"}`；`files` 是本次**真正新落盘**的文件（dry-run 时为空），元素为 `{"course","category","name","path"}`——`name` 相对课程目录、`path` 为绝对路径 |
-| `due` | 对象：`{"path","total","failed","announcement_failed","courses","items"}`；`items` 含课程、标题、类型（`task` / `quiz` / `exam`）、ISO 日期与 `aliases`（来源分歧时公告里的另一种叫法，否则为空数组） |
+| `run` | 对象：`{"downloaded","exists","would_download","empty","failed","courses","files","due_complete","due_file_status","content_failed","grades_failed","detail_failed","date_conflicts","due_coverage","review_count","due_items"}`；`files` 是本次**真正新落盘**的文件（dry-run 时为空），元素为 `{"course","category","name","path"}`——`name` 相对课程目录、`path` 为绝对路径 |
+| `due` | 对象：`{"path","total","failed","announcement_failed","courses","items","due_complete","due_file_status","content_failed","grades_failed","detail_failed","date_conflicts","due_coverage","review_count"}`；`items` 含课程、标题、类型（`task` / `assignment` / `quiz` / `exam`）、ISO 日期与 `aliases`（来源分歧时公告里的另一种叫法，否则为空数组） |
 | `submit` | 对象：`{"course_id","content_id","url","files","resubmit","submitted","page_url","message"}`；`resubmit` 表示是否启用 Start New 追加提交流程；预览（未加 `--yes`）时 `submitted` 为 `false`，真正提交成功后才为 `true` |
 | `status` | 对象：`{"courses","failed","total","items"}`；`items` 含 `course_id`、`course_code`、`title`、`status`（`submitted` / `graded` / `grading` / `upcoming` / `unknown`）、`due_text`、`last_activity`、`grade`、`points_possible`、`content_id`、`submitted_at`、`files`。默认省略 `upcoming`，加 `--all` 才包含 |
 | `sis course` | 对象：`{"term":{"code","label"},"career":{"code","label"},"courses"}`；每门课含 `code`、`title`、`units`、`grading_basis`、`description`、`textbook`、`sections`；每个教学班含 `section`、`component`、`class_number`、`status`、`campus`、`instruction_mode`、`capacity`、`enrolled`、`available_seats`、`waitlist_capacity`、`waitlist_total`、`consent`、`meetings`（`days_times` / `room` / `instructor` / `dates`） |
@@ -56,6 +56,56 @@ bb-sync --json doctor       | jq '.ok'
 | `config set/unset` | 对象：`{"path","action","key","value"?,"synced_path"?}`（同步 root 时有 `synced_path`） |
 | `config init` | 对象：`{"path","created": bool}` |
 | `config path` | 纯文本路径（此命令恒为文本，不带 JSON 包装） |
+
+### 待办扫描状态
+
+`run` 和 `due` 部分成功时仍可返回退出码 0。先检查 `due_complete`，再使用本次结果更新日历或清除提醒。该字段用于判断清单能否安全更新，覆盖选课范围、To Do、公告、Content、My Grades 和原生作业的系统时间核对。超出 `max_depth` 的未读目录也会触发保护。正文识别依赖规则，无法保证识别所有措辞，也不读取 PDF、外站或提交回执。
+
+| `due_file_status` | `due_complete` | `due.md` 的处理 |
+| --- | --- | --- |
+| `written` | `true` | 完整扫描后更新文件 |
+| `unchanged` | `true` | 扫描完整，内容未变 |
+| `dry_run` | `true` | 预览完整，仅统计 |
+| `skipped_incomplete` | `false` | 来源异常、分组缺项或指定课程未找到，跳过写入 |
+| `skipped_scope` | `false` | 本次范围没有覆盖原清单的课程，跳过写入 |
+
+跳过写入时，`due` 的 `items` 和 `total` 仅供预览，`path` 可能指向旧文件或尚未创建的文件。预览发现缺项也优先返回跳过原因。`run.failed` 仍统计附件失败数，`due.failed` 和 `due.announcement_failed` 分别统计 To Do 与公告异常的课程数。若所有课程的 To Do、公告和 Content 都失败且没有任何可读条目，`due` 以 5 退出，stdout 为空。
+
+`due_coverage` 按课程列出 `course_id`、`course`、`todo_ok`、`announcement_ok`、`content_ok`、`content_pages`、`content_entries` 和 `content_errors`。另有 `grades_ok`、`grade_dates`、`grades_error`、`detail_ok`、`detail_pages`、`detail_dates` 和 `detail_errors`。详情页只计实际成功打开的页面，`detail_ok` 表示必要的详情读取没有失败。页面没有设置日期与页面未能读取分开统计。`content_failed`、`grades_failed`、`detail_failed` 分别统计对应来源异常的课程数。`review_count` 统计需人工核对的项目数，即使扫描完整也可能大于零。
+
+To Do、公告、课程内容、My Grades 和原生详情需要连续两次读到一致的有效快照。未确认网络空闲时需要连续三次。结构不完整或内容持续变化时会局部重试。正文和子目录链接一起读取，避免页面重绘后遗漏子目录。连续快照无法保证捕捉到所有延迟加载的数据。
+
+以下是各门课程的 `due_coverage` 扩展字段。
+
+- `content_retries` 统计本课菜单和内容目录的额外访问次数，`page_retries` 统计本课 To Do、My Grades 和详情页的额外访问次数。全局公告页重试单独记日志。只读页面短暂失败后等待 500 毫秒，最多再读一次。认证、权限和限流错误不自动重试。
+- `content_rechecks` 是因旧任务或评分列缺少入口、同一任务正文信息减少而额外复查整门课目录的次数，最多一次。与单页重试分开统计。`content_pages` 和 `content_entries` 只统计最终采用的快照。旧清单生成区未勾选且带内容 ID 的任务若消失、失去交付区间或时间原文、交付步骤或要求条数减少，复查仍有缺失时，`content_errors` 记录相关 ID，保留旧清单。确认老师确实精简了要求时，可用 `--root` 在新目录生成清单核对，或先备份旧清单再移除生成区中已撤下的内容。正文中原来有日期的交付步骤失去日期，或同日的明确时刻丢失时，也会触发复查。其他来源给出的日期在合并后核对，不把它当作原来正文中就有的日期。
+- `announcement_rechecks` 表示本课是否参与公告复查，取值为 0 或 1。旧清单中未勾选的公告任务消失或公告作业同日失去时刻，会触发一次全局复查。复查时其他课程若返回新增或有变化的公告，也要核对并计次。各课共用该请求。旧版误用成绩发布时间的纯公告作业，仅当同日任务的单条摘录一致，且该时刻只出现在成绩发布说明中时，才自动去除误记的时刻。课程 ID、任务类型与规范化标题共同识别任务，同名事件还要核对场次。作业不受日期限制，测验和考试只保护到举行后第 7 天。
+- `announcement_error` 记录公告核对失败的原因，正常时为空字符串。复查未能找回旧任务或时刻，或复查返回的本课公告丢失了首读已见的任务且不能确认取消或改期时，该课 `announcement_ok` 与全局 `due_complete` 均为假。预览沿用本课首读，不拼接两次快照。未触发复查的课程若第二次完全没有返回公告，保留已验证的首读。仅在原页面确认撤下后，才可勾选旧任务并重新同步。
+- `ambiguous_announcements` 列出同时命中多门已选课的公告标题。候选课程的 `announcement_ok` 为假，明确归属的其他公告仍参与预览。`run` 保留受影响的旧公告文件。
+- `columns_status` 为 `skipped`（没有原生入口、旧项缺失或 My Grades 日期等查询线索，或必要来源不完整）、`ok`（评分列已读全）、`inconsistent`（归属或数量异常）、`unavailable`（请求失败或无法确认单页完整）。
+- `unmatched_columns` 保存复查仍未匹配原生入口的带日期评分列，每项含 `column_id`、`content_id` 和带时区的原始时间 `due_at`。非空时 `due_complete` 为假，不会猜测作业名称或通过未知 ID 访问详情。无内容 ID 的手工列和无日期列不计入。已匹配的确切日期冲突在回读详情后仍保留。
+- 公告和 Content 仅解析当前截止分句中的时刻，排除开放时间、改期前的旧时刻和时区偏移。可以续读日期紧邻的独立时刻行，支持 `8 PM`、`8pm`、`晚上8点半`、`noon`、`正午` 等写法。单独写 `midnight` 或「午夜」时需确认日期边界。时刻含糊、格式异常或多个时刻冲突时，`due_time` 留空，`needs_review` 为真，详情见 `review_reasons` 和 `deadline_evidence`。原生作业此时不能由评分列替代详情。
+- `column_dates` 统计评分列返回的日期数，`columns_used` 统计由评分列替代的详情页数。即使回读了详情，按内容 ID 唯一匹配的评分列仍可出现在 `deadline_evidence` 中，此时不计入替代页数。`column_notes` 保留回读原因和需复核的系统时间。接口失败会改用原生详情，必要详情也失败才会因此阻止写入。
+
+`due.items` 与 `run.due_items` 使用相同的条目结构。
+
+- `sources` 列出 `todo`、`announcement`、`content`、`grades`、`columns`、`detail` 中实际命中的来源。Content 项保留 `content_id`、`provider`（`content`、`blackboard`、`veriguide`）和父目录 `source_url`。
+- `due_date` 是单个 ISO 日期或 `null`。只有交付区间时，`due_date` 为 `null`，`due_window` 含 ISO 日期 `start` 和 `end`。两端都没有写明年份时，区间还会带有 `year_inferred: true`。`content_due_text` 保留正文中的时间表述，便于核对具体时间、时区和相对期限。没有区间时 `due_window` 为 `null`。
+- `due_time` 为 24 小时制 HH:MM 或 HH:MM:SS，缺失或有冲突时为 `null`。只比较共同精度，不推算未提供的时刻。按 BB 显示的本地时间记录。
+- 评分列使用 `columns` 标识，`deadline_evidence[].text` 保留接口时间原文，日期与时刻转换为北京时间。接口整分值按分钟与页面比对。非整分值回读详情，同分钟可补回秒数，双方明确给出不同秒数时保留冲突。回读原因见 `column_notes`。
+- 同日不同的交付时刻会分别保存在 `deadline_evidence` 中，冲突时不自动选时刻。公告或正文改期若只写明新日期，旧时刻仍可能出现在原文中，不能从原文直接回填 `due_time`。
+- 原文缺年且无明确发布日期作参考时，证据可带 `year_inferred: true`。同月同日只有一个明确年份时会校准日期，保留推断标记以追溯原文。若选中日期的所有证据均来自推断，清单会标明年份待核实。
+- `exam` 和 `quiz` 的 `due_date` 是举行日。同名的 My Grades 截止日期另行归入交付记录。若两种日期不一致，请按 `review_reasons` 分别核实。此类关联本身不计入同一任务的截止时间冲突。
+- `deadline_evidence` 保留每条日期的 `source`、`date`、`time`、`text`、`url`。来源有冲突时 `date_conflict` 为真，`date_conflicts` 统计这类条目。同一正文或同一公告来源有多天的交付候选且无其他来源佐证时，`due_date` 为空。跨来源冲突时 `due_date` 仅供展示排序，按 To Do、原生详情、评分列、My Grades、Content、公告的次序回退。须核对各来源后再设置日历。
+- `deliverables`、`requirements`、`evidence` 分别保存交付步骤、要求与原文摘录。遇到区间、日期冲突或不明确的要求时，请结合 `needs_review` 和 `review_reasons` 回到来源核对。两条命令的 `submission_status` 均为 `unknown`。
+- Content 的勾选按课程 ID 与条目 ID 保留，各交付步骤还会比对步骤文本。没有内容 ID 的生成行按课程链接、日期、类型和标题精确匹配。标题比较保留符号和编号分隔，同一编号的 HW、Homework、Homework assignment、Assignment 等完整标题视为别名。完整项目阶段名中的罗马数字与对应阿拉伯数字可匹配，保留项目编号、阶段和交付物。旧行迁入 Content 时必须属于同一课程 ID，且名称、日期和候选归属都能核对。
+- 旧的纯公告项目或未命名提交拆成更明确的条目时，先匹配已有名称。细分条目须在同课公告中保留原有摘录，才能替代消失的旧行。拆分前的勾选无法证明每项都已完成，需重新核对。
+- 手写完成记录仅可匹配课程代码唯一、同日、同名的普通 To Do。缺少依据或候选不唯一时，新条目保持未勾选，可从 `needs_review` 与 `review_reasons` 查看原因。核对提示会保留到手动勾选或从清单移除该提示。请将清单保存在私人目录，避免公开课程内容。
+- 同日的 To Do、测验和考试各自保留，不能仅凭编号或共同主题词认作同一件事。公告按场次匹配日期，再逐场应用 7 天回看限制。通用标题会附带明确的场次编号。同日不同编号分开勾选，完全重复的公告只计一次。
+- 同一公告中，场次编号可写在日期之前或之后。多场并列且日期数与编号数一致时按顺序配对。成绩、报名、请假或复习的独立分句不提供举行日。补考单列。跨公告的改期和取消只覆盖发布日期更早、场次匹配的记录。
+- 识别到变更时，课程的 `due_coverage` 记录包含 `event_changes` 数组，每项含 `kind`、`title`、`old_date`、`new_date`、`cancelled` 和原文摘录 `text`。日期未注明时为 `null`。若 `cancelled` 为假且 `new_date` 为空，需人工确认新安排。变更不计入待办总数。
+- 同日同名的已勾选场次仍在列时，不能抵扣另一场未勾选的测验。仅当取消通知能唯一核对课程、类型、标题和原日期，且没有冲突时，才自动撤下对应旧行。其余缺失项仍会触发复查和写入保护。
+- 公告是唯一来源时，交付要求仍可生成 `assignment`。缺少可靠名称的提交显示为「未命名提交」，保留 `deadline_evidence` 和 `review_reasons`，须先核实作业归属。
 
 ### fail 时 stdout 保持为空
 
@@ -128,13 +178,10 @@ esac
 > **提示**：`bb-sync run` 的诊断信息（含「同步计划」）全部走 stderr，
 > 所以 `--json` 模式下 stdout 依然干净，可以放心重定向。
 >
-> 正常模式下 `bb-sync run` 还会生成或更新 `<root>/due.md`（含公告里带日期的课堂测验、
-> 考试与作业 deadline；考完的测验 / 考试归入最后的「已过期事件」，保留 7 天后不再收录；
-> 每条待办是可勾选的任务列表 `- [ ]`，手动改成 `- [x]` 后下次同步会按「日期 + 课程 +
-> 标题」认回同一条并保留勾选；手写的完成记录也会按「课程 + 编号 / 主题词」认回同一条；
-> 生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，标记之外的手动待办、
-> 笔记和完成记录原样保留；内容没有变化时不重写文件，避免只产生一行「更新时间」的
-> diff）；`--dry-run` 只统计待办，不会写文件。
+> 扫描完整时，非预览模式下的 `bb-sync run` 会生成或更新 `<root>/due.md`，汇总 To Do、公告和 Content 作业。
+> 考完的测验和考试在「已过期事件」中保留 7 天。将 `- [ ]` 改成 `- [x]` 后，程序按 Content 标识或日期、课程、标题保留勾选。
+> 生成区由 `<!-- bb-sync:begin -->` 和 `<!-- bb-sync:end -->` 包住，标记之外的手动待办、笔记和完成记录原样保留。
+> 内容没有变化时不重写文件。`--dry-run` 只统计待办，不写文件。
 
 ## 相关
 

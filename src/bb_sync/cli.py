@@ -38,7 +38,7 @@ from bb_sync.core.help import apply_help_style
 #: 命令名 → (模块名, 一句话帮助)
 SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "run": ("run", "执行一次课程同步"),
-    "due": ("due", "整理全部课程的待办到 due.md"),
+    "due": ("due", "核对各课程的作业和截止时间，生成 due.md"),
     "doctor": ("doctor", "体检：检查前置条件（浏览器 / 网络 / 凭据等）"),
     "config": ("config", "查看 / 修改配置（如默认下载目录）"),
     "auth": ("auth", "凭据管理：登录录入 / 退出 / 查看状态"),
