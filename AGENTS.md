@@ -50,4 +50,5 @@ uv run pyright                # 类型检查
 | 测试分层、`conftest` 隔离、CI、真实站点手工验证 | [docs/testing.md](docs/testing.md) |
 | 代码风格、提交信息、版本与发布 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 配置项与 `--json` 输出结构 | [docs/config.md](docs/config.md)、[docs/scripting.md](docs/scripting.md) |
-| 安装与用户侧用法 | [README.md](README.md) |
+| 全部命令的详细用法与边界 | [docs/commands.md](docs/commands.md) |
+| 安装与快速开始 | [README.md](README.md) |

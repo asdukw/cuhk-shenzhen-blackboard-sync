@@ -20,7 +20,7 @@
 | `skills/bb-sync/` | 随包分发的 agent skill 规范源；Hatch 构建 wheel 时通过 `pyproject.toml` 复制到 `bb_sync/skills/bb-sync` |
 | `tests/` | 全离线测试套件，含 `conftest.py` 与 7 个测试模块（完整清单见 [testing.md](testing.md)） |
 | `scripts/debug_*.py` | 连接真实站点的手工调试脚本，不属于自动化测试套件 |
-| `docs/` | 面向用户与贡献者的技术文档：`architecture.md`、`config.md`、`scripting.md`、`testing.md` |
+| `docs/` | 面向用户与贡献者的技术文档：`commands.md`、`config.md`、`scripting.md`、`architecture.md`、`testing.md` |
 
 ## 输出通道约定
 
