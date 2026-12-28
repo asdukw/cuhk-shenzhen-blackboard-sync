@@ -5,17 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import typer
-from playwright.sync_api import sync_playwright
 
-from bb_sync.browser.launcher import browser_session, connect
 from bb_sync.context import Context
 from bb_sync.core.errors import BbSyncError, UsageError
 from bb_sync.core.output import Console
-from bb_sync.sis.client import SisClient
+from bb_sync.sis import service as sis_service
 from bb_sync.sis.models import Cart, CartChange, Course, LookupResult
 from bb_sync.sis.parsing import CourseCode, parse_course_code
 
-SUBCOMMAND = "sis"
 HELP = """查询 SIS（Student Information System）的课程信息与购物车。
 
 使用 bb-sync 已保存的凭据自动登录 vpn.cuhk.edu.cn，再经 ADFS 进入 SIS
@@ -27,10 +24,10 @@ Class Search 或 Shopping Cart；查询课程代码的学期、学分、Grading 
   bb-sync sis course MDS5111                     查 SIS 当前学期的 Python Programming
   bb-sync sis course MDS5111 --term next         查下一个教学学期
   bb-sync sis course MDS5111 MDS5112 --term 2026-27-2
-  bb-sync --json sis course MDS5111 --term next   机器可读 JSON
-  bb-sync sis cart                              查看购物车
-  bb-sync sis add 1124                          把 class number 1124 加入购物车
-  bb-sync sis remove 1124                       从购物车移除 class number 1124
+  bb-sync --json sis course MDS5111 --term next  机器可读 JSON
+  bb-sync sis cart                               查看购物车
+  bb-sync sis add 1124                           把 class number 1124 加入购物车
+  bb-sync sis remove 1124                        从购物车移除 class number 1124
 """
 
 app = typer.Typer(
@@ -47,14 +44,15 @@ def _lookup(
     headed: bool,
     keep_open: bool,
 ) -> LookupResult:
-    """启动隔离浏览器并执行一次查询（单独成函数以便离线测试替换）。"""
-    with (
-        browser_session(console, headed=headed, keep_open=keep_open) as session,
-        sync_playwright() as p,
-        connect(p, session) as (_browser, _context, page),
-    ):
-        client = SisClient(page, console, headed=headed)
-        return client.lookup(codes, term=term, career=career)
+    """委托服务层执行一次课程查询（保留薄包装便于离线 CLI 测试替换）。"""
+    return sis_service.lookup_courses(
+        codes,
+        term=term,
+        career=career,
+        console=console,
+        headed=headed,
+        keep_open=keep_open,
+    )
 
 
 def _cart_action(
@@ -65,20 +63,14 @@ def _cart_action(
     headed: bool,
     keep_open: bool,
 ) -> Cart | CartChange:
-    """执行购物车读取或变更（单独成函数以便离线测试替换）。"""
-    with (
-        browser_session(console, headed=headed, keep_open=keep_open) as session,
-        sync_playwright() as p,
-        connect(p, session) as (_browser, _context, page),
-    ):
-        client = SisClient(page, console, headed=headed)
-        if action == "cart":
-            return client.cart()
-        if class_number is None:
-            raise UsageError("缺少 class number", "示例：bb-sync sis add 1124")
-        if action == "add":
-            return client.add(class_number)
-        return client.remove(class_number)
+    """委托服务层执行购物车读取或变更（保留薄包装便于离线 CLI 测试替换）。"""
+    return sis_service.cart_action(
+        action=action,
+        class_number=class_number,
+        console=console,
+        headed=headed,
+        keep_open=keep_open,
+    )
 
 
 def _optional(value: int | None) -> str:
@@ -272,4 +264,4 @@ def remove(
     )
 
 
-__all__ = ["HELP", "SUBCOMMAND", "add", "app", "cart", "course", "remove"]
+__all__ = ["HELP", "add", "app", "cart", "course", "remove"]

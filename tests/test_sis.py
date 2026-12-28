@@ -513,9 +513,10 @@ def test_sis_empty_cart_human_output(cli, monkeypatch) -> None:
 
 
 def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
-    """``_lookup`` 通过 connect 上下文管理器取独立页面，清理发生在 Playwright 退出前。"""
+    """``_lookup`` 通过服务层与 connect 上下文管理器取独立页面，清理发生在 Playwright 退出前。"""
     from bb_sync.commands import sis as sis_cmd
     from bb_sync.core.output import Console
+    from bb_sync.sis import service as sis_service
 
     events: list[str] = []
     page = object()
@@ -553,10 +554,10 @@ def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
             assert (term, career) == ("current", "Undergraduate")
             return _sample_result()
 
-    monkeypatch.setattr(sis_cmd, "browser_session", lambda *a, **k: _SessionContext())
-    monkeypatch.setattr(sis_cmd, "sync_playwright", lambda: _PlaywrightContext())
-    monkeypatch.setattr(sis_cmd, "connect", lambda *a, **k: _ConnectContext())
-    monkeypatch.setattr(sis_cmd, "SisClient", _FakeClient)
+    monkeypatch.setattr(sis_service, "browser_session", lambda *a, **k: _SessionContext())
+    monkeypatch.setattr(sis_service, "sync_playwright", lambda: _PlaywrightContext())
+    monkeypatch.setattr(sis_service, "connect", lambda *a, **k: _ConnectContext())
+    monkeypatch.setattr(sis_service, "SisClient", _FakeClient)
 
     result = sis_cmd._lookup(
         [],

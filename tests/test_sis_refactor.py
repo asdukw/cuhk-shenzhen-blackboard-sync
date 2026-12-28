@@ -1,0 +1,671 @@
+"""SIS 重构与断线传播测试：覆盖 session/search/cart/service/commands 与包边界约束。"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from playwright._impl._errors import TargetClosedError
+from playwright.sync_api import Error as PWError
+from playwright.sync_api import Frame, Page
+
+from bb_sync.browser.errors import is_target_closed
+from bb_sync.core.errors import AuthError, NetworkError, NotFoundError, UsageError
+from bb_sync.core.output import Console
+from bb_sync.creds import Credentials
+from bb_sync.sis.cart import CART_ADD_ANCHOR, CART_INPUT, SisCart
+from bb_sync.sis.client import SisClient, SisError
+from bb_sync.sis.models import Cart, CartChange, Course, LookupResult
+from bb_sync.sis.parsing import CourseCode
+from bb_sync.sis.search import SisSearch
+from bb_sync.sis.session import ADFS_USER, SisSession
+
+
+class _FakeLocator:
+    """可控的伪 Locator，用于按需返回计数或抛出指定 Playwright 异常。"""
+
+    def __init__(
+        self,
+        *,
+        count: int = 0,
+        visible: bool = True,
+        text: str = "",
+        attr_id: str | None = None,
+        on_count: Exception | None = None,
+        on_click: Exception | None = None,
+        on_inner_text: Exception | None = None,
+        on_get_attribute: Exception | None = None,
+    ) -> None:
+        self._count = count
+        self._visible = visible
+        self._text = text
+        self._attr_id = attr_id
+        self._on_count = on_count
+        self._on_click = on_click
+        self._on_inner_text = on_inner_text
+        self._on_get_attribute = on_get_attribute
+
+    @property
+    def first(self) -> _FakeLocator:
+        return self
+
+    def count(self) -> int:
+        if self._on_count is not None:
+            raise self._on_count
+        return self._count
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def click(self, **_: Any) -> None:
+        if self._on_click is not None:
+            raise self._on_click
+
+    def inner_text(self, **_: Any) -> str:
+        if self._on_inner_text is not None:
+            raise self._on_inner_text
+        return self._text
+
+    def get_attribute(self, name: str) -> str | None:
+        if self._on_get_attribute is not None:
+            raise self._on_get_attribute
+        return self._attr_id if name == "id" else None
+
+    def press(self, key: str) -> None:
+        return None
+
+    def is_checked(self) -> bool:
+        return False
+
+    def uncheck(self) -> None:
+        return None
+
+    def wait_for(self, **_: Any) -> None:
+        return None
+
+
+class _FakeRequest:
+    def __init__(self, *, on_post: Exception | None = None) -> None:
+        self._on_post = on_post
+
+    def post(self, url: str, **_: Any) -> Any:
+        if self._on_post is not None:
+            raise self._on_post
+        raise AssertionError("未配置响应")
+
+
+class _FakeFrame:
+    """可控的伪 Frame，记录查询与操作并支持注入异常。"""
+
+    def __init__(
+        self,
+        *,
+        url: str = "https://vpn.cuhk.edu.cn/sis/frame",
+        locators: dict[str, _FakeLocator] | None = None,
+        default_locator: _FakeLocator | None = None,
+        on_eval_all: Exception | None = None,
+        on_select_option: Exception | None = None,
+        eval_data: Any = None,
+    ) -> None:
+        self.url = url
+        self._locators = locators or {}
+        self._default_locator = default_locator or _FakeLocator()
+        self._on_eval_all = on_eval_all
+        self._on_select_option = on_select_option
+        self._eval_data = eval_data if eval_data is not None else {}
+
+    def locator(self, selector: str) -> _FakeLocator:
+        return self._locators.get(selector, self._default_locator)
+
+    def eval_on_selector_all(self, selector: str, expression: str, *_: Any) -> Any:
+        if self._on_eval_all is not None:
+            raise self._on_eval_all
+        return []
+
+    def evaluate(self, expression: str, *_: Any) -> Any:
+        return self._eval_data
+
+    def select_option(self, selector: str, value: str) -> None:
+        if self._on_select_option is not None:
+            raise self._on_select_option
+
+    def fill(self, selector: str, value: str) -> None:
+        return None
+
+
+class _FakePage(_FakeFrame):
+    """可控的伪 Page，记录 ``wait_for_timeout`` 次数以断言断线不空转。"""
+
+    def __init__(
+        self,
+        *,
+        url: str = "https://vpn.cuhk.edu.cn/",
+        target_frame: _FakeFrame | None = None,
+        frames: list[_FakeFrame] | None = None,
+        request: _FakeRequest | None = None,
+        on_goto: Exception | None = None,
+        on_fill: Exception | None = None,
+        on_wait_for_url: Exception | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(url=url, **kwargs)
+        self._target_frame = target_frame
+        self.frames = frames or ([] if target_frame is None else [target_frame])
+        self.request = request or _FakeRequest()
+        self._on_goto = on_goto
+        self._on_fill = on_fill
+        self._on_wait_for_url = on_wait_for_url
+        self.wait_calls: list[int] = []
+
+    def frame(self, *, name: str) -> _FakeFrame | None:
+        return self._target_frame if name == "TargetContent" else None
+
+    def goto(self, url: str, **_: Any) -> None:
+        if self._on_goto is not None:
+            raise self._on_goto
+
+    def wait_for_selector(self, selector: str, **_: Any) -> None:
+        return None
+
+    def wait_for_url(self, pattern: Any, **_: Any) -> None:
+        if self._on_wait_for_url is not None:
+            raise self._on_wait_for_url
+
+    def wait_for_timeout(self, ms: int) -> None:
+        self.wait_calls.append(ms)
+
+    def fill(self, selector: str, value: str) -> None:
+        if self._on_fill is not None:
+            raise self._on_fill
+
+    def click(self, selector: str, **_: Any) -> None:
+        return None
+
+    def press(self, selector: str, key: str) -> None:
+        return None
+
+
+def _creds() -> Credentials:
+    return Credentials(student_id="123456789", password="secret", source="keyring")
+
+
+def _session(page: _FakePage, *, headed: bool = False) -> SisSession:
+    return SisSession(
+        cast(Page, page),
+        Console(quiet=True),
+        credentials=_creds(),
+        headed=headed,
+    )
+
+
+# ------------------------------------------------------------ P0: 断线传播测试
+
+
+def test_goto_propagates_target_closed_and_wraps_other_pw_error() -> None:
+    closed_page = _FakePage(on_goto=TargetClosedError("page closed"))
+    with pytest.raises(TargetClosedError) as exc_info:
+        _session(closed_page).goto("https://vpn.cuhk.edu.cn", "学校 VPN")
+    assert is_target_closed(exc_info.value)
+
+    other_page = _FakePage(on_goto=PWError("net::ERR_CONNECTION_REFUSED"))
+    with pytest.raises(NetworkError, match="无法打开学校 VPN"):
+        _session(other_page).goto("https://vpn.cuhk.edu.cn", "学校 VPN")
+
+
+def test_login_vpn_propagates_target_closed_and_wraps_other_pw_error() -> None:
+    locators = {"#username": _FakeLocator(count=1)}
+    closed_page = _FakePage(
+        locators=locators,
+        on_wait_for_url=TargetClosedError("browser closed during vpn login"),
+    )
+    with pytest.raises(TargetClosedError):
+        _session(closed_page).login_vpn()
+
+    failed_page = _FakePage(
+        locators=locators,
+        on_wait_for_url=PWError("invalid credentials"),
+    )
+    with pytest.raises(AuthError, match="VPN 登录失败"):
+        _session(failed_page).login_vpn()
+
+
+def test_login_adfs_propagates_target_closed_and_wraps_other_pw_error() -> None:
+    closed_page = _FakePage(on_fill=TargetClosedError("closed during adfs"))
+    with pytest.raises(TargetClosedError):
+        _session(closed_page).login_adfs()
+
+    failed_page = _FakePage(on_fill=PWError("element detached"))
+    with pytest.raises(AuthError, match="ADFS 登录没有完成"):
+        _session(failed_page).login_adfs()
+
+
+def test_has_and_find_href_propagate_target_closed() -> None:
+    closed = TargetClosedError("closed")
+    page = _FakePage(default_locator=_FakeLocator(on_count=closed), on_eval_all=closed)
+    session = _session(page)
+
+    with pytest.raises(TargetClosedError):
+        session.has("#username")
+    with pytest.raises(TargetClosedError):
+        session.find_href("CLASS_SEARCH.GBL", include_frames=True)
+
+
+def test_open_class_search_propagates_target_closed_without_spinning() -> None:
+    """点击 English 或 ADFS 登录途中关窗应立即向上抛，不空转也不转成 AuthError。"""
+    closed = TargetClosedError("closed on english click")
+    page = _FakePage(
+        locators={
+            "a:has-text('English')": _FakeLocator(count=1, on_click=closed),
+        },
+        on_eval_all=None,
+    )
+    with pytest.raises(TargetClosedError):
+        _session(page).open_class_search()
+    assert page.wait_calls == []
+
+    adfs_closed_page = _FakePage(
+        locators={ADFS_USER: _FakeLocator(count=1)},
+        on_fill=TargetClosedError("closed on adfs"),
+    )
+    with pytest.raises(TargetClosedError):
+        _session(adfs_closed_page, headed=True).open_class_search()
+    assert adfs_closed_page.wait_calls == []
+
+
+def test_wait_for_class_search_href_propagates_target_closed_without_spinning() -> None:
+    page = _FakePage(on_eval_all=TargetClosedError("closed"))
+    with pytest.raises(TargetClosedError):
+        _session(page).wait_for_class_search_href(30)
+    assert page.wait_calls == []
+
+
+def test_poll_propagates_target_closed_immediately_without_spinning() -> None:
+    page = _FakePage()
+    session = _session(page)
+
+    def _boom() -> str | None:
+        raise TargetClosedError("closed in poll")
+
+    with pytest.raises(TargetClosedError):
+        session.poll(_boom, timeout_ms=20000, timeout_error=SisError("timeout"))
+    assert page.wait_calls == []
+
+
+def test_search_wait_loops_propagate_target_closed_without_spinning() -> None:
+    """Class Search 的全部 _wait_for_* 遇到断线应立刻抛出，绝不空转或错报。"""
+    closed = TargetClosedError("closed")
+    broken_frame = _FakeFrame(default_locator=_FakeLocator(on_count=closed))
+    page = _FakePage(target_frame=broken_frame)
+    search = SisSearch(_session(page))
+    code = CourseCode(subject="MDS", number="5111")
+
+    with pytest.raises(TargetClosedError):
+        search.wait_for_form(timeout_ms=20000)
+    with pytest.raises(TargetClosedError):
+        search.wait_for_results(code, timeout_ms=18000)
+    with pytest.raises(TargetClosedError):
+        search.wait_for_detail(timeout_ms=20000)
+    with pytest.raises(TargetClosedError):
+        search.wait_for_sections(1, timeout_ms=15000)
+    assert page.wait_calls == []
+
+
+def test_click_back_to_results_and_search_and_lookup_propagate_target_closed() -> None:
+    closed = TargetClosedError("closed")
+    back_frame = _FakeFrame(default_locator=_FakeLocator(count=1, on_click=closed))
+    page = _FakePage(target_frame=back_frame)
+    search = SisSearch(_session(page))
+
+    with pytest.raises(TargetClosedError):
+        search.click_back_to_results(cast(Frame, back_frame))
+
+    search_frame = _FakeFrame(on_select_option=closed)
+    code = CourseCode(subject="MDS", number="5111")
+    with pytest.raises(TargetClosedError):
+        search.search(
+            cast(Frame, search_frame),
+            term_value="2620",
+            career_value="TPG",
+            code=code,
+        )
+
+    other_err_frame = _FakeFrame(on_select_option=PWError("detached"))
+    with pytest.raises(SisError, match="SIS 搜索表单提交失败"):
+        search.search(
+            cast(Frame, other_err_frame),
+            term_value="2620",
+            career_value="TPG",
+            code=code,
+        )
+
+    # lookup 外层 except 也必须直接放行 TargetClosedError，而不是包装成 SisError
+    lookup_page = _FakePage(on_goto=closed)
+    lookup_search = SisSearch(_session(lookup_page))
+    with pytest.raises(TargetClosedError):
+        lookup_search.lookup([code])
+
+
+def test_cart_wait_loops_and_helpers_propagate_target_closed() -> None:
+    """购物车与选课窗口的所有等待/表单/动作辅助函数都必须即时传播断线。"""
+    closed = TargetClosedError("closed")
+    broken_frame = _FakeFrame(default_locator=_FakeLocator(on_count=closed))
+    page = _FakePage(
+        target_frame=broken_frame,
+        default_locator=_FakeLocator(on_count=closed),
+    )
+    cart = SisCart(_session(page))
+
+    with pytest.raises(TargetClosedError):
+        cart.wait_for_cart(timeout_ms=20000)
+    with pytest.raises(TargetClosedError):
+        cart.wait_for_form_or_appointments(timeout_ms=15000)
+    assert page.wait_calls == []
+
+    # anchor_action_id 遇断线应抛出，普通 PWError 才回退 fallback
+    attr_closed_frame = _FakeFrame(
+        locators={CART_ADD_ANCHOR: _FakeLocator(count=1, on_get_attribute=closed)}
+    )
+    with pytest.raises(TargetClosedError):
+        SisCart.anchor_action_id(cast(Frame, attr_closed_frame), CART_ADD_ANCHOR, "FALLBACK")
+
+    attr_err_frame = _FakeFrame(
+        locators={CART_ADD_ANCHOR: _FakeLocator(count=1, on_get_attribute=PWError("boom"))}
+    )
+    assert (
+        SisCart.anchor_action_id(cast(Frame, attr_err_frame), CART_ADD_ANCHOR, "FALLBACK")
+        == "FALLBACK"
+    )
+
+    # post_form 遇断线应抛出，普通 PWError 才包装为 NetworkError
+    form_target = _FakeFrame(eval_data={"k": "v"})
+    post_closed_page = _FakePage(request=_FakeRequest(on_post=closed))
+    with pytest.raises(TargetClosedError):
+        SisCart(_session(post_closed_page)).post_form(cast(Frame, form_target), ic_action="ACT")
+
+    post_err_page = _FakePage(request=_FakeRequest(on_post=PWError("reset")))
+    with pytest.raises(NetworkError, match="提交 SIS 表单失败"):
+        SisCart(_session(post_err_page)).post_form(cast(Frame, form_target), ic_action="ACT")
+
+
+def test_enrollment_window_propagates_target_closed_and_returns_empty_on_normal_error() -> None:
+    closed_page = _FakePage(on_goto=TargetClosedError("closed"))
+    with pytest.raises(TargetClosedError):
+        SisCart(_session(closed_page)).enrollment_window()
+
+    closed_eval_page = _FakePage(on_eval_all=TargetClosedError("closed during eval"))
+    with pytest.raises(TargetClosedError):
+        SisCart(_session(closed_eval_page)).enrollment_window()
+
+    normal_err_page = _FakePage(on_goto=PWError("network hiccup"))
+    assert SisCart(_session(normal_err_page)).enrollment_window() == ""
+
+
+def test_sis_client_facade_propagates_target_closed() -> None:
+    """门面类 SisClient 组合 session/search/cart 且断线路径畅通。"""
+    closed = TargetClosedError("browser closed")
+    page = _FakePage(on_goto=closed)
+    client = SisClient(cast(Page, page), Console(quiet=True), credentials=_creds())
+
+    with pytest.raises(TargetClosedError):
+        client.open()
+    with pytest.raises(TargetClosedError):
+        client.open_cart()
+    with pytest.raises(TargetClosedError):
+        client.lookup([CourseCode("MDS", "5111")])
+    with pytest.raises(TargetClosedError):
+        client.cart()
+    with pytest.raises(TargetClosedError):
+        client.add("1124")
+    with pytest.raises(TargetClosedError):
+        client.remove("1124")
+    with pytest.raises(TargetClosedError):
+        client.enrollment_window()
+
+
+def test_wait_for_results_still_raises_not_found_on_timeout() -> None:
+    """非断线场景下超时仍保持原有 NotFoundError 语义。"""
+    empty_frame = _FakeFrame(
+        locators={
+            "body": _FakeLocator(count=1, text="No results"),
+        }
+    )
+    page = _FakePage(target_frame=empty_frame)
+    search = SisSearch(_session(page))
+    with pytest.raises(NotFoundError, match="MDS5111"):
+        search.wait_for_results(CourseCode("MDS", "5111"), timeout_ms=0)
+
+
+# ------------------------------------------------------------ 服务层与薄 CLI 测试
+
+
+def test_service_cart_action_dispatches_and_validates_without_browser(monkeypatch) -> None:
+    from bb_sync.sis import service as sis_service
+
+    console = Console(quiet=True)
+    browser_started = False
+
+    def _forbid_browser(*args: Any, **kwargs: Any) -> Any:
+        nonlocal browser_started
+        browser_started = True
+        raise AssertionError("校验失败前不应启动浏览器")
+
+    monkeypatch.setattr(sis_service, "browser_session", _forbid_browser)
+    with pytest.raises(UsageError, match="缺少 class number"):
+        sis_service.cart_action(
+            action="add", class_number=None, console=console, headed=False, keep_open=False
+        )
+    with pytest.raises(UsageError, match="不支持的购物车操作"):
+        sis_service.cart_action(
+            action="enroll", class_number="1124", console=console, headed=False, keep_open=False
+        )
+    assert browser_started is False
+
+    events: list[str] = []
+    fake_page = object()
+
+    class _Ctx:
+        def __init__(self, name: str, value: Any) -> None:
+            self._name = name
+            self._value = value
+
+        def __enter__(self) -> Any:
+            events.append(f"{self._name}_enter")
+            return self._value
+
+        def __exit__(self, *exc: object) -> bool:
+            events.append(f"{self._name}_exit")
+            return False
+
+    calls: list[tuple[str, str | None]] = []
+
+    class _FakeClient:
+        def __init__(self, page: Any, console: Console, *, headed: bool) -> None:
+            assert page is fake_page
+            assert headed is True
+
+        def cart(self) -> Cart:
+            calls.append(("cart", None))
+            return Cart(term_label="2026-27 Term 2", items=[])
+
+        def add(self, class_number: str) -> CartChange:
+            calls.append(("add", class_number))
+            return CartChange(
+                action="add",
+                term_label="2026-27 Term 2",
+                message="",
+                cart=Cart(term_label="2026-27 Term 2", items=[]),
+            )
+
+        def remove(self, class_number: str) -> CartChange:
+            calls.append(("remove", class_number))
+            return CartChange(
+                action="remove",
+                term_label="2026-27 Term 2",
+                message="",
+                cart=Cart(term_label="2026-27 Term 2", items=[]),
+            )
+
+    monkeypatch.setattr(sis_service, "browser_session", lambda *a, **k: _Ctx("session", object()))
+    monkeypatch.setattr(sis_service, "sync_playwright", lambda: _Ctx("pw", object()))
+    monkeypatch.setattr(
+        sis_service, "connect", lambda *a, **k: _Ctx("connect", (object(), object(), fake_page))
+    )
+    monkeypatch.setattr(sis_service, "SisClient", _FakeClient)
+
+    res_cart = sis_service.cart_action(
+        action="cart", class_number=None, console=console, headed=True, keep_open=False
+    )
+    res_add = sis_service.cart_action(
+        action="add", class_number="1124", console=console, headed=True, keep_open=False
+    )
+    res_remove = sis_service.cart_action(
+        action="remove", class_number="1124", console=console, headed=True, keep_open=False
+    )
+
+    assert isinstance(res_cart, Cart)
+    assert isinstance(res_add, CartChange) and res_add.action == "add"
+    assert isinstance(res_remove, CartChange) and res_remove.action == "remove"
+    assert calls == [("cart", None), ("add", "1124"), ("remove", "1124")]
+    assert events[:6] == [
+        "session_enter",
+        "pw_enter",
+        "connect_enter",
+        "connect_exit",
+        "pw_exit",
+        "session_exit",
+    ]
+
+
+def test_commands_sis_is_thin_adapter_and_routes_to_service(cli, monkeypatch) -> None:
+    """commands/sis.py 不再直接依赖 Playwright/浏览器启动，只薄层转发到 sis/service.py。"""
+    from bb_sync.commands import sis as sis_cmd
+    from bb_sync.sis import service as sis_service
+
+    assert not hasattr(sis_cmd, "SUBCOMMAND")
+    assert not hasattr(sis_cmd, "sync_playwright")
+    assert not hasattr(sis_cmd, "browser_session")
+    assert not hasattr(sis_cmd, "connect")
+    assert not hasattr(sis_cmd, "SisClient")
+    assert "bb-sync --json sis course" in sis_cmd.HELP
+
+    seen: list[tuple[str, Any]] = []
+
+    def fake_lookup(codes, *, term, career, console, headed, keep_open) -> LookupResult:
+        seen.append(("lookup", ([c.code for c in codes], term, career, headed, keep_open)))
+        return LookupResult(
+            term_code="2620",
+            term_label="2026-27 Term 2",
+            career_code="TPG",
+            career_label="Postgraduate Taught",
+            courses=[
+                Course(
+                    code="MDS5111",
+                    title="Python Programming",
+                    units="3 units",
+                    grading_basis="Graded",
+                    description="",
+                    textbook="",
+                    sections=[],
+                )
+            ],
+        )
+
+    def fake_cart(*, action, class_number, console, headed, keep_open) -> Cart:
+        seen.append(("cart", (action, class_number, headed, keep_open)))
+        return Cart(term_label="2026-27 Term 2", items=[])
+
+    monkeypatch.setattr(sis_service, "lookup_courses", fake_lookup)
+    monkeypatch.setattr(sis_service, "cart_action", fake_cart)
+
+    r1 = cli(["--json", "sis", "course", "MDS5111", "--term", "next", "--headed"])
+    assert r1.exit_code == 0
+    assert json.loads(r1.stdout)["courses"][0]["code"] == "MDS5111"
+
+    r2 = cli(["--json", "sis", "cart", "--keep-open"])
+    assert r2.exit_code == 0
+    assert json.loads(r2.stdout)["count"] == 0
+
+    assert seen == [
+        ("lookup", (["MDS5111"], "next", "TPG", True, False)),
+        ("cart", ("cart", None, False, True)),
+    ]
+
+
+def test_sis_target_closed_maps_to_exit_code_7_in_cli(monkeypatch, capsys) -> None:
+    """SIS 路径抛出的 TargetClosedError 经 cli.main 顶层统一映射为退出码 7。"""
+    from bb_sync import cli as cli_mod
+    from bb_sync.sis import service as sis_service
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(sis_service, "lookup_courses", _boom)
+    monkeypatch.setattr(sys, "argv", ["bb-sync", "sis", "course", "MDS5111"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli_mod.main()
+
+    assert exc_info.value.code == 7
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "浏览器在命令执行途中被关闭" in captured.err
+
+
+# ------------------------------------------------------------ 架构与冷启动防线
+
+
+def test_sis_package_has_no_blackboard_coupling_or_dead_constants() -> None:
+    """整个 bb_sync.sis 包不得导入 bb_sync.blackboard，且已清理 SIS_HOMEPAGE 死代码。"""
+    sis_dir = Path(__file__).resolve().parents[1] / "src" / "bb_sync" / "sis"
+    py_files = sorted(sis_dir.glob("*.py"))
+    assert py_files
+
+    for path in py_files:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+        assert "SIS_HOMEPAGE" not in source, f"{path.name} 不应保留死代码 SIS_HOMEPAGE"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("bb_sync.blackboard"), (
+                        f"{path.name} 不应依赖 {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("bb_sync.blackboard"), (
+                    f"{path.name} 不应依赖 {node.module}"
+                )
+
+    init_source = (sis_dir / "__init__.py").read_text(encoding="utf-8")
+    assert "from __future__ import annotations" in init_source
+    assert CART_INPUT  # 确保常量可正常导入
+
+
+def test_importing_sis_parsing_does_not_pull_in_playwright(tmp_path: Path) -> None:
+    """干净子进程中导入 bb_sync.sis 与 bb_sync.sis.parsing 不得拉入 playwright。"""
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = (
+        "import sys\n"
+        "import bb_sync.sis\n"
+        "import bb_sync.sis.models\n"
+        "import bb_sync.sis.parsing\n"
+        "leaked = sorted(m for m in sys.modules if m == 'playwright' or m.startswith('playwright.'))\n"
+        "print(','.join(leaked))\n"
+    )
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(src) + (os.pathsep + existing if existing else "")
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ""
