@@ -6,6 +6,42 @@
 
 暂无。
 
+## [2.10.0] — 2026-12-29
+
+### 新增
+
+- **只读成绩查询与可选 `grades.md` 落盘**：新增 `bb-sync grades` 命令，复用已登录会话访问各课程的
+  My Grades 页面，按课程输出评分项的名称、得分、满分、权重、类别、截止、状态、是否已公布以及页面
+  `Total` / `Weighted Total` 总评；页面没有的字段保持占位而不臆造数值。命令默认只读且不写盘，`--write`
+  才通过临时文件 + `os.replace` 原子更新课程目录下的 `grades.md`；支持 `--course` 过滤、
+  `--include-retired` 与 `--include-stale`，把成绩抓取拆分到零 Playwright 依赖的 `grades_parsing` 与延迟
+  导入的命令模块。
+- **按配置权重估算加权分**：在 `config.yaml` 新增 `weights`（课程代码 → 类别 / 关键词 → 百分比），
+  `grades` 会把 My Grades 条目按类别与内置别名归因到权重表，额外输出「按配置权重估算」的已评分权重、
+  已获得权重与折算分，并明确标注为估算而非官方 Total；未配置权重的课程保持纯页面数据，不报错。
+- **旧学期遗留行过滤**：状态为 `upcoming`、未公布、无分数且截止日期早于课程标题里本学期起点的行默认隐藏，
+  并在文本输出提示隐藏数量；`--include-stale` 可临时显示并在文本与 JSON 中标注 `stale`。本学期正常
+  upcoming 行、评分中项目、已评分的旧行以及缺少学期标记或截止日期无法解析的行都不受影响。
+- **Total 一致性提示**：页面 `Total` / `Weighted Total` 与可见已评分项之和超出 0.5 分容差时，文本输出
+  追加一句提示说明页面总评含学生端不可见项目、可见项合计仅供参照；JSON 增加稳定的
+  `total_mismatch` / `total_check` 字段。被隐藏或标为 `stale` 的行不参与合计，一致或总评为 `-` 时不提示。
+
+### 改进
+
+- **`gh` 风格的非阻塞更新检查与升级提示**：更新检查改为标准库后台 daemon 线程异步刷新与 24 小时
+  原子缓存（临时文件 + `os.replace`），缓存缺失或过期时以短超时查询 GitHub Releases，主命令结束
+  最多短暂等待已完成结果或回退旧缓存，慢网络与断网不再拖慢退出。仅在命令成功结束且 `stderr` 为
+  交互式 TTY 时输出 1–2 行 `当前版本 → 最新版本` 提示，按检测到的安装方式（`uv tool` / `pip` /
+  `pipx` / 可编辑源码）给出可复制的升级命令与 Release 链接；`--json` / `--quiet` / `--help` /
+  `--version` / shell 补全 / CI 环境变量与禁用开关（含 `BB_SYNC_NO_UPDATE_NOTIFIER`、
+  `NO_UPDATE_NOTIFIER`）下完全静默且不发起检查，所有网络异常静默吞掉，不改变命令退出码。
+
+### 文档
+
+- 同步更新 README、`docs/commands.md`、`docs/config.md`、`docs/scripting.md`、`docs/architecture.md`、
+  `docs/testing.md` 与 `skills/bb-sync/SKILL.md`，补充 `grades` 命令、`weights` 配置、更新检查约定与
+  新增离线测试说明。
+
 ## [2.9.0] — 2026-12-29
 
 ### 新增
