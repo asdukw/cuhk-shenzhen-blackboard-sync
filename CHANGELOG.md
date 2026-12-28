@@ -6,6 +6,46 @@
 
 暂无。
 
+## [2.9.0] — 2026-12-29
+
+### 新增
+
+- **长期未更新课程退役提醒与独立 `retired` 配置**：新增 `bb-sync course retire` /
+  `bb-sync course unretire` 命令（纯本地配置行级编辑，不启动浏览器），并在配置中新增
+  `retired` 列表与 `stale_days`（默认 `30` 天）。已退役课程在 `run` / `due` / `status`
+  中默认跳过（不删除本地文件），可通过 `--include-retired` 临时包含；`course list`
+  以 `[retired]` 标注已退役课程；`run` 同步后会按课程活跃记录提示长期未更新课程并给出
+  一键退役命令。
+
+### 修复
+
+- **大附件浏览器流式下载防卡死、进度显示与中断清理**：为浏览器 `fetch` 流式下载补充
+  单分片读取超时与实时进度输出，读完后显式释放响应缓存避免长时间挂起或内存累积；
+  收到中断取消信号时中止流式读取、自动清理陈旧 `.part` 分片，并在 Windows 文件锁场景下
+  重试删除临时文件。
+- **作业提交防重复点击与登录失效错误语义**：`submit` 提交按钮严格只点一次，点击触发后
+  若未发生整页跳转（如 AJAX 提交或响应较慢）不再二次点击，避免重复提交；打开作业页被
+  退回登录页时改为抛出 `AuthError`（退出码 `3`）而非通用 `BbSyncError`。
+- **SIS 断线传播与配置环境变量解析修复**：`sis` 操作遇到浏览器中途关闭时向上传播
+  `TargetClosedError`，不再被吞成普通错误；修复配置环境变量解析、控制台输出复用与
+  CLI 多行帮助排版问题。
+
+### 改进
+
+- **核心模块与测试架构重构**：
+  - 将 `sis` 拆分为 `session` / `search` / `cart` / `service` 模块并下沉命令编排；
+  - 将 `octe` 改为延迟导入、下沉 `octe/service.py`、统一错误语义并补齐完整单测；
+  - 拆分 `browser/leases.py`、新增共享 `open_page` 与 `browser/adfs.py` 辅助并统一接入各服务；
+  - 拆分 `blackboard/announcements.py` 与 `blackboard/status_parsing.py`，解耦 `core` 与
+    `blackboard` 状态依赖；
+  - 将原 `tests/test_units.py` 按模块职责拆分为多个独立测试文件，离线测试总数扩展至 548 项。
+
+### 文档
+
+- **精简 README 并补齐命令与架构文档**：将 `README.md` 精简为快速着陆页，新增
+  `docs/commands.md` 承接全部子命令详细用法，修正全仓文档与示例配置（`config.example.yaml`）
+  漂移并补充双平台命令示例。
+
 ## [2.8.4] — 2026-12-28
 
 ### 修复
