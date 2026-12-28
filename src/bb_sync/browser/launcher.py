@@ -3,15 +3,18 @@
 设计要点：
 
 - **不引入额外运行时**：浏览器就用用户机器上已有的 Chrome / Edge，本模块用
-  ``--remote-debugging-port=0`` 把它拉起来，Playwright 只当 CDP 客户端。因此
-  既不需要 Node / npm，也不需要 ``playwright install`` 下载浏览器。
-- **分离进程**：浏览器独立于 CLI 进程存活——终端关掉、命令报错都不会把它带走，
-  下一次运行直接复用同一个实例（登录态与冷启动时间都省下来）。要真正关掉它，
-  用 :func:`stop_browser`（``bb-sync browser stop``）。
+  ``--remote-debugging-port=0`` 把它拉起来，Playwright 只当 CDP 客户端（且按需
+  延迟导入）。因此既不需要 Node / npm，也不需要 ``playwright install`` 下载浏览器。
+- **默认跑完即关，支持按需保留复用**：浏览器以分离进程启动，通过 :func:`open_page`
+  / :func:`browser_session` 按租约管理生命周期——命令结束（成功或失败）时注销自身
+  租约，若无其他活跃会话且未传 ``keep_open=True``，则经 CDP ``Browser.close``
+  自动关闭；传入 ``keep_open=True``（``--keep-open``）时保留实例供后续同模式命令
+  复用，也可随时通过 :func:`stop_browser`（``bb-sync browser stop``）关闭。
 - **登录态持久化**：``--user-data-dir`` 指向 ``BB_SYNC_HOME/.browser-profile/<浏览器>``
   下的独立 profile，与用户日常使用的浏览器配置互不干扰。
-- **端口自发现**：Chrome 会把实际监听的端口写进 profile 目录下的
-  ``DevToolsActivePort``，所以「端口被占用」「并发运行」都不需要额外协调。
+- **端口自发现与并发协调**：Chrome 把实际监听端口写进 profile 目录下的
+  ``DevToolsActivePort``；多进程并发由 :mod:`bb_sync.browser.leases` 通过文件锁与
+  会话租约协调。
 
 运行期文件（profile、运行状态、日志）统一放 ``BB_SYNC_HOME``（默认 ``~/.bb-sync``），
 路径在模块导入时快照；需要换目录请通过 ``BB_SYNC_HOME`` 在启动前设置。
@@ -23,23 +26,40 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import os
 import subprocess
 import sys
-import threading
 import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib import request
 
 from bb_sync import paths
+from bb_sync.browser import leases
+from bb_sync.browser.leases import (
+    CONTROL_LOCK_NAME,
+    CONTROL_LOCK_TIMEOUT,
+    LEASE_DIR_NAME,
+    LEASE_LOCK_SUFFIX,
+    LEASE_META_SUFFIX,
+    ActiveLease,
+    LeaseRecord,
+)
 from bb_sync.core.errors import EnvironmentError_
 from bb_sync.core.output import Console
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Page
+
+#: 兼容旧导入路径与单测 monkeypatch 的私有别名（实际实现在 bb_sync.browser.leases）
+_FileLock = leases.FileLock
+_LeaseHandle = leases.LeaseHandle
+_read_lease_record = leases.read_lease_record
+_write_lease_json = leases.write_lease_json
 
 IS_WIN = sys.platform.startswith("win")
 IS_MACOS = sys.platform == "darwin"
@@ -49,26 +69,8 @@ PROFILE_ROOT = paths.BB_SYNC_HOME / ".browser-profile"
 STATE_FILE = PROFILE_ROOT / "session.json"
 BROWSER_LOG = paths.BB_SYNC_HOME / "browser.log"
 
-#: 会话租约目录（相对 ``PROFILE_ROOT``，运行期按当前快照解析）
-LEASE_DIR_NAME = "leases"
-CONTROL_LOCK_NAME = "control.lock"
-LEASE_LOCK_SUFFIX = ".lock"
-LEASE_META_SUFFIX = ".json"
-
-#: 实例级控制锁的有界等待秒数：覆盖一次启动（60s）与关闭（10s）等待
-CONTROL_LOCK_TIMEOUT = 90.0
-_LOCK_POLL_INTERVAL = 0.05
-
 #: 浏览器启动/关闭时轮询 DevTools 端口的间隔（原 250ms 偏保守）
 _BROWSER_POLL_INTERVAL = 0.1
-
-#: 同进程内已持有的锁路径（文件锁/跨线程测试都依赖它原子互斥）
-_LOCK_REGISTRY = threading.Lock()
-_HELD_LOCK_PATHS: set[str] = set()
-
-#: 当前线程可重入持有控制锁的深度（key=(线程 ID, 路径)）
-_CONTROL_DEPTH_GUARD = threading.Lock()
-_CONTROL_LOCK_DEPTHS: dict[tuple[int, str], int] = {}
 
 #: Chrome 自己写下的「DevTools 实际端口 + WebSocket 路径」文件名（我们只读不写）
 PORT_FILE_NAME = "DevToolsActivePort"
@@ -113,27 +115,6 @@ class Session:
     def mode_label(self) -> str:
         """显示模式的中文说明。"""
         return "有窗口模式" if self.headed else "静默无窗口"
-
-
-@dataclass(frozen=True)
-class LeaseRecord:
-    """一个活跃会话的租约元数据（落在 ``<session_id>.json``）。"""
-
-    session_id: str
-    pid: int
-    browser: str
-    executable: str
-    port: int
-    headed: bool
-    started_at: str
-
-
-@dataclass(frozen=True)
-class ActiveLease:
-    """扫描到的活跃租约；元数据缺失/损坏时 ``record`` 为 None（保守视为活跃）。"""
-
-    session_id: str
-    record: LeaseRecord | None
 
 
 def browser_install_hint() -> str:
@@ -262,7 +243,7 @@ def _read_state() -> dict[str, object]:
 
 
 def _write_state(session: Session, console: Console = _SILENT) -> None:
-    """记录当前实例的运行状态（判断显示模式是否变化要用到它）。"""
+    """原子记录当前实例的运行状态（先写同目录临时文件再 ``os.replace``）。"""
     payload = {
         "tool": "bb-sync",
         "schema": 1,
@@ -273,12 +254,14 @@ def _write_state(session: Session, console: Console = _SILENT) -> None:
         "headed": session.headed,
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
     except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         console.warn(f"[browser] 写入运行状态失败（不影响使用）: {exc}")
 
 
@@ -290,335 +273,30 @@ def _clear_state() -> None:
 
 def _lease_dir() -> Path:
     """租约目录：始终跟随当前 ``PROFILE_ROOT`` 快照。"""
-    return PROFILE_ROOT / LEASE_DIR_NAME
+    return leases.lease_dir(PROFILE_ROOT)
 
 
 def _lease_paths(session_id: str) -> tuple[Path, Path]:
     """返回一个会话的 ``(锁文件路径, 元数据文件路径)``。"""
-    base = _lease_dir()
-    return (
-        base / f"{session_id}{LEASE_LOCK_SUFFIX}",
-        base / f"{session_id}{LEASE_META_SUFFIX}",
-    )
-
-
-def _try_os_lock(fh: Any) -> bool:
-    """尝试对锁文件第 0 字节加非阻塞独占锁；已被占用返回 False。"""
-    if IS_WIN:
-        msvcrt = importlib.import_module("msvcrt")
-        try:
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
-    fcntl = importlib.import_module("fcntl")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
-
-
-def _unlock_os(fh: Any) -> None:
-    """释放第 0 字节上的独占锁（忽略已失效/不支持错误）。"""
-    if IS_WIN:
-        msvcrt = importlib.import_module("msvcrt")
-        with contextlib.suppress(OSError):
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl = importlib.import_module("fcntl")
-    with contextlib.suppress(OSError):
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-class _FileLock:
-    """跨平台独占文件锁。
-
-    Windows ``msvcrt.locking`` 是强制字节锁，所以锁文件只放一个占位字节，
-    绝不向其中写 JSON 元数据；其他进程读取独立的 ``<session_id>.json`` 不受影响。
-    同进程内用 ``_HELD_LOCK_PATHS`` 记录持有状态，使跨线程与单测也能可靠互斥。
-    """
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._fh: Any | None = None
-        self._key: str | None = None
-
-    def _path_key(self) -> str:
-        try:
-            return os.path.normcase(str(self.path.resolve()))
-        except OSError:
-            return os.path.normcase(str(self.path))
-
-    def try_acquire(self) -> bool:
-        """非阻塞尝试加锁；成功返回 True，已被占用或无法打开返回 False。"""
-        key = self._path_key()
-        with _LOCK_REGISTRY:
-            if key in _HELD_LOCK_PATHS:
-                return False
-            _HELD_LOCK_PATHS.add(key)
-        fh = None
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = self.path.open("a+b")
-            # Windows 字节锁要求区域内至少存在一个字节；新文件先写占位字节。
-            if os.fstat(fh.fileno()).st_size == 0:
-                fh.write(b"\0")
-                fh.flush()
-            fh.seek(0)
-            if not _try_os_lock(fh):
-                fh.close()
-                with _LOCK_REGISTRY:
-                    _HELD_LOCK_PATHS.discard(key)
-                return False
-        except OSError:
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-            with _LOCK_REGISTRY:
-                _HELD_LOCK_PATHS.discard(key)
-            return False
-        self._fh = fh
-        self._key = key
-        return True
-
-    def acquire(self, timeout: float) -> bool:
-        """在 ``timeout`` 秒内重试获取独占锁。"""
-        deadline = time.monotonic() + max(timeout, 0.0)
-        while True:
-            if self.try_acquire():
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            time.sleep(min(_LOCK_POLL_INTERVAL, remaining))
-
-    def release(self) -> None:
-        """解锁、关闭句柄并释放进程内登记（幂等）。"""
-        fh = self._fh
-        key = self._key
-        self._fh = None
-        self._key = None
-        try:
-            if fh is not None:
-                _unlock_os(fh)
-                with contextlib.suppress(OSError):
-                    fh.close()
-        finally:
-            if key is not None:
-                with _LOCK_REGISTRY:
-                    _HELD_LOCK_PATHS.discard(key)
-
-
-def _control_lock_key() -> tuple[Path, str]:
-    path = _lease_dir() / CONTROL_LOCK_NAME
-    try:
-        key = os.path.normcase(str(path.resolve()))
-    except OSError:
-        key = os.path.normcase(str(path))
-    return path, key
+    return leases.lease_paths(_lease_dir(), session_id)
 
 
 @contextlib.contextmanager
 def _control_lock(console: Console = _SILENT, *, timeout: float | None = None) -> Iterator[None]:
-    """实例级短时控制锁：串行化租约扫描/清理、浏览器决策与租约登记。
-
-    同一线程内允许重入一次（由外层 ``browser_session`` 持有期间调用公开
-    ``ensure_browser`` / ``stop_browser`` 收尾）；其他线程/进程需等待释放。
-    """
-    del console  # 保留参数位以便将来诊断；当前只在超时时抛 EnvironmentError_
-    path, key = _control_lock_key()
-    owner = (threading.get_ident(), key)
-    with _CONTROL_DEPTH_GUARD:
-        depth = _CONTROL_LOCK_DEPTHS.get(owner, 0)
-    if depth > 0:
-        with _CONTROL_DEPTH_GUARD:
-            _CONTROL_LOCK_DEPTHS[owner] = depth + 1
-        try:
-            yield
-        finally:
-            with _CONTROL_DEPTH_GUARD:
-                left = _CONTROL_LOCK_DEPTHS.get(owner, 1) - 1
-                if left > 0:
-                    _CONTROL_LOCK_DEPTHS[owner] = left
-                else:
-                    _CONTROL_LOCK_DEPTHS.pop(owner, None)
-        return
-
+    """实例级短时控制锁：代理到 :func:`bb_sync.browser.leases.control_lock`。"""
     wait = CONTROL_LOCK_TIMEOUT if timeout is None else timeout
-    lock = _FileLock(path)
-    if not lock.acquire(timeout=wait):
-        raise EnvironmentError_(
-            f"等待浏览器会话控制锁超时：{path}",
-            "另一个 bb-sync 命令可能正在启动或切换浏览器；请等待其结束或稍后重试",
-        )
-    with _CONTROL_DEPTH_GUARD:
-        _CONTROL_LOCK_DEPTHS[owner] = 1
-    try:
+    with leases.control_lock(_lease_dir(), console, timeout=wait):
         yield
-    finally:
-        with _CONTROL_DEPTH_GUARD:
-            _CONTROL_LOCK_DEPTHS.pop(owner, None)
-        lock.release()
-
-
-def _write_lease_json(path: Path, record: LeaseRecord) -> None:
-    """原子写入租约元数据（先写临时文件再替换，避免半截 JSON）。"""
-    payload = {
-        "session_id": record.session_id,
-        "pid": record.pid,
-        "browser": record.browser,
-        "executable": record.executable,
-        "port": record.port,
-        "headed": record.headed,
-        "started_at": record.started_at,
-    }
-    tmp = path.with_name(f".{path.name}.tmp")
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
-
-
-def _read_lease_record(path: Path) -> LeaseRecord | None:
-    """读租约元数据；文件缺失、损坏或字段不全时返回 None。"""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    try:
-        return LeaseRecord(
-            session_id=str(data["session_id"]),
-            pid=int(data["pid"]),
-            browser=str(data["browser"]),
-            executable=str(data["executable"]),
-            port=int(data["port"]),
-            headed=bool(data["headed"]),
-            started_at=str(data["started_at"]),
-        )
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-@dataclass
-class _LeaseHandle:
-    """本会话持有的租约：锁句柄 + 两个文件路径；退出时清理。"""
-
-    session_id: str
-    lock: _FileLock
-    lock_path: Path
-    meta_path: Path
-    released: bool = False
-
-    def release(self) -> None:
-        """删除元数据、释放锁、删除锁文件（幂等）。"""
-        if self.released:
-            return
-        self.released = True
-        with contextlib.suppress(OSError):
-            self.meta_path.unlink(missing_ok=True)
-        self.lock.release()
-        with contextlib.suppress(OSError):
-            self.lock_path.unlink(missing_ok=True)
 
 
 def _register_lease(session: Session) -> _LeaseHandle:
-    """在控制锁内登记本会话租约：先取得锁，再写入元数据。
-
-    调用方必须已持有 ``_control_lock``。
-    """
-    lease_dir = _lease_dir()
-    lease_dir.mkdir(parents=True, exist_ok=True)
-    for _ in range(8):
-        session_id = uuid.uuid4().hex
-        lock_path, meta_path = _lease_paths(session_id)
-        if lock_path.exists() or meta_path.exists():
-            continue
-        lock = _FileLock(lock_path)
-        if not lock.try_acquire():
-            continue
-        browser_obj = getattr(session, "browser", None)
-        port_raw = getattr(session, "port", 0)
-        record = LeaseRecord(
-            session_id=session_id,
-            pid=os.getpid(),
-            browser=str(getattr(browser_obj, "name", "unknown")),
-            executable=str(getattr(browser_obj, "path", "")),
-            port=port_raw if isinstance(port_raw, int) else 0,
-            headed=bool(getattr(session, "headed", False)),
-            started_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        )
-        try:
-            _write_lease_json(meta_path, record)
-        except OSError as exc:
-            lock.release()
-            with contextlib.suppress(OSError):
-                lock_path.unlink(missing_ok=True)
-            raise EnvironmentError_(
-                f"无法写入浏览器会话租约元数据：{meta_path}",
-                f"检查 {lease_dir} 的写权限后重试；{exc}",
-            ) from exc
-        return _LeaseHandle(session_id, lock, lock_path, meta_path)
-    raise EnvironmentError_(
-        f"无法在租约目录登记浏览器会话：{lease_dir}",
-        "检查目录权限与磁盘空间后重试；可清理残留的 .browser-profile/leases 文件",
-    )
+    """在控制锁内登记本会话租约（代理到 :func:`bb_sync.browser.leases.register_lease`）。"""
+    return leases.register_lease(_lease_dir(), session, write_json=_write_lease_json)
 
 
 def _scan_active_leases(console: Console = _SILENT) -> list[ActiveLease]:
-    """扫描租约目录：清理陈旧租约并返回活跃租约列表。
-
-    调用方必须已持有 ``_control_lock``。
-    """
-    lease_dir = _lease_dir()
-    if not lease_dir.is_dir():
-        return []
-    try:
-        entries = list(lease_dir.iterdir())
-    except OSError:
-        return []
-    stems: set[str] = set()
-    for entry in entries:
-        if not entry.is_file() or entry.name == CONTROL_LOCK_NAME:
-            continue
-        if entry.name.endswith(LEASE_LOCK_SUFFIX):
-            stems.add(entry.name[: -len(LEASE_LOCK_SUFFIX)])
-        elif entry.name.endswith(LEASE_META_SUFFIX):
-            stems.add(entry.name[: -len(LEASE_META_SUFFIX)])
-
-    active: list[ActiveLease] = []
-    for session_id in sorted(stems):
-        lock_path, meta_path = _lease_paths(session_id)
-        if not lock_path.exists():
-            if meta_path.exists():
-                console.warn(f"[browser] 清理陈旧的会话租约元数据：{meta_path.name}")
-                with contextlib.suppress(OSError):
-                    meta_path.unlink(missing_ok=True)
-            continue
-        probe = _FileLock(lock_path)
-        if probe.try_acquire():
-            # 能取得锁 = 原持有进程已退出/崩溃，属于陈旧租约。
-            probe.release()
-            console.warn(f"[browser] 清理陈旧会话租约：{session_id}")
-            with contextlib.suppress(OSError):
-                meta_path.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                lock_path.unlink(missing_ok=True)
-            continue
-        record = _read_lease_record(meta_path)
-        if record is None:
-            console.warn(
-                f"[browser] 活跃会话租约 {session_id} 的元数据缺失或损坏，保守视为仍在运行"
-            )
-        active.append(ActiveLease(session_id, record))
-    return active
+    """扫描并清理陈旧租约（代理到 :func:`bb_sync.browser.leases.scan_active_leases`）。"""
+    return leases.scan_active_leases(_lease_dir(), console)
 
 
 def current_session() -> Session | None:
@@ -826,11 +504,47 @@ def connect(p: Any, session: Session) -> Iterator[tuple[Any, Any, Any]]:
             page.close()
 
 
+@contextlib.contextmanager
+def open_page(
+    console: Console = _SILENT,
+    *,
+    headed: bool = False,
+    keep_open: bool = False,
+) -> Iterator[Page]:
+    """一站式打开隔离浏览器独占标签页，并在退出时按逆序清理全部资源。
+
+    组合 :func:`browser_session`、``sync_playwright()`` 与 :func:`connect`：
+
+    - 进入时：复用或启动本机浏览器、登记租约、启动 Playwright 并经 CDP 接入，
+      为当前命令新建独占标签页；
+    - 退出时：先在 Playwright 会话内关闭自建标签页，再退出 Playwright，最后注销租约
+      并在无其他活跃会话且 ``keep_open=False`` 时经 CDP ``Browser.close`` 关闭浏览器。
+
+    ``playwright.sync_api`` 在调用时延迟导入，守住模块顶层冷启动零重依赖红线。
+    需要访问 :class:`~playwright.sync_api.BrowserContext` 或同源请求客户端的调用方，
+    可直接读取 ``page.context`` / ``page.request``。
+    """
+    from playwright.sync_api import sync_playwright  # 延迟导入，保住冷启动红线
+
+    with (
+        browser_session(console, headed=headed, keep_open=keep_open) as session,
+        sync_playwright() as p,
+        connect(p, session) as (_browser, ctx, page),
+    ):
+        pw_browser = getattr(ctx, "browser", None)
+        version = getattr(pw_browser, "version", "?") if pw_browser else "?"
+        console.debug(f"[browser] CDP 已接入 (UA: {version})")
+        yield page
+
+
 __all__ = [
     "BROWSER_LOG",
     "Browser",
+    "CONTROL_LOCK_NAME",
     "CONTROL_LOCK_TIMEOUT",
     "LEASE_DIR_NAME",
+    "LEASE_LOCK_SUFFIX",
+    "LEASE_META_SUFFIX",
     "PROFILE_ROOT",
     "STATE_FILE",
     "ActiveLease",
@@ -842,5 +556,6 @@ __all__ = [
     "current_session",
     "detect_browser",
     "ensure_browser",
+    "open_page",
     "stop_browser",
 ]
