@@ -24,12 +24,13 @@ from bb_sync.blackboard.models import (
     DueStats,
     FileItem,
     SavedFile,
+    StaleCourse,
     StatusStats,
     SyncStats,
 )
 from bb_sync.browser import launcher
 from bb_sync.browser.errors import is_target_closed
-from bb_sync.core import due
+from bb_sync.core import activity, due
 from bb_sync.core.config import Settings
 from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
 from bb_sync.core.output import (
@@ -56,6 +57,8 @@ class SyncOptions:
     headed: bool = False
     dry_run: bool = False
     courses: list[str] | None = None
+    #: 临时包含已退役课程（不取消配置文件中的 retired 状态）
+    include_retired: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
 
@@ -69,6 +72,8 @@ class DueOptions:
     console: Console
     headed: bool = False
     courses: list[str] | None = None
+    #: 临时包含已退役课程（不取消配置文件中的 retired 状态）
+    include_retired: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
 
@@ -81,6 +86,7 @@ class DueScan:
     todo_failed: int = 0  # Due / To Do 模块抓取失败的课程数
     announcement_failed: int = 0  # 公告抓取失败的课程数
     both_failed: int = 0  # 两个来源都失败的课程数（该课程结果完全缺失）
+    incomplete_course_ids: set[str] = field(default_factory=set)  # 至少一个来源失败的课程 ID
 
     @property
     def incomplete(self) -> int:
@@ -120,6 +126,9 @@ class StatusOptions:
 
     console: Console
     courses: list[str] | None = None
+    retired: list[str] = field(default_factory=list)
+    #: 临时包含已退役课程（不取消配置文件中的 retired 状态）
+    include_retired: bool = False
     headed: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
@@ -388,10 +397,34 @@ def _scan_due_items(
             scan.announcement_failed += 1
         if not todo_ok and not announcement_ok:
             scan.both_failed += 1
+        if not todo_ok or not announcement_ok:
+            scan.incomplete_course_ids.add(course.bb_id)
         # 公告里的作业 deadline 常与 To Do 模块重复：同一个事件只保留 To Do 那份。
         scan.items.extend(due.merge_due_items(todo_items, announcement_items))
     scan.items = due.sort_due_items(scan.items)
     return scan
+
+
+def _apply_retired_filter(
+    courses: list[Course],
+    retired: list[str],
+    *,
+    include_retired: bool,
+    console: Console,
+) -> list[Course]:
+    """默认跳过 ``retired`` 列表中的课程；传入 ``--include-retired`` 时临时保留。"""
+    if include_retired or not retired:
+        return courses
+    active, skipped = activity.filter_retired_courses(courses, retired)
+    if skipped:
+        names = ", ".join(course.code or course.title for course in skipped)
+        console.log(f"[scan] 已跳过 {len(skipped)} 门退役课程: {names}")
+    if not active:
+        raise NotFoundError(
+            "所有匹配课程均已退役，本次无可处理课程",
+            "加 --include-retired 临时包含已退役课程，或运行 bb-sync course unretire <课程> 恢复",
+        )
+    return active
 
 
 def run_sync(options: SyncOptions) -> SyncStats:
@@ -418,6 +451,12 @@ def run_sync(options: SyncOptions) -> SyncStats:
                 "未发现课程",
                 "确认已登录且账号下有课程；也可用 bb-sync course list 先看看",
             )
+        courses = _apply_retired_filter(
+            courses,
+            settings.retired,
+            include_retired=options.include_retired,
+            console=console,
+        )
 
         # 先算出每门课的落盘目录并整体打印，再逐门开始下载
         for course in courses:
@@ -426,19 +465,30 @@ def run_sync(options: SyncOptions) -> SyncStats:
         _print_plan(console, courses, options.root, options.dry_run)
 
         downloads = downloader.DownloadSession(page, page.request, options.console)
+        course_downloads: dict[str, int] = {}
+        local_material_dates: dict[str, date | None] = {}
         for course in courses:
             stats.courses.append(course.code or course.title)
+            course_dir = options.root / course.slug
+            local_material_dates[course.bb_id] = activity.latest_course_material_date(course_dir)
             course_announcements = (
                 None if announcements is None else announcements.get(course.bb_id, [])
             )
+            before_downloaded = stats.downloaded
+            before_would = stats.would_download
             sync_course(
                 page,
                 course,
-                options.root / course.slug,
+                course_dir,
                 options,
                 stats,
                 downloads,
                 course_announcements,
+            )
+            delta_downloaded = stats.downloaded - before_downloaded
+            delta_would = stats.would_download - before_would
+            course_downloads[course.bb_id] = delta_downloaded + (
+                delta_would if options.dry_run else 0
             )
 
         scan = _scan_due_items(page, courses, console, announcements)
@@ -474,11 +524,42 @@ def run_sync(options: SyncOptions) -> SyncStats:
             if note := due.conflict_note(due_items):
                 console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
 
+        due_by_course: dict[str, list[DueItem]] = {}
+        for item in due_items:
+            due_by_course.setdefault(item.course_id, []).append(item)
+        signals = [
+            activity.CourseActivitySignal(
+                course=course,
+                downloaded=course_downloads.get(course.bb_id, 0),
+                announcements=(
+                    None if announcements is None else announcements.get(course.bb_id, [])
+                ),
+                due_items=due_by_course.get(course.bb_id, []),
+                due_complete=course.bb_id not in scan.incomplete_course_ids,
+                local_material_date=local_material_dates.get(course.bb_id),
+            )
+            for course in courses
+        ]
+        existing_store = activity.load_activity_store()
+        updated_store, stale_courses = activity.evaluate_courses(
+            existing_store,
+            signals,
+            stale_days=settings.stale_days,
+            retired=settings.retired,
+        )
+        stats.stale_courses = stale_courses
+        if not options.dry_run:
+            try:
+                activity.save_activity_store(updated_store)
+            except OSError as exc:
+                console.warn(f"保存课程活跃度状态失败: {exc}")
+
     # 浏览器由 open_page 收尾：默认已关闭（--keep-open 则留在后台）
     _print_summary(console, stats, options.dry_run)
     _print_saved_files(console, stats.files)
     if scan.both_failed < len(courses):
         _print_due_details(console, due_items, scan.incomplete)
+    _print_stale_courses(console, stats.stale_courses, settings.stale_days)
     return stats
 
 
@@ -568,6 +649,15 @@ def _print_due_details(
         )
 
 
+def _print_stale_courses(
+    console: Console, stale_courses: list[StaleCourse], stale_days: int
+) -> None:
+    """在 ``run`` 末尾向 stderr 输出低打扰退役提示（``--quiet`` 下静默）。"""
+    if not stale_courses or console.quiet:
+        return
+    console.hint(activity.format_stale_hint(stale_courses, stale_days))
+
+
 def list_courses(options: CourseListOptions) -> list[Course]:
     """仅列出课程（不下载），供 ``bb-sync course list`` 使用。"""
     console = options.console
@@ -600,6 +690,12 @@ def run_due(options: DueOptions) -> DueStats:
                 "未发现课程",
                 "确认已登录且账号下有课程；也可用 bb-sync course list 先看看",
             )
+        courses = _apply_retired_filter(
+            courses,
+            settings.retired,
+            include_retired=options.include_retired,
+            console=console,
+        )
 
         stats.courses = [course.code or course.title for course in courses]
         announcements = _load_announcements(page, courses, console)
@@ -680,6 +776,12 @@ def collect_status(options: StatusOptions) -> StatusStats:
                 "未发现课程",
                 "确认课程代码拼写；也可用 bb-sync course list 先看看账号下有哪些课",
             )
+        courses = _apply_retired_filter(
+            courses,
+            options.retired,
+            include_retired=options.include_retired,
+            console=console,
+        )
 
         stats.courses = [course.code or course.title for course in courses]
         for course in courses:

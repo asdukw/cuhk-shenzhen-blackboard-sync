@@ -40,6 +40,8 @@ bb-sync --json <命令> ...
 | 指定本地目录 | `bb-sync run --root <目录>` |
 | 生成待办 | `bb-sync due --course CSC5010` |
 | 列出课程 | `bb-sync course list` |
+| 退役 / 恢复课程 | `bb-sync course retire CSC1001` / `bb-sync course unretire CSC1001` |
+| 临时包含已退役课程 | `bb-sync run --include-retired`（`due` / `status` 同理） |
 | 查询 SIS 课程 | `bb-sync --json sis course MDS5111 --term next` |
 | 查看 SIS 购物车 | `bb-sync --json sis cart` |
 | 加入购物车 | `bb-sync --json sis add 1124` |

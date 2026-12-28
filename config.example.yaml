@@ -9,6 +9,13 @@ root: ~/courses
 # 只想同步部分课程时改成列表，例如：[CSC5010, DDA5002, MDS5122]
 include: all
 
+# 已退役的课程列表（如 [CSC1001, MAT1001]）：默认在 run / due / status 中跳过，不删除本地文件
+# 也可用命令管理：bb-sync course retire CSC1001 / bb-sync course unretire CSC1001
+retired: []
+
+# 课程连续多少天无更新且无未到期任务时提示可退役（0 = 关闭提醒）
+stale_days: 30
+
 # 课程代码 -> 本地文件夹 的显式映射（对齐你已有的目录命名习惯）
 # 未列出的课程会自动生成 "代码_关键词" 文件夹名
 course_dirs:

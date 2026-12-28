@@ -13,6 +13,7 @@ from pathlib import Path
 BB_SYNC_HOME = Path(os.environ.get("BB_SYNC_HOME") or Path.home() / ".bb-sync")
 
 CONFIG_NAME = "config.yaml"
+ACTIVITY_NAME = "course_activity.json"
 
 
 def find_config_file(name: str = CONFIG_NAME) -> Path:
@@ -23,4 +24,9 @@ def find_config_file(name: str = CONFIG_NAME) -> Path:
     return BB_SYNC_HOME / name
 
 
-__all__ = ["BB_SYNC_HOME", "CONFIG_NAME", "find_config_file"]
+def activity_file() -> Path:
+    """课程活跃度状态文件路径（默认 ``~/.bb-sync/course_activity.json``）。"""
+    return BB_SYNC_HOME / ACTIVITY_NAME
+
+
+__all__ = ["ACTIVITY_NAME", "BB_SYNC_HOME", "CONFIG_NAME", "activity_file", "find_config_file"]

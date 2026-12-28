@@ -427,6 +427,7 @@ def test_course_list_uses_course_list_options_and_forwards_headed(
             "code": "CSC5010",
             "title": "CSC5010 Artificial Intelligence",
             "folder": "Custom_AI",
+            "retired": False,
         }
     ]
 

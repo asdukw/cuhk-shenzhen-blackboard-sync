@@ -59,8 +59,10 @@ fi
 
 | 命令 | stdout JSON 结构 | 说明 |
 | --- | --- | --- |
-| `course list` | `[{"id","code","title","folder"}, ...]` | 数组，每项对应一门课程 |
-| `run` | `{"downloaded","exists","would_download","empty","failed","courses","files"}` | `files` 仅含本轮新落盘文件（`--dry-run` 时为空数组），元素为 `{"course","category","name","path"}`，`name` 为相对课程目录路径，`path` 为绝对路径 |
+| `course list` | `[{"id","code","title","folder","retired"}, ...]` | 数组，每项对应一门课程；`retired` 为布尔值，标记是否命中配置里的 `retired` 列表 |
+| `course retire` | `{"action":"retire","path","added","already_retired","retired"}` | 幂等加入 `retired` 列表；`added` 为本次新增项，`already_retired` 为已在列表中的项，`retired` 为更新后的完整列表 |
+| `course unretire` | `{"action":"unretire","path","removed","not_found","retired"}` | 幂等移出 `retired` 列表；`removed` 为本次移除项，`not_found` 为原本不在列表中的项，`retired` 为更新后的完整列表 |
+| `run` | `{"downloaded","exists","would_download","empty","failed","courses","files","stale_courses"}` | `files` 仅含本轮新落盘文件（`--dry-run` 时为空数组），元素为 `{"course","category","name","path"}`，`name` 为相对课程目录路径，`path` 为绝对路径；`stale_courses` 为达到退役提醒条件的课程数组，元素为 `{"course","course_id","title","inactive_days","last_activity_at"}` |
 | `due` | `{"path","total","failed","announcement_failed","courses","items"}` | `items` 元素含 `course_id`、`course_code`、`course_title`、`title`、`due_date`（ISO 日期或 `null`）、`due_text`、`kind`（`task` / `quiz` / `exam` / `assignment`）、`aliases` |
 | `submit`（预览，无 `--yes`） | `{"course_id","content_id","url","files","resubmit","submitted"}` | `submitted` 恒为 `false`，不含 `page_url` 与 `message` |
 | `submit --yes` | `{"course_id","content_id","url","files","resubmit","submitted","page_url","message"}` | 站点回执确认后 `submitted` 为 `true`；`resubmit` 表示是否启用 Start New 追加提交 |

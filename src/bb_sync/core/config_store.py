@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import yaml
@@ -55,12 +57,44 @@ def _child_indent(lines: list[str], start: int, end: int) -> str:
 # ---------------------------------------------------------------- 写操作
 
 
+_SAFE_YAML_ATOM_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+_YAML_RESERVED_LITERALS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
+
+
+def format_yaml_list(items: Sequence[str]) -> str:
+    """把字符串列表格式化为合法且易读的 YAML 流式列表（如 ``[CSC1001, MAT1001]``）。"""
+    if not items:
+        return "[]"
+    formatted: list[str] = []
+    for item in items:
+        if _SAFE_YAML_ATOM_RE.match(item) and item.lower() not in _YAML_RESERVED_LITERALS:
+            formatted.append(item)
+        else:
+            formatted.append(json.dumps(item, ensure_ascii=False))
+    return "[" + ", ".join(formatted) + "]"
+
+
+def _remove_block_children(lines: list[str], start: int, end: int) -> None:
+    """删除块内缩进内容行，保留注释行（包括紧随其后归属下个键的注释）。"""
+    for k in range(end - 1, start, -1):
+        s = lines[k].strip()
+        if s and not s.startswith("#") and lines[k][0] in " \t":
+            del lines[k]
+
+
 def set_top_level(lines: list[str], key: str, raw: str) -> None:
-    """替换顶层标量键的值（独占整行的注释不受影响）；键不存在则追加。"""
+    """替换顶层键的值（独占整行的注释不受影响）；键不存在则追加。
+
+    若原键采用块式列表或块式映射写法（冒号后无行内值），替换时会一并清理旧缩进内容行，
+    防止生成残余缩进行导致 YAML 语法损坏。
+    """
     pat = re.compile(rf"^(\s*){re.escape(key)}(\s*:\s*).*$")
     for i, line in enumerate(lines):
         m = pat.match(line)
         if m:
+            if not _split_inline(line):
+                end = _block_end(lines, i)
+                _remove_block_children(lines, i, end)
             lines[i] = f"{m.group(1)}{key}: {raw}"
             return
     if lines and lines[-1].strip():
@@ -101,24 +135,28 @@ def set_nested(lines: list[str], parent: str, child: str, raw: str) -> None:
 
 
 def unset_top_level(lines: list[str], key: str) -> None:
-    """删除顶层键：标量整行删除；映射（含流式 ``{}``）重置为 ``{}``。"""
+    """删除顶层键：标量与列表整块删除以恢复默认值；映射（含流式 ``{}``）重置为 ``{}``。"""
     blk = _find_block(lines, key)
     if blk is None:
         raise NotFoundError(f"配置里没有：{key}")
     start, end = blk
     inline = _split_inline(lines[start])
-    has_children = any(
-        lines[k].strip() and not lines[k].strip().startswith("#") and lines[k][0] in " \t"
+    child_lines = [
+        lines[k].strip()
         for k in range(start + 1, end)
+        if lines[k].strip() and not lines[k].strip().startswith("#") and lines[k][0] in " \t"
+    ]
+    is_block_list = bool(child_lines) and all(item.startswith("-") for item in child_lines)
+    is_mapping = (inline.startswith("{")) or (
+        not inline and bool(child_lines) and not is_block_list
     )
-    if (inline and inline[0] in "{[") or (not inline and has_children):
+    if is_mapping:
         lines[start] = lines[start].split(":", 1)[0] + ": {}"
         if not inline:  # 只删内容行，保留归属下个键的注释
-            for k in range(end - 1, start, -1):
-                s = lines[k].strip()
-                if s and not s.startswith("#"):
-                    del lines[k]
+            _remove_block_children(lines, start, end)
         return
+    if not inline and child_lines:
+        _remove_block_children(lines, start, end)
     del lines[start]
 
 
@@ -182,6 +220,7 @@ def apply_to_file(path: Path, key: str, raw: str | None) -> str:
 
 __all__ = [
     "apply_to_file",
+    "format_yaml_list",
     "parse_value",
     "set_nested",
     "set_top_level",

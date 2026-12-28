@@ -42,7 +42,7 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "doctor": ("doctor", "体检：检查前置条件（浏览器 / 网络 / 凭据等）"),
     "config": ("config", "查看 / 修改配置（如默认下载目录）"),
     "auth": ("auth", "凭据管理：登录录入 / 退出 / 查看状态"),
-    "course": ("course", "课程操作（列出可同步的课程）"),
+    "course": ("course", "课程操作（列课、退役与恢复）"),
     "sis": ("sis", "查询 SIS 课程信息与购物车（经学校 VPN）"),
     "submit": ("submit", "代提交作业（支持 Start New 追加提交）"),
     "status": ("status", "只读查询作业提交状态与成绩"),

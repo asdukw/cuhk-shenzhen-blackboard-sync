@@ -20,6 +20,7 @@ HELP = """只读查询 Blackboard 的作业提交状态、回执时间和文件�
 示例：
   bb-sync status                         查询全部课程
   bb-sync status --course CSC5010        只看指定课程（可重复）
+  bb-sync status --include-retired       临时包含配置里已退役的课程
   bb-sync status --all                   包含未提交 / Upcoming 项
   bb-sync --json status --course CSC5010 输出机器可读 JSON
   bb-sync status --headed                有头模式（首次登录 / 观察页面）
@@ -94,14 +95,20 @@ def status(
         False, "--keep-open", help="跑完保留后台浏览器（连续运行 / 调试用）"
     ),
     all_items: bool = typer.Option(False, "--all", help="包含未提交 / Upcoming 项"),
+    include_retired: bool = typer.Option(
+        False, "--include-retired", help="临时包含已退役课程（不取消配置里的 retired 状态）"
+    ),
 ) -> None:
     """查询作业提交状态。"""
     app_ctx: Context = ctx.obj
     console = app_ctx.console
+    settings, _config_path = app_ctx.load_settings()
 
     options = service.StatusOptions(
         console=console,
         courses=course or None,
+        retired=list(settings.retired),
+        include_retired=include_retired,
         headed=headed,
         keep_open=keep_open,
     )

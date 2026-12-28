@@ -169,6 +169,26 @@ class SavedFile:
         }
 
 
+@dataclass(frozen=True)
+class StaleCourse:
+    """达到退役提醒条件的长期未更新课程。"""
+
+    course: str  # 课程代码；没有代码时退回课程标题
+    course_id: str  # Blackboard 内部课程 ID
+    title: str  # 原始课程标题
+    inactive_days: int  # 距最近活跃日期的天数
+    last_activity_at: str  # 最近活跃日期（ISO 日期，YYYY-MM-DD）
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "course": self.course,
+            "course_id": self.course_id,
+            "title": self.title,
+            "inactive_days": self.inactive_days,
+            "last_activity_at": self.last_activity_at,
+        }
+
+
 @dataclass
 class SyncStats:
     """一次同步的统计结果。"""
@@ -181,6 +201,8 @@ class SyncStats:
     courses: list[str] = field(default_factory=list)
     #: 本次真正新落盘的文件（不含已存在 / dry-run），供末尾明细与 --json 使用
     files: list[SavedFile] = field(default_factory=list)
+    #: 达到退役提醒条件的长期未更新课程（供末尾低打扰提示与 --json 使用）
+    stale_courses: list[StaleCourse] = field(default_factory=list)
 
     def bump(self, status: str) -> None:
         key = status.replace("-", "_")
@@ -196,6 +218,7 @@ class SyncStats:
             "failed": self.failed,
             "courses": self.courses,
             "files": [saved.as_dict() for saved in self.files],
+            "stale_courses": [item.as_dict() for item in self.stale_courses],
         }
 
 
@@ -237,6 +260,7 @@ __all__ = [
     "DueStats",
     "FileItem",
     "SavedFile",
+    "StaleCourse",
     "StatusStats",
     "SubmissionItem",
     "SyncStats",

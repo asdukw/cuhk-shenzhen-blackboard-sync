@@ -27,6 +27,7 @@
 | `.browser-profile/<chrome\|edge>/` | 隔离的浏览器用户数据与登录态 |
 | `.browser-profile/leases/` | 多进程浏览器租约锁与会话元数据 |
 | `downloads/<sha256>.json` | 按课程目录与附件 URL 隔离的下载版本核验记录 |
+| `course_activity.json` | 各课程最近活跃日期与变更摘要（用于长期未更新退役提醒） |
 | `update-check.json` | 新版本检查结果缓存（24 小时 TTL） |
 | `browser.log` | 后台浏览器进程的标准输出与错误日志 |
 
@@ -44,7 +45,7 @@
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `BB_SYNC_HOME` | `~/.bb-sync` | 重定向运行时目录（配置、浏览器 profile、下载版本记录、更新缓存） |
-| `BB_SYNC_<KEY>` | 无 | 覆盖 `config.yaml` 中对应键（支持全部 6 个配置项） |
+| `BB_SYNC_<KEY>` | 无 | 覆盖 `config.yaml` 中对应键（支持全部 8 个配置项） |
 | `BB_SYNC_NO_UPDATE_CHECK` | 未设置 | 设为任意非空值时关闭命令成功后的自动更新检查 |
 | `CHROME_EXECUTABLE_PATH` | 未设置 | 显式指定本机 Chrome 或 Edge 可执行文件路径，跳过自动探测 |
 | `NO_COLOR` | 未设置 | 设为任意非空值时关闭终端 ANSI 着色 |
@@ -116,6 +117,8 @@ bb-sync config edit
 | --- | --- | --- | --- | --- |
 | `root` | `str`，默认 `"~/courses"` | `BB_SYNC_ROOT` | `run --root` / `due --root` | 课程资料与 `due.md` 的根目录 |
 | `include` | `"all" \| list[str]`，默认 `"all"` | `BB_SYNC_INCLUDE` | `run --course` / `due --course` / `course list --course` | 筛选要处理的课程代码 |
+| `retired` | `list[str]`，默认 `[]` | `BB_SYNC_RETIRED` | `run/due/status --include-retired` | 已退役课程列表，默认跳过（不删本地文件） |
+| `stale_days` | `int`（`>= 0`），默认 `30` | `BB_SYNC_STALE_DAYS` | 无 | 连续无更新提醒退役的天数阈值（`0` 关闭） |
 | `course_dirs` | `dict[str, str]`，默认 `{}` | `BB_SYNC_COURSE_DIRS` | 无 | 课程代码到本地文件夹名的显式映射 |
 | `keywords` | `dict[str, list[str]]`，见下文 | `BB_SYNC_KEYWORDS` | 无 | 内容区文件归类关键词 |
 | `announcements` | `bool`，默认 `true` | `BB_SYNC_ANNOUNCEMENTS` | 无 | 是否抓取并写入 `announcements.md` |
@@ -140,6 +143,24 @@ include: [CSC5010, DDA5002]
 ```
 
 设为 `all` 时同步账号下全部课程；设为列表时按课程代码（从课程标题提取，如 `CSC5010`）过滤，不存在的代码会被跳过。配置单个字符串（如 `include: CSC5010`）时，校验器会自动归一为单元素列表 `["CSC5010"]`。命令行传入一个或多个 `--course` 时覆盖本项。
+
+### retired
+
+```yaml
+retired: []
+
+retired: [CSC1001, MAT1001]
+```
+
+已退役的课程标识列表（支持课程代码、完整课程标题、本地目录名或内部 ID，大小写不敏感），独立于 `include` 管理。列在此处的课程默认在 `bb-sync run`、`bb-sync due` 与 `bb-sync status` 中跳过，不会删除已下载的本地文件；需要单次临时包含时在命令上加 `--include-retired`。可用 `bb-sync course retire <课程...>` 与 `bb-sync course unretire <课程...>` 幂等增删，也支持环境变量 `BB_SYNC_RETIRED`（如 `BB_SYNC_RETIRED="[CSC1001, MAT1001]"` 或单值 `CSC1001`）。
+
+### stale_days
+
+```yaml
+stale_days: 30
+```
+
+课程连续多少天未观察到任何更新（新下载/更新附件、公告变化、待办/作业变化或近期公告发布日期）且当前没有任何尚未到期的未来 deadline 时，在 `bb-sync run` 末尾向 stderr 输出低打扰的退役建议。合法范围为非负整数（`>= 0`）：设为 `0` 时关闭退役提醒；设为负数报 `ConfigError`（退出码 4）。支持环境变量 `BB_SYNC_STALE_DAYS`。
 
 ### course_dirs
 
@@ -192,6 +213,10 @@ max_depth: 3
 root: ~/University/courses
 
 include: [CSC5010, MDS5122]
+
+retired: [CSC1001]
+
+stale_days: 30
 
 course_dirs:
   CSC5010: AI
