@@ -41,6 +41,12 @@ class Settings(BaseModel):
     include: Literal["all"] | list[str] = "all"
     """同步哪些课程：``all`` 或课程代码列表。"""
 
+    retired: list[str] = Field(default_factory=list)
+    """已退役课程列表（课程代码或标题，独立于 include，默认同步与待办时跳过）。"""
+
+    stale_days: int = Field(default=30, ge=0)
+    """连续多少天无更新且无未到期任务时提示可退役（0 表示关闭提醒）。"""
+
     course_dirs: dict[str, str] = Field(default_factory=dict)
     """课程代码 → 本地文件夹名的显式映射。"""
 
@@ -65,6 +71,35 @@ class Settings(BaseModel):
             return "all"
         if isinstance(v, str) and v.lower() != "all":
             return [v]
+        return v
+
+    @field_validator("retired", mode="before")
+    @classmethod
+    def _normalize_retired(cls, v: Any) -> Any:
+        """允许 ``retired:`` 空值或单个标量写法，并清理元素首尾空白。"""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            text = v.strip()
+            return [text] if text else []
+        if isinstance(v, list):
+            cleaned: list[Any] = []
+            for item in v:
+                if isinstance(item, str):
+                    text = item.strip()
+                    if text:
+                        cleaned.append(text)
+                else:
+                    cleaned.append(item)
+            return cleaned
+        return v
+
+    @field_validator("stale_days", mode="before")
+    @classmethod
+    def _reject_bool_stale_days(cls, v: Any) -> Any:
+        """拒绝把布尔值误当整数（Python 中 bool 是 int 子类）。"""
+        if isinstance(v, bool):
+            raise ValueError("stale_days 必须是非负整数")
         return v
 
     @field_validator("course_dirs", mode="before")
@@ -99,6 +134,12 @@ root: ~/courses
 
 # 同步哪些课程：all = 全部，或列表如 [CSC5010, DDA5002]
 include: all
+
+# 已退役的课程列表（如 [CSC1001, MAT1001]）：默认同步与待办时跳过，不删除本地文件
+retired: []
+
+# 课程连续多少天无更新且无未到期任务时提示可退役（0 = 关闭提醒）
+stale_days: 30
 
 # 课程代码 -> 本地文件夹名 的显式映射（未列出的自动命名）
 course_dirs: {}

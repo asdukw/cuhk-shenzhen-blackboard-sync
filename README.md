@@ -110,9 +110,9 @@ bb-sync --json run --dry-run
 
 | 命令 | 作用 |
 | --- | --- |
-| `bb-sync run` | 增量同步全部课程、更新 `announcements.md` 与 `due.md`（支持 `--course` / `--dry-run` / `--root`） |
+| `bb-sync run` | 增量同步全部课程、更新 `announcements.md` 与 `due.md`（支持 `--course` / `--include-retired` / `--dry-run` / `--root`） |
 | `bb-sync due` | 仅整理待办清单到 `due.md` |
-| `bb-sync course list` | 列出账号下可同步的课程 |
+| `bb-sync course list` / `retire` / `unretire` | 列出课程（含 `[retired]` 状态）或管理已退役课程列表 |
 | `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业回执（`--all` 含未提交项） |
 | `bb-sync submit --url "<地址>" --file <文件>` | 预览作业提交计划（加 `--yes` 提交，`--resubmit --yes` 追加新 attempt） |
 | `bb-sync sis course MDS5111 --term next` | 经 VPN 只读查询 SIS 课程详情 |

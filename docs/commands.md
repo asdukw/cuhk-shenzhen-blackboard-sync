@@ -28,6 +28,7 @@ Windows PowerShell：
 ```powershell
 bb-sync run
 bb-sync run --course CSC5010 --course DDA5002
+bb-sync run --include-retired
 bb-sync run --dry-run
 bb-sync run --root "D:/University/courses"
 bb-sync run --headed --keep-open
@@ -38,6 +39,7 @@ macOS zsh / bash：
 ```bash
 bb-sync run
 bb-sync run --course CSC5010 --course DDA5002
+bb-sync run --include-retired
 bb-sync run --dry-run
 bb-sync run --root ~/University/courses
 bb-sync run --headed --keep-open
@@ -65,15 +67,20 @@ bb-sync run --headed --keep-open
 
 有公告的课程会生成 `announcements.md`；没有公告的课程不生成该文件。修改默认下载目录或课程文件夹命名见 [config.md](config.md)。
 
-### 生成待办清单（due）与列课（course list）
+### 生成待办清单（due）与课程管理（course）
 
-`bb-sync due` 仅扫描课程主页的 Due / To Do 模块与课程公告，更新 `<root>/due.md`，不下载课件也不写入 `announcements.md`。`bb-sync course list` 列出账号下可同步的课程代码、标题与本地目录名。
+`bb-sync due` 仅扫描课程主页的 Due / To Do 模块与课程公告，更新 `<root>/due.md`，不下载课件也不写入 `announcements.md`。`bb-sync course list` 列出账号下全部课程的代码、标题、本地目录名与退役状态（已退役课程标记为 `[retired]`）。
+
+对于已结课的往期课程，可用 `bb-sync course retire` 将其加入配置文件的 `retired` 列表：默认在 `run`、`due`、`status` 中跳过（不删除本地已下载文件）；需要临时包含时加 `--include-retired`，或用 `bb-sync course unretire` 恢复。当一门未退役课程连续达到 `stale_days`（默认 30 天）无更新且当前没有尚未到期的未来 deadline 时，`bb-sync run` 会在末尾向 stderr 输出低打扰退役建议。
 
 ```shell
 bb-sync due
 bb-sync due --course CSC5010
+bb-sync due --include-retired
 bb-sync due --root ~/University/courses
 bb-sync course list
+bb-sync course retire CSC1001 MAT1001
+bb-sync course unretire CSC1001
 ```
 
 `due.md` 按「已逾期、今天、明天、未来 7 天、之后、日期未知、已过期事件」分组排列，包含公告中带日期的课堂测验（`【测验】`）、考试（`【考试】`）与作业截止时间（`【作业】`）。考完的测验与考试归入「已过期事件」并保留 7 天。
