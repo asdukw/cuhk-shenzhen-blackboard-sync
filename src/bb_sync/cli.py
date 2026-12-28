@@ -16,6 +16,7 @@
     bb-sync run                    # 增量同步全部课程
     bb-sync run --course CSC5010   # 只同步一门课
     bb-sync --json course list     # 机器可读地列出课程
+    bb-sync --json grades          # 机器可读地查询成绩
     bb-sync submit --url <作业页> --file <文件> --yes   # 代提交作业
     bb-sync config set root ~/University/courses
     bb-sync doctor
@@ -46,6 +47,7 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "sis": ("sis", "查询 SIS 课程信息与购物车（经学校 VPN）"),
     "submit": ("submit", "代提交作业（支持 Start New 追加提交）"),
     "status": ("status", "只读查询作业提交状态与成绩"),
+    "grades": ("grades", "只读查询各课程成绩与总评"),
     "cte": ("cte", "一键完成 OCTE 课程评教"),
     "skill": ("skill", "管理随包分发的 agent skill"),
     "browser": ("browser", "浏览器后端：查看状态 / 关闭后台实例"),
@@ -53,7 +55,7 @@ SUBCOMMANDS: dict[str, tuple[str, str]] = {
 
 #: 扁平命令（无下级子命令）：模块里直接定义 ``<name>_cmd`` 函数，
 #: 其余模块用 ``app = typer.Typer(...)`` 声明为命令组
-FLAT_COMMANDS = frozenset({"run", "due", "doctor", "submit", "status", "cte"})
+FLAT_COMMANDS = frozenset({"run", "due", "doctor", "submit", "status", "grades", "cte"})
 
 
 def _ensure_skill_silently() -> None:

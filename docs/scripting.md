@@ -55,7 +55,7 @@ fi
 
 ## 命令 JSON 输出参考
 
-下表覆盖全部 12 个子命令组在 `--json` 下的 stdout 输出格式：
+下表覆盖全部 13 个子命令组在 `--json` 下的 stdout 输出格式：
 
 | 命令 | stdout JSON 结构 | 说明 |
 | --- | --- | --- |
@@ -67,6 +67,7 @@ fi
 | `submit`（预览，无 `--yes`） | `{"course_id","content_id","url","files","resubmit","submitted"}` | `submitted` 恒为 `false`，不含 `page_url` 与 `message` |
 | `submit --yes` | `{"course_id","content_id","url","files","resubmit","submitted","page_url","message"}` | 站点回执确认后 `submitted` 为 `true`；`resubmit` 表示是否启用 Start New 追加提交 |
 | `status` | `{"courses","failed","total","items"}` | `items` 元素含 `course_id`、`course_code`、`course_title`、`title`、`status`（`submitted` / `graded` / `grading` / `upcoming` / `unknown`）、`due_text`、`last_activity`、`grade`、`points_possible`、`content_id`、`submitted_at`、`files`；默认省略 `upcoming`，加 `--all` 才包含 |
+| `grades` | `{"courses","failed","total"}` | `courses` 元素含 `course_id`、`course_code`、`course_title`、`path`、`items`、`total`、`weighted_total`；`items` 元素含 `course_id`、`course_code`、`course_title`、`title`、`status`（同 `status` 命令的机器值）、`grade`、`points_possible`、`weight`、`category`、`due_text`、`last_activity`、`published`（布尔）、`feedback`；`total` / `weighted_total` 为 `{"title","grade","points_possible","weight"}` 或 `null`；`path` 仅在 `--write` 实际落盘时为绝对路径，否则为空字符串 |
 | `sis course` | `{"term":{"code","label"},"career":{"code","label"},"courses"}` | 每门课含 `code`、`title`、`units`、`grading_basis`、`description`、`textbook`、`sections`；每个教学班含 `section`、`component`、`class_number`、`status`、`campus`、`instruction_mode`、`capacity`、`enrolled`、`available_seats`、`waitlist_capacity`、`waitlist_total`、`consent`、`meetings`（`days_times` / `room` / `instructor` / `dates`） |
 | `sis cart` | `{"term","count","items"}` | `items` 元素含 `course_code`、`title`、`section`、`component`、`class_number`、`days_times`、`room`、`instructor`、`units`、`status` |
 | `sis add` / `sis remove` | `{"action","term","message","hint","count","items"}` | `action` 为 `add` 或 `remove`，`items` 结构同 `sis cart`；SIS 拒绝时命令以退出码 1 结束、stdout 为空，错误与中文建议走 stderr |

@@ -45,6 +45,7 @@ uv run pyright
 - `tests/test_sis.py`：SIS 课程查询与购物车的纯解析与 CLI 契约。
 - `tests/test_skill.py`：随包 agent skill 的安装、状态检查、哈希防覆盖与自动更新。
 - `tests/test_status.py`：作业提交状态与回执的纯解析与 CLI 契约。
+- `tests/test_grades.py`：My Grades 成绩与总评的纯解析、页面变体、`grades` CLI 契约与 `--write` 落盘。
 - `tests/test_submit.py`：作业页 URL 解析、预览与 `--resubmit` 提交流程的 CLI 契约。
 - `tests/test_update_e2e.py`：自动更新提示的通道行为。
 

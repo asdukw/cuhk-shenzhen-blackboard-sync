@@ -247,6 +247,116 @@ class DueStats:
         }
 
 
+@dataclass(frozen=True)
+class GradeSummary:
+    """My Grades 底部的总评行（``Total`` / ``Weighted Total``）。
+
+    ``status`` 解析把这两行当成噪声丢弃，因为作业状态不需要它们；成绩查询则要
+    把总评保留下来，所以单独建模，并保留页面原始字符串，避免擅自做数值换算。
+    """
+
+    title: str
+    grade: str = ""
+    points_possible: str = ""
+    weight: str = ""
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "title": self.title,
+            "grade": self.grade,
+            "points_possible": self.points_possible,
+            "weight": self.weight,
+        }
+
+
+@dataclass(frozen=True)
+class GradeItem:
+    """My Grades 里可评分的一行（不含 Total / Weighted Total 总评行）。"""
+
+    course_id: str
+    course_code: str
+    course_title: str
+    title: str
+    status: str = "unknown"  # 与 status 命令一致：submitted / graded / grading / upcoming / unknown
+    grade: str = ""
+    points_possible: str = ""
+    weight: str = ""
+    category: str = ""
+    due_text: str = ""
+    last_activity: str = ""
+    published: bool = False  # 页面显式标记优先，否则按是否有分数推断
+    feedback: str = ""
+
+    @property
+    def course_label(self) -> str:
+        return self.course_code or self.course_title or self.course_id
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "course_id": self.course_id,
+            "course_code": self.course_code,
+            "course_title": self.course_title,
+            "title": self.title,
+            "status": self.status,
+            "grade": self.grade,
+            "points_possible": self.points_possible,
+            "weight": self.weight,
+            "category": self.category,
+            "due_text": self.due_text,
+            "last_activity": self.last_activity,
+            "published": self.published,
+            "feedback": self.feedback,
+        }
+
+
+@dataclass
+class CourseGrades:
+    """一门课在 My Grades 里的成绩项与总评。"""
+
+    course_id: str
+    course_code: str
+    course_title: str
+    items: list[GradeItem] = field(default_factory=list)
+    total: GradeSummary | None = None
+    weighted_total: GradeSummary | None = None
+    #: ``--write`` 实际落盘的绝对路径；未写入时为空字符串
+    path: str = ""
+
+    @property
+    def course_label(self) -> str:
+        return self.course_code or self.course_title or self.course_id
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "course_id": self.course_id,
+            "course_code": self.course_code,
+            "course_title": self.course_title,
+            "items": [item.as_dict() for item in self.items],
+            "total": self.total.as_dict() if self.total else None,
+            "weighted_total": self.weighted_total.as_dict() if self.weighted_total else None,
+            "path": self.path,
+        }
+
+
+@dataclass
+class GradesStats:
+    """一次 ``bb-sync grades`` 的结果。"""
+
+    courses: list[CourseGrades] = field(default_factory=list)
+    failed: int = 0  # My Grades 读取失败的课程数
+
+    @property
+    def total(self) -> int:
+        return sum(len(course.items) for course in self.courses)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "courses": [course.as_dict() for course in self.courses],
+            "failed": self.failed,
+            "total": self.total,
+        }
+
+
 __all__ = [
     "ADFS_NEXT",
     "ADFS_PASS",
@@ -256,9 +366,13 @@ __all__ = [
     "BASE",
     "LOGIN_URL",
     "Course",
+    "CourseGrades",
     "DueItem",
     "DueStats",
     "FileItem",
+    "GradeItem",
+    "GradeSummary",
+    "GradesStats",
     "SavedFile",
     "StaleCourse",
     "StatusStats",

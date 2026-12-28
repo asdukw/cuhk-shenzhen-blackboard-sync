@@ -6,19 +6,19 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/bb_sync/cli.py` | CLI 入口：组装全局选项、`LazyGroup` 延迟注册 12 个子命令组、统一异常捕获与退出码映射 |
+| `src/bb_sync/cli.py` | CLI 入口：组装全局选项、`LazyGroup` 延迟注册 13 个子命令组、统一异常捕获与退出码映射 |
 | `src/bb_sync/context.py` | 全局运行时上下文（`--json` / `--quiet` / `--verbose` / `--config`），延迟加载配置与输出组件 |
 | `src/bb_sync/paths.py` | 运行时根目录 `BB_SYNC_HOME`（默认 `~/.bb-sync`）与 `config.yaml` 查找顺序 |
 | `src/bb_sync/creds.py` | 系统钥匙串（keyring）凭据读写与账号脱敏 |
-| `src/bb_sync/commands/` | 12 个子命令模块，按命令拆分：`run`、`due`、`doctor`、`config`、`auth`、`course`、`sis`、`submit`、`status`、`cte`、`skill`、`browser` |
-| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步与待办编排）、`due`（`due.md` 合并与渲染）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（24 小时缓存的新版本提示） |
-| `src/bb_sync/blackboard/` | Blackboard 站点交互：`login`（ADFS SSO）、`scraper`（课程、内容区、公告与待办抓取）、`downloader`（版本核验、冲突保护与流式下载）、`submitter`（作业上传与 Start New 追加提交）、`status`（My Grades 与提交回执查询）、`models`（领域模型与序列化） |
+| `src/bb_sync/commands/` | 13 个子命令模块，按命令拆分：`run`、`due`、`doctor`、`config`、`auth`、`course`、`sis`、`submit`、`status`、`grades`、`cte`、`skill`、`browser` |
+| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步、待办与成绩编排）、`due`（`due.md` 合并与渲染）、`grades`（`grades.md` 渲染与原子写入）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（24 小时缓存的新版本提示） |
+| `src/bb_sync/blackboard/` | Blackboard 站点交互：`login`（ADFS SSO）、`scraper`（课程、内容区、公告与待办抓取）、`downloader`（版本核验、冲突保护与流式下载）、`submitter`（作业上传与 Start New 追加提交）、`status`（My Grades 与提交回执查询）、`grades`（My Grades 成绩与总评只读抓取）、`grades_parsing`（成绩纯解析）、`models`（领域模型与序列化） |
 | `src/bb_sync/sis/` | SIS 站点交互：`client`（VPN + ADFS 登录、Class Search 与 Shopping Cart 操作）、`parsing`（页面解析与拒收提示）、`models`（查询与购物车模型） |
 | `src/bb_sync/octe/` | OCTE 评教交互：`client`（复用 ADFS 登录态调用 `/admin-api/cte/**`）、`survey`（问卷答卷与提交负载构建） |
 | `src/bb_sync/browser/launcher.py` | 本机 Chrome / Edge 探测、分离启动、CDP 接入、隔离 profile、多进程会话租约与控制锁 |
 | `src/bb_sync/browser/errors.py` | 基于 MRO 类名与模块前缀识别 Playwright `TargetClosedError`，运行期不导入 Playwright |
 | `skills/bb-sync/` | 随包分发的 agent skill 规范源；Hatch 构建 wheel 时通过 `pyproject.toml` 复制到 `bb_sync/skills/bb-sync` |
-| `tests/` | 全离线测试套件，含 `conftest.py` 与 7 个测试模块（完整清单见 [testing.md](testing.md)） |
+| `tests/` | 全离线测试套件，含 `conftest.py` 与按职责拆分的测试模块（完整清单见 [testing.md](testing.md)） |
 | `scripts/debug_*.py` | 连接真实站点的手工调试脚本，不属于自动化测试套件 |
 | `docs/` | 面向用户与贡献者的技术文档：`commands.md`、`config.md`、`scripting.md`、`architecture.md`、`testing.md` |
 
@@ -105,7 +105,7 @@
 
 `bb-sync` 仅适配香港中文大学（深圳）的三个站点，不为其他站点引入通用化假设：
 
-- Blackboard（`bb.cuhk.edu.cn`）：`run`、`due`、`course list`、`status` 仅执行只读访问；`submit` 默认预览，必须显式传入 `--yes` 才上传并点击提交，已有提交记录时需显式传入 `--resubmit --yes` 才点击 `Start New` 追加新 attempt。
+- Blackboard（`bb.cuhk.edu.cn`）：`run`、`due`、`course list`、`status`、`grades` 仅执行只读访问；`grades --write` 只写本地课程目录的 `grades.md`。`submit` 默认预览，必须显式传入 `--yes` 才上传并点击提交，已有提交记录时需显式传入 `--resubmit --yes` 才点击 `Start New` 追加新 attempt。
 - SIS（`vpn.cuhk.edu.cn` + `sis.cuhk.edu.cn`）：`sis course` 与 `sis cart` 仅执行只读查询；`sis add` 与 `sis remove` 仅修改 Enrollment Shopping Cart，不点击最终 Enroll，不影响已选上的课程。购物车表单通过当前帧 URL 提交，避免使用 PeopleSoft 页面中过期的 VPN 重写 token。
 - OCTE（`octe.cuhk.edu.cn`）：`cte` 复用隔离 profile 中的 ADFS 登录态，读取 `localStorage.ACCESS_TOKEN` 后通过同源 `page.request` 调用 `/admin-api/cte/**` 接口（绕开前端页面的反调试拦截）。提交后不可撤回，提交前支持 `--dry-run` 预览。
 
