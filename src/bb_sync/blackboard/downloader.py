@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hashlib
 import inspect
 import json
@@ -78,8 +79,16 @@ _PLACEHOLDER_NAMES = frozenset({"download", "untitled", "link"})
 #: 这些目录本来就不参与课程索引；在遍历层剪枝，避免进入 .venv/.git 白扫文件。
 _INDEX_IGNORED_DIRS = frozenset({".git", ".venv"})
 
-#: 未完成下载的临时文件后缀；``build_index`` 会忽略它
+#: 未完成下载的临时文件前缀与后缀；``build_index`` 会忽略 ``.part``，陈旧的
+#: ``.bb-sync-*.part`` 会在下次非 dry-run 同步时自动清理
+PART_PREFIX = ".bb-sync-"
 PART_SUFFIX = ".part"
+
+#: 认定为陈旧孤儿分片的最小修改间隔（秒，10 分钟；避开并发会话正在写入的分片）
+STALE_PART_AGE_S = 600.0
+
+#: 收到 KeyboardInterrupt 等 BaseException 时取消浏览器下载的短超时上限（秒）
+_INTERRUPT_CANCEL_TIMEOUT_S = 1.5
 
 #: 判断类型/去重所需的最少字节数（覆盖 ipynb 的 ``"cells"`` 探测窗口）
 SNIFF_BYTES = 4096
@@ -265,6 +274,55 @@ def _iter_pruned_paths(course_dir: Path) -> Iterator[Path]:
             for child in child_entries:
                 yield Path(child.path)
             stack.append(child_dir)
+
+
+def cleanup_stale_parts(
+    course_dir: Path,
+    *,
+    max_age_s: float = STALE_PART_AGE_S,
+    now: float | None = None,
+) -> int:
+    """清理课程目录下陈旧的 ``.bb-sync-*.part`` 孤儿分片，返回实际删除数。
+
+    只清理同时满足 ``.bb-sync-`` 前缀、``.part`` 后缀且修改时间早于 ``max_age_s``
+    的文件，绝不碰用户自己的 ``.part`` 文件或其他并发会话正在写入的新鲜分片；
+    同时复用 :func:`_iter_pruned_paths` 跳过 ``.git`` / ``.venv`` 目录。
+    """
+    if not course_dir.exists() or _INDEX_IGNORED_DIRS.intersection(course_dir.parts):
+        return 0
+    current = time.time() if now is None else now
+    removed = 0
+    for path in _iter_pruned_paths(course_dir):
+        if (
+            not path.is_file()
+            or not path.name.startswith(PART_PREFIX)
+            or not path.name.endswith(PART_SUFFIX)
+        ):
+            continue
+        try:
+            age = current - path.stat().st_mtime
+        except OSError:
+            continue
+        if age < max_age_s:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _unlink_part(part: Path) -> None:
+    """删除临时 ``.part`` 文件；Windows 上若遇未回收句柄占用，先 ``gc.collect()`` 再重试一次。"""
+    try:
+        part.unlink(missing_ok=True)
+    except PermissionError:
+        gc.collect()
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def build_index(course_dir: Path) -> dict[str, Path]:
@@ -635,12 +693,14 @@ async def _wait_and_save_download_impl(
     last_progress_mono = started_mono
     last_bytes = 0
     failure_task: asyncio.Task[str | None] = asyncio.create_task(impl.failure())
+    download_finished = False
     should_delete = False
 
     try:
         while True:
             done, _ = await asyncio.wait({failure_task}, timeout=poll_interval_s)
             if done:
+                download_finished = True
                 reason = failure_task.result()
                 should_delete = True
                 if reason:
@@ -661,10 +721,12 @@ async def _wait_and_save_download_impl(
 
             if stalled_for >= stall_timeout_s:
                 await _abort_download_impl(impl, failure_task, control_timeout_s)
+                download_finished = True
                 should_delete = True
                 raise TimeoutError(f"浏览器下载停滞超时（{int(stall_timeout_s)}s 无进度）")
             if elapsed >= max_timeout_s:
                 await _abort_download_impl(impl, failure_task, control_timeout_s)
+                download_finished = True
                 should_delete = True
                 raise TimeoutError(f"浏览器下载超时（超过 {int(max_timeout_s)}s）")
 
@@ -672,6 +734,17 @@ async def _wait_and_save_download_impl(
     except Exception as exc:
         if is_target_closed(exc):
             should_delete = False
+        raise
+    except BaseException:
+        # KeyboardInterrupt 等中断：先短超时取消 Chrome 正在进行的下载，释放连接与 .crdownload 句柄
+        should_delete = False
+        if not download_finished:
+            with contextlib.suppress(Exception):
+                await _abort_download_impl(
+                    impl,
+                    failure_task,
+                    min(_INTERRUPT_CANCEL_TIMEOUT_S, control_timeout_s),
+                )
         raise
     finally:
         if not failure_task.done():
@@ -826,7 +899,7 @@ class DownloadSession:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         descriptor, filename = tempfile.mkstemp(
-            prefix=".bb-sync-", suffix=PART_SUFFIX, dir=target.parent
+            prefix=PART_PREFIX, suffix=PART_SUFFIX, dir=target.parent
         )
         os.close(descriptor)
         part = Path(filename)
@@ -912,8 +985,7 @@ class DownloadSession:
             _remember(index, target.name, target, written)
             return ("downloaded", target.name)
         finally:
-            with contextlib.suppress(OSError):
-                part.unlink()
+            _unlink_part(part)
 
     def _replace(self, part: Path, destination: Path, name: str) -> None:
         """原子替换目标文件；被阅读器占用时给出可重试的错误。"""
@@ -1099,8 +1171,7 @@ class DownloadSession:
             self._body_url = str(getattr(download, "url", "") or url)
             return True
         except Exception as exc:
-            with contextlib.suppress(OSError):
-                part.unlink()
+            _unlink_part(part)
             if is_target_closed(exc):
                 raise
             if isinstance(exc, TimeoutError):
@@ -1244,12 +1315,15 @@ __all__ = [
     "DownloadSession",
     "HW_NUM",
     "LARGE_FILE_NOTICE_BYTES",
+    "PART_PREFIX",
     "PART_SUFFIX",
     "PROBE_TIMEOUT_MS",
     "SIZE_DEDUP_THRESHOLD",
     "SNIFF_BYTES",
+    "STALE_PART_AGE_S",
     "build_index",
     "category_dir",
+    "cleanup_stale_parts",
     "relative_path",
     "sniff_ext",
 ]

@@ -251,6 +251,8 @@ def sync_course(
         (" 个文件", STYLE_MUTED),
     )
 
+    if not options.dry_run:
+        downloader.cleanup_stale_parts(course_dir)
     index = downloader.build_index(course_dir)
     label = course.code or course.title
     for item in uniq.values():

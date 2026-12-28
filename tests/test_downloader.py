@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1672,3 +1674,170 @@ def test_download_progress_tty_vs_non_tty_quiet_json(
     monkeypatch.undo()
     plain_console = Console()
     assert plain_console.is_err_tty is False
+
+
+# ---------------------------------------------------------------- 中断取消与孤儿分片清理
+
+
+def test_browser_download_keyboard_interrupt_cancels_and_propagates(tmp_path: Path) -> None:
+    """下载中途收到 KeyboardInterrupt 时主动取消 Chrome 下载、清理 .part 并原样向上传播。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+    from bb_sync.core.output import Console
+
+    class _InterruptConsole(Console):
+        def line(self, *segments: tuple[str, str]) -> None:
+            raise KeyboardInterrupt()
+
+    artifact = tmp_path / "artifacts" / "guid-interrupt"
+    impl = _AsyncFakeDownloadImpl(artifact_path=artifact, hang_forever=True)
+    page = _FakePage(download=_AsyncFakeDownload(impl))
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": "999999"})
+    )
+    session = DownloadSession(
+        page,
+        request,
+        _InterruptConsole(),
+        stall_timeout_ms=5000,
+        max_timeout_ms=10000,
+        control_timeout_ms=500,
+        poll_interval_s=0.02,
+        progress_delay_s=0.03,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        session.download_item(_file_item("Lecture 5_LLMs.pdf"), tmp_path, dry_run=False)
+
+    assert impl.canceled is True
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_cleanup_stale_parts_removes_only_stale_bb_sync_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """仅清理超过阈值的 .bb-sync-*.part 孤儿分片，保留新鲜分片、非前缀分片与 .git 内文件；dry-run 不删除。"""
+    from bb_sync.blackboard import scraper
+    from bb_sync.blackboard.downloader import (
+        STALE_PART_AGE_S,
+        DownloadSession,
+        cleanup_stale_parts,
+    )
+    from bb_sync.blackboard.models import Course, SyncStats
+    from bb_sync.core.config import Settings
+    from bb_sync.core.output import Console
+    from bb_sync.core.service import SyncOptions, sync_course
+
+    now = time.time()
+    old_mtime = now - (STALE_PART_AGE_S + 120)
+    fresh_mtime = now - 30
+
+    lectures = tmp_path / "lectures"
+    lectures.mkdir()
+    stale_part = lectures / ".bb-sync-old1.part"
+    fresh_part = lectures / ".bb-sync-active.part"
+    user_part = lectures / "other-tool.part"
+    normal_pdf = lectures / ".bb-sync-doc.pdf"
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    git_part = git_dir / ".bb-sync-ignored.part"
+
+    for p, mtime in (
+        (stale_part, old_mtime),
+        (fresh_part, fresh_mtime),
+        (user_part, old_mtime),
+        (normal_pdf, old_mtime),
+        (git_part, old_mtime),
+    ):
+        p.write_bytes(b"tmp")
+        os.utime(p, (mtime, mtime))
+
+    # dry-run 同步不能清理任何文件
+    monkeypatch.setattr(scraper, "collect_menu_links", lambda page, course: [])
+    course = Course(bb_id="_1_1", title="MDS5110:NLP")
+    dry_opts = SyncOptions(
+        settings=Settings(),
+        config_path=tmp_path / "config.yaml",
+        root=tmp_path,
+        console=Console(quiet=True),
+        dry_run=True,
+    )
+    sync_course(
+        object(),
+        course,
+        tmp_path,
+        dry_opts,
+        SyncStats(),
+        DownloadSession(object(), object()),
+    )
+    assert stale_part.exists()
+
+    # 真实同步（或直接调用 cleanup_stale_parts）只删除陈旧 .bb-sync-*.part
+    removed = cleanup_stale_parts(tmp_path, now=now)
+    assert removed == 1
+    assert not stale_part.exists()
+    assert fresh_part.exists()
+    assert user_part.exists()
+    assert normal_pdf.exists()
+    assert git_part.exists()
+
+    # 再次重建陈旧分片，验证非 dry-run 的 sync_course 自动调用清理
+    stale_part.write_bytes(b"tmp")
+    os.utime(stale_part, (old_mtime, old_mtime))
+    real_opts = SyncOptions(
+        settings=Settings(),
+        config_path=tmp_path / "config.yaml",
+        root=tmp_path,
+        console=Console(quiet=True),
+        dry_run=False,
+    )
+    sync_course(
+        object(),
+        course,
+        tmp_path,
+        real_opts,
+        SyncStats(),
+        DownloadSession(object(), object()),
+    )
+    assert not stale_part.exists()
+
+
+def test_download_item_part_unlink_retries_after_gc_on_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows 上删除 .part 首次遇 PermissionError 时应先 gc.collect() 再重试删除，且不掩盖原异常。"""
+    from bb_sync.blackboard import downloader
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    events: list[str] = []
+    real_unlink = Path.unlink
+    real_collect = downloader.gc.collect
+    failed_once = False
+
+    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        nonlocal failed_once
+        if self.name.startswith(".bb-sync-") and self.name.endswith(".part") and not failed_once:
+            failed_once = True
+            events.append("unlink_perm_error")
+            raise PermissionError("file in use")
+        if self.name.startswith(".bb-sync-") and self.name.endswith(".part"):
+            events.append("unlink_ok")
+        real_unlink(self, missing_ok=missing_ok)
+
+    def tracked_collect() -> int:
+        events.append("gc_collect")
+        return real_collect()
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    monkeypatch.setattr(downloader.gc, "collect", tracked_collect)
+
+    request = _RecordingRequestContext(
+        head=_DisposableAPIResponse(headers={"content-length": "100"}),
+        get=RuntimeError("network down"),
+    )
+    session = DownloadSession(_FakePage(error=RuntimeError("no browser")), request)
+
+    with pytest.raises(NetworkError):
+        session.download_item(_file_item("Doc.pdf"), tmp_path, dry_run=False)
+
+    assert events[:3] == ["unlink_perm_error", "gc_collect", "unlink_ok"]
+    assert not list(tmp_path.rglob("*.part"))
