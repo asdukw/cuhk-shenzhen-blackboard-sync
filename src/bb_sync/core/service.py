@@ -421,7 +421,7 @@ def run_sync(options: SyncOptions) -> SyncStats:
         announcements = _load_announcements(page, courses, console)
         _print_plan(console, courses, options.root, options.dry_run)
 
-        downloads = downloader.DownloadSession(page, ctx.request)
+        downloads = downloader.DownloadSession(page, ctx.request, options.console)
         for course in courses:
             stats.courses.append(course.code or course.title)
             course_announcements = (
