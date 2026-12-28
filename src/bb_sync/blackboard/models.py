@@ -6,13 +6,10 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 
+from bb_sync.browser.adfs import ADFS_NEXT, ADFS_PASS, ADFS_SUBMIT, ADFS_USER
+
 BASE = "https://bb.cuhk.edu.cn"
 
-#: ADFS 页面元素选择器
-ADFS_USER = "input[name='userNameInput'], #userNameInput"
-ADFS_PASS = "input[name='PasswordInput'], #passwordInput"
-ADFS_NEXT = "#nextButton, #submitButton"  # 第一页「下一步」
-ADFS_SUBMIT = "#submitButton, #nextButton, span.submit"  # 密码页「登录」
 LOGIN_URL = f"{BASE}/webapps/login/"
 
 _PORTAL_HOME = f"{BASE}/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"

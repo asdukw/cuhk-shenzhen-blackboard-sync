@@ -306,7 +306,9 @@ def test_scrape_grade_rows_propagates_target_closed_from_suppressed_evaluate(
     from bb_sync.core.output import Console
 
     error = _fake_target_closed()
-    monkeypatch.setattr("bb_sync.core.status.parse_grade_rows", lambda raw, course: [])
+    monkeypatch.setattr(
+        "bb_sync.blackboard.status_parsing.parse_grade_rows", lambda raw, course: []
+    )
     with pytest.raises(Exception) as got:
         status_scraper.scrape_grade_rows(
             _GradePage(evaluate_error=error),  # type: ignore[arg-type]

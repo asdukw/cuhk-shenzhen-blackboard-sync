@@ -437,23 +437,16 @@ def test_service_list_courses_accepts_course_list_options(
     """service.list_courses 使用 CourseListOptions，正确透传 headed/keep_open 并计算 slug。"""
     calls: dict[str, object] = {}
 
-    class _NullCtx:
+    class _PageCtx:
         def __enter__(self) -> object:
             return object()
 
         def __exit__(self, *_exc: object) -> bool:
             return False
 
-    class _ConnectCtx:
-        def __enter__(self) -> tuple[object, object, object]:
-            return (object(), object(), object())
-
-        def __exit__(self, *_exc: object) -> bool:
-            return False
-
-    def _fake_session(_console: object, *, headed: bool = False, keep_open: bool = False):
+    def _fake_open_page(_console: object, *, headed: bool = False, keep_open: bool = False):
         calls["session"] = (headed, keep_open)
-        return _NullCtx()
+        return _PageCtx()
 
     def _fake_login(_page: object, _console: object, *, headed: bool = False) -> None:
         calls["login_headed"] = headed
@@ -462,9 +455,7 @@ def test_service_list_courses_accepts_course_list_options(
         calls["include"] = include
         return [Course(bb_id="_1_1", title="CSC5010 Artificial Intelligence")]
 
-    monkeypatch.setattr(service.launcher, "browser_session", _fake_session)
-    monkeypatch.setattr(service, "sync_playwright", lambda: _NullCtx())
-    monkeypatch.setattr(service.launcher, "connect", lambda *_args, **_kwargs: _ConnectCtx())
+    monkeypatch.setattr(service.launcher, "open_page", _fake_open_page)
     monkeypatch.setattr(service, "ensure_login", _fake_login)
     monkeypatch.setattr(service.scraper, "scrape_courses", _fake_scrape)
 

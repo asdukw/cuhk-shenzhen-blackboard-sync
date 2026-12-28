@@ -11,8 +11,6 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from playwright.sync_api import sync_playwright
-
 from bb_sync.browser import launcher
 from bb_sync.core.errors import BbSyncError, UsageError
 from bb_sync.core.output import Console
@@ -202,13 +200,9 @@ def evaluate_pending(client: CteClient, options: CteOptions) -> CteResult:
 
 def run_cte(options: CteOptions) -> CteResult:
     """启动隔离浏览器、打开 OCTE 并完成待评教问卷编排。"""
-    with (
-        launcher.browser_session(
-            options.console, headed=options.headed, keep_open=options.keep_open
-        ) as session,
-        sync_playwright() as p,
-        launcher.connect(p, session) as (_browser, _context, page),
-    ):
+    with launcher.open_page(
+        options.console, headed=options.headed, keep_open=options.keep_open
+    ) as page:
         client = CteClient(page, options.console)
         client.open()
         return evaluate_pending(client, options)

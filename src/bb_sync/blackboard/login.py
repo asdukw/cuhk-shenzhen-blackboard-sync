@@ -15,14 +15,8 @@ from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync import ISSUES_URL, paths
-from bb_sync.blackboard.models import (
-    _PORTAL_HOME,
-    ADFS_NEXT,
-    ADFS_PASS,
-    ADFS_SUBMIT,
-    ADFS_USER,
-    LOGIN_URL,
-)
+from bb_sync.blackboard.models import _PORTAL_HOME, LOGIN_URL
+from bb_sync.browser.adfs import read_adfs_error, submit_adfs_login
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
@@ -131,25 +125,17 @@ def _perform_login(page: Page, username: str, password: str) -> None:
     #  1) SSO 已生效 → 直接回到 BB 门户（登录态有效却被误判为未登录时会走这里）
     #  2) 未登录 → 跳 ADFS，需要填账号 / 密码
     if not _on_blackboard(page):
-        # ADFS 登录页（分页式：先账号 → 提交 → 再密码；少数配置同页显示）
-        page.wait_for_selector(ADFS_USER, timeout=20000)
-        page.fill(ADFS_USER, username)
-
-        if not page.locator(ADFS_PASS).first.is_visible():
-            # 第一页只有账号：点「下一步」翻到密码页
-            try:
-                page.click(ADFS_NEXT, timeout=8000)
-            except PWTimeout:
-                page.press(ADFS_USER, "Enter")
-            page.wait_for_selector(ADFS_PASS, state="visible", timeout=20000)
-
-        page.fill(ADFS_PASS, password)
-        try:
-            with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                page.click(ADFS_SUBMIT, timeout=8000)
-        except PWTimeout:
-            page.press(ADFS_PASS, "Enter")
-            page.wait_for_load_state("domcontentloaded", timeout=20000)
+        submit_adfs_login(
+            page,
+            username,
+            password,
+            wait_for_user=True,
+            user_timeout_ms=20000,
+            action_timeout_ms=8000,
+            password_timeout_ms=20000,
+            wait_for_navigation=True,
+            navigation_timeout_ms=30000,
+        )
 
     # 等待回到 Blackboard
     for _ in range(30):
@@ -157,7 +143,10 @@ def _perform_login(page: Page, username: str, password: str) -> None:
         if _on_blackboard(page):
             break
 
+    adfs_error = "" if _on_blackboard(page) else read_adfs_error(page)
     if not is_logged_in(page):
+        if adfs_error:
+            raise AuthError(f"ADFS 登录失败：{adfs_error}")
         raise AuthError("已填写凭据，但未回到 Blackboard（可能是账号/密码错误，或需要 MFA）")
 
 

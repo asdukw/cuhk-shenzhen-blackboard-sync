@@ -15,8 +15,6 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path, PurePosixPath
 
-from playwright.sync_api import sync_playwright
-
 from bb_sync.blackboard import downloader, scraper, submitter
 from bb_sync.blackboard import status as status_scraper
 from bb_sync.blackboard.login import ensure_login
@@ -409,15 +407,7 @@ def run_sync(options: SyncOptions) -> SyncStats:
     stats = SyncStats()
 
     # ---- 浏览器：独立 profile，登录态跨次运行保留；跑完默认自动关闭 ----
-    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-
-    with (
-        scope as session,
-        sync_playwright() as p,
-        launcher.connect(p, session) as (_pw_browser, ctx, page),
-    ):
-        console.debug(f"[browser] CDP 已接入 (UA: {ctx.browser.version if ctx.browser else '?'})")
-
+    with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
         courses = scraper.scrape_courses(page, include, console)
@@ -433,7 +423,7 @@ def run_sync(options: SyncOptions) -> SyncStats:
         announcements = _load_announcements(page, courses, console)
         _print_plan(console, courses, options.root, options.dry_run)
 
-        downloads = downloader.DownloadSession(page, ctx.request, options.console)
+        downloads = downloader.DownloadSession(page, page.request, options.console)
         for course in courses:
             stats.courses.append(course.code or course.title)
             course_announcements = (
@@ -482,7 +472,7 @@ def run_sync(options: SyncOptions) -> SyncStats:
             if note := due.conflict_note(due_items):
                 console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
 
-    # 浏览器由 browser_session 收尾：默认已关闭（--keep-open 则留在后台）
+    # 浏览器由 open_page 收尾：默认已关闭（--keep-open 则留在后台）
     _print_summary(console, stats, options.dry_run)
     _print_saved_files(console, stats.files)
     if scan.both_failed < len(courses):
@@ -579,12 +569,7 @@ def _print_due_details(
 def list_courses(options: CourseListOptions) -> list[Course]:
     """仅列出课程（不下载），供 ``bb-sync course list`` 使用。"""
     console = options.console
-    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-    with (
-        scope as session,
-        sync_playwright() as p,
-        launcher.connect(p, session) as (_pw_browser, _ctx, page),
-    ):
+    with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
         include = options.courses if options.courses else "all"
         courses = scraper.scrape_courses(page, include, console)
@@ -604,12 +589,7 @@ def run_due(options: DueOptions) -> DueStats:
     include = options.courses if options.courses else settings.include
     stats = DueStats(path=str(options.root / "due.md"))
 
-    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-    with (
-        scope as session,
-        sync_playwright() as p,
-        launcher.connect(p, session) as (_pw_browser, _ctx, page),
-    ):
+    with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
         courses = scraper.scrape_courses(page, include, console)
@@ -661,17 +641,11 @@ def run_due(options: DueOptions) -> DueStats:
 def submit_assignment(options: SubmitOptions) -> submitter.SubmitResult:
     """上传并提交一次作业。
 
-    复用 ``browser_session`` 的浏览器实例与 profile：登录态、代理、cookie 都跟
+    复用 ``open_page`` 的浏览器实例与 profile：登录态、代理、cookie 都跟
     ``bb-sync run`` 完全一致，不需要第二次登录。
     """
     console = options.console
-    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-
-    with (
-        scope as session,
-        sync_playwright() as p,
-        launcher.connect(p, session) as (_pw_browser, _ctx, page),
-    ):
+    with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
         result = submitter.submit_assignment(
             page,
@@ -694,13 +668,7 @@ def collect_status(options: StatusOptions) -> StatusStats:
     """只读收集作业提交状态；单门课失败不影响其他课程。"""
     console = options.console
     stats = StatusStats()
-    scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
-
-    with (
-        scope as session,
-        sync_playwright() as p,
-        launcher.connect(p, session) as (_pw_browser, _ctx, page),
-    ):
+    with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
         include = options.courses if options.courses else "all"

@@ -513,7 +513,7 @@ def test_sis_empty_cart_human_output(cli, monkeypatch) -> None:
 
 
 def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
-    """``_lookup`` 通过服务层与 connect 上下文管理器取独立页面，清理发生在 Playwright 退出前。"""
+    """``_lookup`` 通过服务层与 open_page 上下文管理器取独立页面，清理发生在退出前。"""
     from bb_sync.commands import sis as sis_cmd
     from bb_sync.core.output import Console
     from bb_sync.sis import service as sis_service
@@ -521,29 +521,13 @@ def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
     events: list[str] = []
     page = object()
 
-    class _SessionContext:
+    class _PageContext:
         def __enter__(self):
-            return object()
+            events.append("open_page_enter")
+            return page
 
         def __exit__(self, *exc: object) -> bool:
-            return False
-
-    class _PlaywrightContext:
-        def __enter__(self):
-            events.append("pw_enter")
-            return object()
-
-        def __exit__(self, *exc: object) -> bool:
-            events.append("pw_exit")
-            return False
-
-    class _ConnectContext:
-        def __enter__(self):
-            events.append("connect_enter")
-            return (object(), object(), page)
-
-        def __exit__(self, *exc: object) -> bool:
-            events.append("connect_exit")
+            events.append("open_page_exit")
             return False
 
     class _FakeClient:
@@ -551,12 +535,11 @@ def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
             assert got_page is page
 
         def lookup(self, codes, *, term: str, career: str) -> LookupResult:
+            events.append("lookup")
             assert (term, career) == ("current", "Undergraduate")
             return _sample_result()
 
-    monkeypatch.setattr(sis_service, "browser_session", lambda *a, **k: _SessionContext())
-    monkeypatch.setattr(sis_service, "sync_playwright", lambda: _PlaywrightContext())
-    monkeypatch.setattr(sis_service, "connect", lambda *a, **k: _ConnectContext())
+    monkeypatch.setattr(sis_service.launcher, "open_page", lambda *a, **k: _PageContext())
     monkeypatch.setattr(sis_service, "SisClient", _FakeClient)
 
     result = sis_cmd._lookup(
@@ -568,4 +551,4 @@ def test_sis_lookup_uses_connect_context_manager(monkeypatch) -> None:
         keep_open=False,
     )
     assert result == _sample_result()
-    assert events == ["pw_enter", "connect_enter", "connect_exit", "pw_exit"]
+    assert events == ["open_page_enter", "lookup", "open_page_exit"]

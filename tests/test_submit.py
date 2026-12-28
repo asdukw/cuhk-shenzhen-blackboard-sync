@@ -392,22 +392,8 @@ def test_service_submit_forwards_resubmit(monkeypatch, tmp_path: Path) -> None:
     target = submitter.build_target("_18482_1", "_691169_1")
     monkeypatch.setattr(
         service.launcher,
-        "browser_session",
+        "open_page",
         lambda *_args, **_kwargs: _NullContext(),
-    )
-    monkeypatch.setattr(service, "sync_playwright", lambda: _NullContext())
-
-    class _ConnectContext:
-        def __enter__(self) -> tuple[object, object, object]:
-            return (object(), object(), object())
-
-        def __exit__(self, *_exc: object) -> bool:
-            return False
-
-    monkeypatch.setattr(
-        service.launcher,
-        "connect",
-        lambda *_args, **_kwargs: _ConnectContext(),
     )
     monkeypatch.setattr(service, "ensure_login", lambda *_args, **_kwargs: None)
 

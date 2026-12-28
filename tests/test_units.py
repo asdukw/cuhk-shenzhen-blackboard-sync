@@ -2399,28 +2399,15 @@ def test_run_sync_integrates_due_markdown(monkeypatch, tmp_path: Path, dry_run: 
     from bb_sync.core.config import Settings
     from bb_sync.core.output import Console
 
-    class Dummy:
-        browser = None
+    class DummyPage:
         request = None
 
-        def close(self) -> None:
-            pass
-
-    class FakePlaywrightContext:
-        def __enter__(self):
-            return object()
-
-        def __exit__(self, exc_type, exc, tb) -> bool:
-            return False
-
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
-    monkeypatch.setattr(service.launcher, "ensure_browser", lambda *args, **kwargs: object())
     monkeypatch.setattr(
         service.launcher,
-        "connect",
-        lambda *args, **kwargs: contextlib.nullcontext((Dummy(), Dummy(), object())),
+        "open_page",
+        lambda *args, **kwargs: contextlib.nullcontext(DummyPage()),
     )
-    monkeypatch.setattr(service, "sync_playwright", lambda: FakePlaywrightContext())
     monkeypatch.setattr(service, "ensure_login", lambda *args, **kwargs: None)
     monkeypatch.setattr(service, "sync_course", lambda *args, **kwargs: None)
     monkeypatch.setattr(service.scraper, "scrape_courses", lambda page, include, console: [course])
@@ -2448,19 +2435,8 @@ def test_run_sync_fetches_announcements_once_and_distributes(monkeypatch, tmp_pa
     from bb_sync.core.config import Settings
     from bb_sync.core.output import Console
 
-    class Dummy:
-        browser = None
+    class DummyPage:
         request = None
-
-        def close(self) -> None:
-            pass
-
-    class FakePlaywrightContext:
-        def __enter__(self):
-            return object()
-
-        def __exit__(self, exc_type, exc, tb) -> bool:
-            return False
 
     course_a = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
     course_b = Course(bb_id="_2_1", title="DDA5002:Optimization_L02")
@@ -2478,13 +2454,11 @@ def test_run_sync_fetches_announcements_once_and_distributes(monkeypatch, tmp_pa
     def fake_sync_course(page, course, course_dir, options, stats, downloads, announcements=None):
         seen[course.bb_id] = [entry["title"] for entry in announcements or []]
 
-    monkeypatch.setattr(service.launcher, "ensure_browser", lambda *args, **kwargs: object())
     monkeypatch.setattr(
         service.launcher,
-        "connect",
-        lambda *args, **kwargs: contextlib.nullcontext((Dummy(), Dummy(), object())),
+        "open_page",
+        lambda *args, **kwargs: contextlib.nullcontext(DummyPage()),
     )
-    monkeypatch.setattr(service, "sync_playwright", lambda: FakePlaywrightContext())
     monkeypatch.setattr(service, "ensure_login", lambda *args, **kwargs: None)
     monkeypatch.setattr(service, "sync_course", fake_sync_course)
     monkeypatch.setattr(
@@ -4570,14 +4544,8 @@ def test_collect_status_propagates_target_closed_and_keeps_ordinary_degradation(
     course_b = Course(bb_id="_2_1", title="DDA5002: Optimization")
     monkeypatch.setattr(
         service.launcher,
-        "browser_session",
+        "open_page",
         lambda *args, **kwargs: contextlib.nullcontext(object()),
-    )
-    monkeypatch.setattr(service, "sync_playwright", lambda: contextlib.nullcontext(object()))
-    monkeypatch.setattr(
-        service.launcher,
-        "connect",
-        lambda *args, **kwargs: contextlib.nullcontext((object(), object(), object())),
     )
     monkeypatch.setattr(service, "ensure_login", lambda *args, **kwargs: None)
     monkeypatch.setattr(

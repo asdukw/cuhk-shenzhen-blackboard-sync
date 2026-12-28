@@ -17,6 +17,18 @@ from playwright.sync_api import Error as PWError
 from playwright.sync_api import Frame, Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
+from bb_sync.browser.adfs import (
+    ADFS_NEXT_VISIBLE as ADFS_NEXT,
+)
+from bb_sync.browser.adfs import (
+    ADFS_PASS,
+    ADFS_USER,
+    read_adfs_error,
+    submit_adfs_login,
+)
+from bb_sync.browser.adfs import (
+    ADFS_SUBMIT_VISIBLE as ADFS_SUBMIT,
+)
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import AuthError, BbSyncError, NetworkError
 from bb_sync.core.output import Console
@@ -31,12 +43,6 @@ SIS_HOME = (
     "+CSCO+0075676763663A2F2F6676662E706875782E7271682E7061++"
     "/psp/csprd/EMPLOYEE/HRMS/h/?tab=STUDENT_HOMEPAGE"
 )
-
-#: ADFS 页面元素选择器（局部定义以切断 sis → blackboard 耦合；待 Wave 2 切换到 bb_sync.browser.adfs）
-ADFS_USER = "input[name='userNameInput'], #userNameInput"
-ADFS_PASS = "input[name='PasswordInput'], #passwordInput"
-ADFS_NEXT = "#nextButton:visible, #submitButton:visible"
-ADFS_SUBMIT = "#submitButton:visible, #nextButton:visible, span.submit:visible"
 
 _T = TypeVar("_T")
 
@@ -64,29 +70,6 @@ def read_options(target: Page | Frame, selector: str) -> list[Option]:
         for item in raw
         if isinstance(item, dict)
     ]
-
-
-def _fill_adfs_form(page: Page, *, student_id: str, password: str) -> None:
-    """在当前页面填写并提交港中深 ADFS 凭据。
-
-    本函数将 ADFS 选择器与填表逻辑隔离在单点，待 Wave 2 切换至共享的
-    ``bb_sync.browser.adfs``。
-    """
-    page.fill(ADFS_USER, student_id)
-    password_input = page.locator(ADFS_PASS).first
-    if not password_input.is_visible():
-        nxt = page.locator(ADFS_NEXT)
-        if nxt.count():
-            nxt.first.click()
-        else:
-            page.press(ADFS_USER, "Enter")
-        password_input.wait_for(state="visible", timeout=12000)
-    page.fill(ADFS_PASS, password)
-    submit = page.locator(ADFS_SUBMIT)
-    if submit.count():
-        submit.first.click()
-    else:
-        page.press(ADFS_PASS, "Enter")
 
 
 class SisSession:
@@ -247,7 +230,14 @@ class SisSession:
         """使用已保存的港中深凭据提交 SIS 侧 ADFS 登录表单。"""
         creds = self.get_credentials()
         try:
-            _fill_adfs_form(self._page, student_id=creds.student_id, password=creds.password)
+            submit_adfs_login(
+                self._page,
+                creds.student_id,
+                creds.password,
+                wait_for_user=False,
+                password_timeout_ms=12000,
+                wait_for_navigation=False,
+            )
         except (PWTimeout, PWError) as exc:
             if is_target_closed(exc):
                 raise
@@ -302,8 +292,10 @@ class SisSession:
 
         if not href:
             if self.has(ADFS_USER) or self.has(ADFS_PASS):
+                adfs_error = read_adfs_error(self._page)
+                detail = f"（{adfs_error}）" if adfs_error else ""
                 raise AuthError(
-                    "ADFS 已填写凭据，但没有回到 SIS",
+                    f"ADFS 已填写凭据，但没有回到 SIS{detail}",
                     "确认学号 / 密码正确；仍失败时加 --headed --keep-open 查看页面",
                 )
             raise SisError(

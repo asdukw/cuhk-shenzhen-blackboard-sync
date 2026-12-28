@@ -759,37 +759,21 @@ def test_evaluate_pending_propagates_target_closed_error() -> None:
 def test_run_cte_wires_browser_session_and_client(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[Any, ...]] = []
 
-    class _SessionCtx:
+    class _PageCtx:
         def __enter__(self) -> object:
-            events.append(("session_enter",))
+            events.append(("page_enter",))
             return object()
 
         def __exit__(self, *_exc: object) -> bool:
-            events.append(("session_exit",))
+            events.append(("page_exit",))
             return False
 
-    class _PlaywrightCtx:
-        def __enter__(self) -> object:
-            return object()
-
-        def __exit__(self, *_exc: object) -> bool:
-            return False
-
-    class _ConnectCtx:
-        def __enter__(self) -> tuple[object, object, object]:
-            return (object(), object(), object())
-
-        def __exit__(self, *_exc: object) -> bool:
-            return False
-
-    def _fake_session(_console: Console, *, headed: bool, keep_open: bool) -> _SessionCtx:
+    def _fake_open_page(_console: Console, *, headed: bool, keep_open: bool) -> _PageCtx:
         events.append(("session_args", headed, keep_open))
-        return _SessionCtx()
+        return _PageCtx()
 
     fake_client = _FakeCteClient(pending=[], configs={})
-    monkeypatch.setattr(octe_service.launcher, "browser_session", _fake_session)
-    monkeypatch.setattr(octe_service, "sync_playwright", lambda: _PlaywrightCtx())
-    monkeypatch.setattr(octe_service.launcher, "connect", lambda *_a, **_kw: _ConnectCtx())
+    monkeypatch.setattr(octe_service.launcher, "open_page", _fake_open_page)
     monkeypatch.setattr(octe_service, "CteClient", lambda _page, _console: fake_client)
 
     result = run_cte(
@@ -804,7 +788,7 @@ def test_run_cte_wires_browser_session_and_client(monkeypatch: pytest.MonkeyPatc
     assert fake_client.opened is True
     assert result.pending == 0
     assert ("session_args", True, True) in events
-    assert events.index(("session_enter",)) < events.index(("session_exit",))
+    assert events.index(("page_enter",)) < events.index(("page_exit",))
 
 
 def test_cte_options_rejects_invalid_satisfaction() -> None:

@@ -455,7 +455,7 @@ def test_service_cart_action_dispatches_and_validates_without_browser(monkeypatc
         browser_started = True
         raise AssertionError("校验失败前不应启动浏览器")
 
-    monkeypatch.setattr(sis_service, "browser_session", _forbid_browser)
+    monkeypatch.setattr(sis_service.launcher, "open_page", _forbid_browser)
     with pytest.raises(UsageError, match="缺少 class number"):
         sis_service.cart_action(
             action="add", class_number=None, console=console, headed=False, keep_open=False
@@ -511,10 +511,8 @@ def test_service_cart_action_dispatches_and_validates_without_browser(monkeypatc
                 cart=Cart(term_label="2026-27 Term 2", items=[]),
             )
 
-    monkeypatch.setattr(sis_service, "browser_session", lambda *a, **k: _Ctx("session", object()))
-    monkeypatch.setattr(sis_service, "sync_playwright", lambda: _Ctx("pw", object()))
     monkeypatch.setattr(
-        sis_service, "connect", lambda *a, **k: _Ctx("connect", (object(), object(), fake_page))
+        sis_service.launcher, "open_page", lambda *a, **k: _Ctx("open_page", fake_page)
     )
     monkeypatch.setattr(sis_service, "SisClient", _FakeClient)
 
@@ -532,13 +530,13 @@ def test_service_cart_action_dispatches_and_validates_without_browser(monkeypatc
     assert isinstance(res_add, CartChange) and res_add.action == "add"
     assert isinstance(res_remove, CartChange) and res_remove.action == "remove"
     assert calls == [("cart", None), ("add", "1124"), ("remove", "1124")]
-    assert events[:6] == [
-        "session_enter",
-        "pw_enter",
-        "connect_enter",
-        "connect_exit",
-        "pw_exit",
-        "session_exit",
+    assert events == [
+        "open_page_enter",
+        "open_page_exit",
+        "open_page_enter",
+        "open_page_exit",
+        "open_page_enter",
+        "open_page_exit",
     ]
 
 

@@ -18,10 +18,9 @@ from dataclasses import replace
 from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from bb_sync.blackboard import scraper, submitter
+from bb_sync.blackboard import scraper, status_parsing, submitter
 from bb_sync.blackboard.models import BASE, AssignmentLink, Course, SubmissionItem
 from bb_sync.browser.errors import is_target_closed
-from bb_sync.core import status as status_core
 from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
 
@@ -98,7 +97,7 @@ def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[Subm
             break
         page.wait_for_timeout(300)
     raw = page.eval_on_selector_all(".sortable_item_row", _GRADE_ROW_JS)
-    items = status_core.parse_grade_rows(raw, course)
+    items = status_parsing.parse_grade_rows(raw, course)
     console.debug(f"[status] {course.code or course.title}: {len(items)} 行")
     return items
 
@@ -200,7 +199,7 @@ def enrich_receipt(
         return replace(item, content_id=link.content_id)
 
     anchors = page.eval_on_selector_all("a", _ANCHOR_JS)
-    files = status_core.parse_submission_files(anchors)
+    files = status_parsing.parse_submission_files(anchors)
     console.debug(
         f"[status] {course.code or course.title} / {item.title}: 回执 {when}，{len(files)} 个文件"
     )
@@ -224,11 +223,11 @@ def scrape_course_status(page: Page, course: Course, console: Console) -> list[S
     links = scrape_assignment_links(page, course, console)
     enriched: list[SubmissionItem] = []
     for item in items:
-        link = status_core.match_assignment_link(item.title, links)
+        link = status_parsing.match_assignment_link(item.title, links)
         if link is None:
             enriched.append(item)
             continue
-        if status_core.needs_receipt(item):
+        if status_parsing.needs_receipt(item):
             try:
                 enriched.append(enrich_receipt(page, course, item, link, console))
             except AuthError:
