@@ -147,7 +147,7 @@ bb-sync --json run --dry-run
 
 ## 免责声明与 License
 
-本工具只读取账号本身有权访问的数据，凭据仅存于本机系统钥匙串，不上传第三方。命令成功后每 24 小时最多检查一次 GitHub Releases 新版本（仅发送 `User-Agent: bb-sync/<版本号>`，不含个人信息）；设置 `BB_SYNC_NO_UPDATE_CHECK=1` 可关闭。
+本工具只读取账号本身有权访问的数据，凭据仅存于本机系统钥匙串，不上传第三方。命令成功结束后，仅在 stderr 为交互式终端且未启用 `--json` / `--quiet`、非 CI 环境时，每 24 小时最多检查一次 GitHub Releases 新版本（结果缓存于 `~/.bb-sync/update-check.json`，缓存过期后由后台线程异步刷新、不阻塞命令退出；仅发送 `User-Agent: bb-sync/<版本号>`，不含个人信息）。设置 `BB_SYNC_NO_UPDATE_CHECK=1`（或 `BB_SYNC_NO_UPDATE_NOTIFIER=1` / `NO_UPDATE_NOTIFIER=1`）可关闭。
 
 课程资料版权归香港中文大学（深圳）及任课教师所有，**仅供个人学习使用，请勿二次分发**。使用本工具产生的后果由使用者自行承担。
 

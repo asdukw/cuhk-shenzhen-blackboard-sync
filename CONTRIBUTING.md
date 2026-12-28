@@ -46,7 +46,8 @@ uv run pyright
 - `tests/test_skill.py`：随包 agent skill 的安装、状态检查、哈希防覆盖与自动更新。
 - `tests/test_status.py`：作业提交状态与回执的纯解析与 CLI 契约。
 - `tests/test_submit.py`：作业页 URL 解析、预览与 `--resubmit` 提交流程的 CLI 契约。
-- `tests/test_update_e2e.py`：自动更新提示的通道行为。
+- `tests/test_update.py`：自动更新检查的纯逻辑（24 小时缓存、后台刷新、安装方式检测、网络异常静默与冷启动防回归）。
+- `tests/test_update_e2e.py`：自动更新提示的 CLI 通道、静默条件与非阻塞行为。
 
 测试环境通过 `tests/conftest.py` 隔离 `BB_SYNC_HOME`、工作目录、系统钥匙串和浏览器 profile 路径，
 不应访问真实网站、下载文件或读取真实凭据，也不应真的拉起浏览器进程。fixture 清单与测试相关坑见

@@ -28,7 +28,7 @@
 | `.browser-profile/leases/` | 多进程浏览器租约锁与会话元数据 |
 | `downloads/<sha256>.json` | 按课程目录与附件 URL 隔离的下载版本核验记录 |
 | `course_activity.json` | 各课程最近活跃日期与变更摘要（用于长期未更新退役提醒） |
-| `update-check.json` | 新版本检查结果缓存（24 小时 TTL） |
+| `update-check.json` | 新版本检查结果缓存（24 小时 TTL，临时文件 + `os.replace` 原子写入） |
 | `browser.log` | 后台浏览器进程的标准输出与错误日志 |
 
 ## 配置优先级与环境变量
@@ -47,9 +47,14 @@
 | `BB_SYNC_HOME` | `~/.bb-sync` | 重定向运行时目录（配置、浏览器 profile、下载版本记录、更新缓存） |
 | `BB_SYNC_<KEY>` | 无 | 覆盖 `config.yaml` 中对应键（支持全部 8 个配置项） |
 | `BB_SYNC_NO_UPDATE_CHECK` | 未设置 | 设为任意非空值时关闭命令成功后的自动更新检查 |
+| `BB_SYNC_NO_UPDATE_NOTIFIER` | 未设置 | `BB_SYNC_NO_UPDATE_CHECK` 的兼容别名，任意非空值关闭自动更新检查 |
+| `NO_UPDATE_NOTIFIER` | 未设置 | 通用禁用开关，任意非空值关闭自动更新检查 |
+| `CI` / `GITHUB_ACTIONS` / `GITLAB_CI` / `CIRCLECI` / `BUILDKITE` / `JENKINS_URL` 等 | 未设置 | 任一常见 CI 环境变量为真值时自动跳过更新检查 |
 | `CHROME_EXECUTABLE_PATH` | 未设置 | 显式指定本机 Chrome 或 Edge 可执行文件路径，跳过自动探测 |
 | `NO_COLOR` | 未设置 | 设为任意非空值时关闭终端 ANSI 着色 |
 | `EDITOR` | macOS 默认 `open -t`，其他 Unix 默认 `vi` | 指定 `bb-sync config edit` 使用的编辑器（Windows 使用系统文件关联） |
+
+自动更新检查采用 `gh` 风格的非阻塞设计：结果（含失败）缓存在 `update-check.json`，24 小时内不重复访问网络；缓存缺失或过期时只在命令分发阶段由后台 daemon 线程以短超时异步刷新，主命令退出不等待网络。提示仅在命令成功结束且 `stderr` 为交互式 TTY 时输出到 `stderr`（两行：`当前版本 → 最新版本` 与按安装方式生成的一行升级命令 / Release 链接），stdout 始终保持干净。`--json`、`--quiet`、`--help`、`--version`、shell 补全、CI 环境，以及上述任一禁用环境变量生效时均完全静默且不发起检查；命令以非零退出码或中断结束时不会追加升级提示。
 
 在终端中临时覆盖配置项的写法：
 

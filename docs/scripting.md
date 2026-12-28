@@ -13,7 +13,11 @@
 
 着色仅在交互式终端生效。stdout 被重定向、终端不支持颜色、环境变量 `NO_COLOR` 非空或启用 `--json` 时，ANSI 转义序列自动关闭。
 
-命令成功返回后，自动更新检查的提示写向 stderr，不影响 stdout。启用 `--quiet` 或设置环境变量 `BB_SYNC_NO_UPDATE_CHECK=1` 时跳过更新检查。
+更新检查采用 `gh` 风格的非阻塞提醒：结果（含失败）缓存在 `~/.bb-sync/update-check.json`（24 小时 TTL），缓存未过期时零网络请求；缓存缺失或过期时只在命令启动/分发阶段由后台 daemon 线程以短超时（约 2 秒）异步刷新，主命令结束时最多等待约 50ms 读取已完成结果或上次缓存，绝不因慢网络或断网拖慢退出。
+
+只有同时满足「stderr 是交互式 TTY」「命令以退出码 0 正常结束」「未启用 `--json` / `--quiet`」「非帮助 / 版本 / shell 补全等元命令」「不在 CI 环境」「未设置禁用环境变量」时，才会在命令结束后向 stderr 输出 1–2 行升级提示：第一行显示 `当前版本 → 最新版本`，第二行给出根据安装方式（`uv tool` / `pip` / `pipx` / 可编辑源码）生成的可直接复制的一行升级命令与 Release 链接。提示永远不写 stdout，网络 / DNS / SSL / 解析 / IO 异常全部静默吞掉，不影响主命令退出码；命令失败或被中断时不会在报错信息后追加提示。
+
+禁用更新检查的环境变量为现有 `BB_SYNC_NO_UPDATE_CHECK`，并兼容 `BB_SYNC_NO_UPDATE_NOTIFIER` 与通用 `NO_UPDATE_NOTIFIER`（任一设为非空值即关闭）；`CI`、`GITHUB_ACTIONS`、`GITLAB_CI`、`CIRCLECI`、`BUILDKITE`、`JENKINS_URL` 等常见 CI 环境变量为真值时自动静默。
 
 ## 全局 --json 契约
 
@@ -145,7 +149,7 @@ esac
 
 ## CI 预检示例
 
-以下 GitHub Actions 步骤演示在关闭自动更新检查的前提下执行离线环境体检与同步预检（不实际落盘）：
+CI 环境会自动跳过更新检查；以下 GitHub Actions 步骤显式设置禁用变量，演示在完全关闭自动更新检查的前提下执行离线环境体检与同步预检（不实际落盘）：
 
 ```yaml
 - name: 预检（不实际下载）
