@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-import json
-
 import typer
-from playwright.sync_api import sync_playwright
 
-from bb_sync.browser.launcher import browser_session, connect
 from bb_sync.context import Context
-from bb_sync.core.errors import BbSyncError
-from bb_sync.octe.client import CteClient
-from bb_sync.octe.survey import SurveyProfile, build_answer, build_payload
+from bb_sync.core.errors import BbSyncError, UsageError
+from bb_sync.octe import service
+from bb_sync.octe.survey import VALID_SATISFACTION, SurveyProfile
 
-SUBCOMMAND = "cte"
 HELP = """一键完成 OCTE（课程与教学评估）里所有待评教问卷。
 
 登录态复用 bb-sync 自己的浏览器 profile（OCTE 与 Blackboard 共用 ADFS SSO）。
@@ -22,6 +17,7 @@ HELP = """一键完成 OCTE（课程与教学评估）里所有待评教问卷�
 
 示例：
   bb-sync cte --dry-run                 只预览，不提交
+  bb-sync --json cte --dry-run          以 JSON 输出预览结果
   bb-sync cte                           提交全部待评教课程
   bb-sync cte --course MDS5122          只提交指定课程（可重复）
   bb-sync cte --satisfaction 5          满意度题选 5 分而不是 6 分
@@ -31,19 +27,29 @@ HELP = """一键完成 OCTE（课程与教学评估）里所有待评教问卷�
 app = typer.Typer(help=HELP.splitlines()[0], add_completion=False)
 
 
-def _profile_from_options(**overrides: str) -> SurveyProfile:
+def _profile_from_options(**overrides: str | None) -> SurveyProfile:
+    """按 CLI 背景选项构建 :class:`SurveyProfile`，非法参数转成退出码 2。"""
     values = {key: value for key, value in overrides.items() if value is not None}
     try:
         return SurveyProfile(**values)
-    except ValueError as exc:
-        raise BbSyncError(f"评教背景信息不合法：{exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise UsageError(
+            f"评教背景信息不合法：{exc}",
+            "请检查 --school / --level / --year / --course-type / --gender / "
+            "--language / --attendance / --hours / --grade 等参数取值；"
+            "可运行 bb-sync cte --help 查看示例",
+        ) from exc
 
 
-def _label(item: dict) -> str:
-    return (
-        f"{item.get('subjectNo')}-{item.get('section')} "
-        f"{item.get('subjectName')}（{item.get('teachers')}）"
-    )
+def _validate_satisfaction(satisfaction: str) -> str:
+    """校验满意度分值（1-6）。"""
+    value = satisfaction.strip()
+    if value not in VALID_SATISFACTION:
+        raise UsageError(
+            f"满意度参数不合法：{satisfaction!r}",
+            "请为 --satisfaction 指定 1 到 6 的整数（默认 6 表示非常满意）",
+        )
+    return value
 
 
 @app.command("cte")
@@ -84,75 +90,24 @@ def cte(
         expected_grade=expected_grade,
         comment=comment,
     )
+    validated_satisfaction = _validate_satisfaction(satisfaction)
 
-    wanted = {code.upper() for code in (course or [])}
-    results: list[dict[str, object]] = []
-
-    with (
-        browser_session(console, headed=headed, keep_open=keep_open) as session,
-        sync_playwright() as p,
-        connect(p, session) as (_browser, _context, page),
-    ):
-        client = CteClient(page, console)
-        client.open()
-
-        pending = client.list_pending()
-        targets = [item for item in pending if not wanted or item["subjectNo"].upper() in wanted]
-        if not targets:
-            console.log("[cte] 没有待评教的课程")
-            console.emit({"pending": 0, "submitted": 0, "failed": 0, "items": []})
-            return
-
-        for item in targets:
-            label = _label(item)
-            try:
-                config = client.config_content(item["configId"])
-                questions = json.loads(config["jsonContent"])
-                answers = build_answer(questions, profile, satisfaction=satisfaction)
-
-                # 前端会用 SIS 里的教师名单覆盖问卷配置里的 teachers（配置里是账号名）
-                rows = client.instructors(item["id"], item["configId"])
-                if rows:
-                    config = dict(config)
-                    config["teachers"] = ",".join(
-                        row.get("instrNameZhs") or row.get("instrNameEng") or "" for row in rows
-                    ).strip(",")
-
-                teacher_info = None
-                if any(q.get("type") == "composite_list" for q in questions):
-                    teacher_info = {
-                        "data": [{**row, "comments": row.get("comments") or ""} for row in rows]
-                    }
-                    answers.pop("teacherInfo", None)
-
-                payload = build_payload(item, config, answers, teacher_info=teacher_info)
-                if dry_run:
-                    console.log(f"[预览] {label}")
-                    for key in sorted(answers):
-                        console.log(f"  {key} = {answers[key]!r}")
-                    results.append({"course": label, "status": "preview"})
-                    continue
-
-                client.submit(payload)
-                console.success(f"[cte] 已提交：{label}")
-                results.append({"course": label, "status": "submitted"})
-            except BbSyncError as exc:
-                console.warn(f"[cte] 失败：{label} —— {exc}")
-                results.append({"course": label, "status": "failed", "error": str(exc)})
-
-    submitted = sum(1 for row in results if row["status"] == "submitted")
-    failed = sum(1 for row in results if row["status"] == "failed")
-    console.emit(
-        {
-            "pending": len(targets),
-            "submitted": submitted,
-            "failed": failed,
-            "dry_run": dry_run,
-            "items": results,
-        }
+    options = service.CteOptions(
+        profile=profile,
+        console=console,
+        satisfaction=validated_satisfaction,
+        courses=course or None,
+        dry_run=dry_run,
+        headed=headed,
+        keep_open=keep_open,
     )
-    if failed:
-        raise BbSyncError(f"{failed} 门课评教失败，可加 --headed --keep-open 排查")
+    result = service.run_cte(options)
+    console.emit(result.as_dict())
+    if result.failed:
+        raise BbSyncError(
+            f"{result.failed} 门课评教失败",
+            "可加 --headed --keep-open 排查具体课程后重试",
+        )
 
 
-__all__ = ["HELP", "SUBCOMMAND", "app", "cte"]
+__all__ = ["HELP", "app", "cte"]
