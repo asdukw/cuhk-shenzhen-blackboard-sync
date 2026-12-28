@@ -18,7 +18,7 @@
 
 - **课件增量同步与本地保护**：按课程归类到 `lectures/`、`assignments/hwN/`、`tutorials/`；重跑时按远端 `ETag` / `Last-Modified` 与本地摘要核验，远端原地替换的同名课件自动更新，本地批注修改过的文件原样保留并将远端版本另存提醒。
 - **公告与待办汇总**：为有公告的课程生成 `announcements.md`；将全部课程的 To Do 及公告中的测验、考试与作业截止时间汇总到 `due.md`，支持复选框 `- [x]` 跨次保留与手动笔记区隔离。
-- **作业、成绩、SIS 与评教**：只读查询作业提交回执（`status`）与各课程成绩 / 总评（`grades`，可选用 `--write` 写入本地 `grades.md`）、预览并代提交作业（`submit`，需显式 `--yes`）、经 VPN 查询 SIS 课程详情与操作购物车（`sis`，不执行最终 Enroll）、预览并完成 OCTE 评教（`cte`）。
+- **作业、成绩、SIS 与评教**：只读查询作业提交回执（`status`）与各课程成绩 / 总评（`grades`，支持配置权重估算、旧学期遗留行过滤与 Total 一致性提示，可选用 `--write` 写入本地 `grades.md`）、预览并代提交作业（`submit`，需显式 `--yes`）、经 VPN 查询 SIS 课程详情与操作购物车（`sis`，不执行最终 Enroll）、预览并完成 OCTE 评教（`cte`）。
 - **面向脚本与 Agent**：结果走 stdout、诊断走 stderr，支持全局 `--json` 输出与语义化退出码，随包内置 `bb-sync` agent skill。
 
 ## 运行效果
@@ -114,7 +114,7 @@ bb-sync --json run --dry-run
 | `bb-sync due` | 仅整理待办清单到 `due.md` |
 | `bb-sync course list` / `retire` / `unretire` | 列出课程（含 `[retired]` 状态）或管理已退役课程列表 |
 | `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业回执（`--all` 含未提交项） |
-| `bb-sync grades` | 只读查询各课程成绩、权重与 Total / Weighted Total 总评（`--write` 写入课程目录的 `grades.md`，默认不写盘） |
+| `bb-sync grades` | 只读查询各课程成绩与 Total / Weighted Total 总评，可按 `config.yaml` 的 `weights` 估算加权分、默认隐藏旧学期遗留行（`--write` 写入课程目录的 `grades.md`，默认不写盘） |
 | `bb-sync submit --url "<地址>" --file <文件>` | 预览作业提交计划（加 `--yes` 提交，`--resubmit --yes` 追加新 attempt） |
 | `bb-sync sis course MDS5111 --term next` | 经 VPN 只读查询 SIS 课程详情 |
 | `bb-sync sis cart` / `add <课号>` / `remove <课号>` | 查看或修改 SIS 选课购物车（不执行最终 Enroll） |

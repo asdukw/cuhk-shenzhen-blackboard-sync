@@ -22,7 +22,7 @@ bb-sync --json <命令> ...
 
 - `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
 - `status` 是只读查询，不会提交或修改成绩。
-- `grades` 只读查询成绩与总评；默认不写盘，只有显式 `--write` 才写本地课程目录的 `grades.md`，不改 Blackboard。
+- `grades` 只读查询成绩与总评；默认不写盘，只有显式 `--write` 才写本地课程目录的 `grades.md`，不改 Blackboard。总评数值一律以页面 Total / Weighted Total 原值为准，配置权重估算与 Total 一致性提示都只是提示，不要据此改写或纠偏分数。
 - `sis course` 只读查询课程目录，不会选课、退课或修改 SIS 数据。
 - `sis cart` 只读；`sis add` / `sis remove` 只改购物车，不会正式选课或退课。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
@@ -49,6 +49,7 @@ bb-sync --json <命令> ...
 | 移出购物车 | `bb-sync --json sis remove 1124` |
 | 查询提交状态 | `bb-sync --json status --course CSC5010` |
 | 查询成绩与总评 | `bb-sync --json grades --course CSC5010` |
+| 查看旧学期遗留行 | `bb-sync grades --course CSC5010 --include-stale` |
 | 写入课程 grades.md | `bb-sync grades --write`（默认不写盘） |
 | 一键完成评教 | `bb-sync cte`（先 `--dry-run` 预览作答） |
 | 包含未提交项 | `bb-sync status --course CSC5010 --all` |
@@ -108,10 +109,13 @@ bb-sync grades --course CSC5010 --write
 成绩来自课程 My Grades 页面，按课程分组返回 `items` 与 `total` / `weighted_total`（无总评时为 `null`）。
 关键字段：
 
-- `items[]`：`title`、`grade`、`points_possible`、`weight`、`category`、`due_text`、`last_activity`、`status`、`published`、`feedback`。
+- `items[]`：`title`、`grade`、`points_possible`、`weight`、`category`、`due_text`、`last_activity`、`status`、`published`、`feedback`，以及 `weight_category` / `weight_percent`（配置权重归因结果）和 `stale`（旧学期遗留行标记）。
 - `published`：该项是否已公布；未公布或无分数的 `grade` 保持空串，终端与 Markdown 显示「未公布」或 `-` 占位。
-- `total` / `weighted_total`：`title`、`grade`、`points_possible`、`weight`。
+- `total` / `weighted_total`：`title`、`grade`、`points_possible`、`weight`，永远是页面原值。
 - `path`：仅当显式 `--write` 且成功落盘时为 `grades.md` 绝对路径，默认写 `""`。
+- `weights_source` / `weights`：本次使用的权重来源（有配置时为 `config:<课程代码>`）与权重表、估算结果；`estimate.note` 明确写了这是估算、不是官方 Total。
+- `hidden_stale`：默认隐藏的旧学期遗留 upcoming 行数；`--include-stale` 时为 0，这些行以 `stale: true` 出现。
+- `total_mismatch` / `total_check`：页面 Total 与可见已评分项之和不一致时为 `true` / 非 `null`，只作提示，不改动 `total` 的值。
 
 页面没有提供的权重 / 类别 / 反馈保持空串，不要臆造或把其他课程的权重套用过来；`--write` 只覆盖课程目录下的 `grades.md`，不会改动课件、公告或 `due.md`。
 

@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +32,30 @@ DEFAULT_KEYWORDS: dict[str, list[str]] = {
     "tutorials": ["tutorial", "lab", "实验", "指导", "recitation"],
     "lectures": ["lecture", "课件", "讲义", "slides", "notes", "note"],
 }
+
+
+def parse_weight_value(value: Any, *, label: str = "权重") -> float:
+    """把配置 / 权重文件里的百分比解析成浮点数，接受 ``30``、``30.5`` 与 ``"30%"``。
+
+    拒绝布尔值、非数字、负数与超过 100 的值；``label`` 用于报错时指出具体键。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{label} 必须是 0-100 的数字，不能是布尔值")
+    if isinstance(value, str):
+        text = value.strip().replace("％", "%")
+        if text.endswith("%"):
+            text = text[:-1].strip()
+        try:
+            number = float(text)
+        except ValueError as exc:
+            raise ValueError(f"{label} 必须是 0-100 的数字，当前为 {value!r}") from exc
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError(f"{label} 必须是 0-100 的数字，当前为 {value!r}")
+    if not math.isfinite(number) or number < 0 or number > 100:
+        raise ValueError(f"{label} 必须在 0-100 之间，当前为 {value!r}")
+    return number
 
 
 class Settings(BaseModel):
@@ -60,6 +86,9 @@ class Settings(BaseModel):
 
     max_depth: int = Field(default=3, ge=1, le=10)
     """内容子文件夹递归最大深度。"""
+
+    weights: dict[str, dict[str, float]] = Field(default_factory=dict)
+    """课程代码 → 手动权重表（类别 / 关键词 → 百分比），供 ``bb-sync grades`` 估算。"""
 
     model_config = {"extra": "ignore"}
 
@@ -108,6 +137,37 @@ class Settings(BaseModel):
         """``course_dirs:`` 写成空值时归一为 ``{}``。"""
         return v or {}
 
+    @field_validator("weights", mode="before")
+    @classmethod
+    def _normalize_weights(cls, v: Any) -> Any:
+        """校验 ``weights``：课程代码 → 类别 → 百分比，支持 ``"30%"`` 写法。
+
+        配置里的权重只做形状与范围校验；合计是否为 100% 由 ``grades`` 运行时提示，
+        不在这里阻断（有些课程允许附加分或只关心部分类别）。
+        """
+        if v is None:
+            return {}
+        if not isinstance(v, Mapping):
+            raise ValueError("weights 必须是「课程代码 → 类别 → 百分比」的映射")
+        normalized: dict[str, dict[str, float]] = {}
+        for raw_course, raw_categories in v.items():
+            course = str(raw_course or "").strip().upper()
+            if not course:
+                raise ValueError("weights 的课程代码不能为空")
+            if raw_categories is None:
+                normalized[course] = {}
+                continue
+            if not isinstance(raw_categories, Mapping):
+                raise ValueError(f"weights.{course} 必须是「类别 → 百分比」的映射")
+            categories: dict[str, float] = {}
+            for raw_name, raw_weight in raw_categories.items():
+                name = str(raw_name or "").strip()
+                if not name:
+                    raise ValueError(f"weights.{course} 的类别名不能为空")
+                categories[name] = parse_weight_value(raw_weight, label=f"weights.{course}.{name}")
+            normalized[course] = categories
+        return normalized
+
     def resolve_root(self, config_path: Path | None = None) -> Path:
         """把 ``root`` 解析为绝对路径（支持 ``~`` 与相对路径）。"""
         raw = Path(self.root).expanduser()
@@ -155,6 +215,15 @@ announcements: true
 
 # 内容子文件夹递归深度（1 = 只下内容区第一层）
 max_depth: 3
+
+# 成绩手动权重（可选）：课程代码 -> 类别/关键词 -> 百分比
+# 供 bb-sync grades 估算加权成绩，例如：
+# weights:
+#   CSC5010:
+#     Homework: 30
+#     Midterm: 20
+#     Project: 50
+weights: {}
 """
 
 
@@ -279,5 +348,6 @@ __all__ = [
     "ensure_config_file",
     "load_or_init_settings",
     "load_settings",
+    "parse_weight_value",
     "read_raw",
 ]

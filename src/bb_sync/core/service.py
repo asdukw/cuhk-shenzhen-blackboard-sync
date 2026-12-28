@@ -34,6 +34,7 @@ from bb_sync.browser import launcher
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import activity, due
 from bb_sync.core import grades as grades_writer
+from bb_sync.core import weights as weights_writer
 from bb_sync.core.config import Settings
 from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
 from bb_sync.core.output import (
@@ -155,6 +156,10 @@ class GradesOptions:
     root: Path | None = None
     #: 课程代码 → 本地文件夹名的显式映射
     course_dirs: dict[str, str] = field(default_factory=dict)
+    #: 配置文件里的 weights：课程代码 → 类别 → 百分比
+    weights: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: 临时显示旧学期遗留的 upcoming 行（默认隐藏）
+    include_stale: bool = False
 
 
 def plan_root(settings: Settings, config_path: Path, cli_root: str | None) -> Path:
@@ -868,7 +873,12 @@ def collect_grades(options: GradesOptions) -> GradesStats:
             label = course.code or course.title
             console.step(f"[grades] {label} 读取 My Grades")
             try:
-                course_grades = grades_scraper.scrape_course_grades(page, course, console)
+                course_grades = grades_scraper.scrape_course_grades(
+                    page,
+                    course,
+                    console,
+                    include_stale=options.include_stale,
+                )
             except AuthError:
                 raise
             except Exception as exc:
@@ -877,6 +887,12 @@ def collect_grades(options: GradesOptions) -> GradesStats:
                 stats.failed += 1
                 console.warn(f"{label} 读取成绩失败: {exc}")
                 continue
+
+            weights_info = weights_writer.weights_for_course(options.weights, course)
+            if weights_info is not None:
+                if weights_info.detail:
+                    console.warn(f"{label} {weights_info.detail}")
+                course_grades = weights_writer.apply_weights(course_grades, weights_info)
 
             if options.write and root is not None:
                 course.slug = folder_name(course, options.course_dirs)

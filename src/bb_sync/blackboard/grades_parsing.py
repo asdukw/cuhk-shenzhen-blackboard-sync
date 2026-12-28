@@ -14,9 +14,18 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from datetime import date
 
-from bb_sync.blackboard.models import Course, CourseGrades, GradeItem, GradeSummary
+from bb_sync.blackboard.models import (
+    Course,
+    CourseGrades,
+    GradeItem,
+    GradeSummary,
+    TotalCheck,
+)
 from bb_sync.blackboard.status_parsing import normalize_status, status_label
 
 #: 空分数 / 未评分页面文案；出现这些时不把它当成真实得分。
@@ -75,6 +84,55 @@ _CATEGORY_PREFIXES = ("category:", "category", "类别:", "类别")
 
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "y", "published", "已公布", "显示"})
 _FALSE_FLAGS = frozenset({"0", "false", "no", "n", "unpublished", "未公布", "隐藏"})
+
+#: 课程标题里的学期标记，如 ``2026-27 Term 1`` / ``2025-26 Semester 2``。
+_TERM_RANGE_RE = re.compile(
+    r"(?P<start>\d{4})\s*[-–—/]\s*(?P<end>\d{2,4})\s*"
+    r"(?:term|semester|学期)\s*(?P<term>[123]|summer|fall|spring)",
+    re.IGNORECASE,
+)
+_TERM_SINGLE_RE = re.compile(
+    r"(?P<start>\d{4})\s+(?:term|semester|学期)\s*(?P<term>[123]|summer|fall|spring)",
+    re.IGNORECASE,
+)
+
+#: 月份前三字母 → 月号（与公告解析一致的容错策略）。
+_MONTH_BY_PREFIX = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+_MONTH_DAY_RE = re.compile(
+    r"\b(?P<month>[A-Za-z]{3,12})\.?[ \t]+(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)"
+    r"(?:\s*,?\s*(?P<year>\d{4})(?!\d))?",
+    re.IGNORECASE,
+)
+_DAY_MONTH_RE = re.compile(
+    r"\b(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)\s+(?P<month>[A-Za-z]{3,12})\.?"
+    r"(?:\s*,?\s*(?P<year>\d{4})(?!\d))?",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"(?P<year>\d{4})[-/](?P<month>\d{1,2})[-/](?P<day>\d{1,2})")
+_SLASH_DATE_RE = re.compile(r"(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{2,4})")
+_CN_DATE_RE = re.compile(
+    r"(?:(?P<year>\d{4})\s*年\s*)?(?P<month>\d{1,2})\s*月\s*(?P<day>\d{1,2})\s*日"
+)
+
+
+#: 页面 Total 与可见已评分项之和的容差（分）；浮点与四舍五入误差不触发提示。
+TOTAL_TOLERANCE = 0.5
+
+#: 从 ``43.35`` / ``/51`` 这类页面文本里取第一个数值。
+_SCORE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def _clean(text: object) -> str:
@@ -212,6 +270,8 @@ def parse_gradebook(
     raw_rows: Iterable[Mapping[str, object]],
     raw_totals: Iterable[Mapping[str, object]] = (),
     course: Course | None = None,
+    *,
+    include_stale: bool = False,
 ) -> CourseGrades:
     """把 My Grades 表格行与独立总评元素合并成一门课的成绩。
 
@@ -247,7 +307,180 @@ def parse_gradebook(
         else:
             result.total = _pick_summary(result.total, summary)
 
+    result.items, result.hidden_stale = split_stale_items(
+        result.items,
+        target.title,
+        include_stale=include_stale,
+    )
+    # 核对放在旧学期行过滤之后：被隐藏的行既不参与统计，也不会误触发提示。
+    result.total_check = build_total_check(result)
     return result
+
+
+def parse_term_start(course_title: str) -> date | None:
+    """从课程标题解析本学期起点；无法识别学期时不启用旧学期隐藏。
+
+    Blackboard 课程标题通常带 ``2026-27 Term 1`` 这类学年学期前缀。学期起点按
+    校历惯例取值：Term 1 = 起始年 9 月 1 日，Term 2 = 次年 1 月 1 日，
+    Summer / Term 3 = 次年 5 月 1 日。只用于判定明显早于本学期的遗留行。
+    """
+    title = (course_title or "").replace("\u2013", "-").replace("\u2014", "-")
+    match = _TERM_RANGE_RE.search(title) or _TERM_SINGLE_RE.search(title)
+    if match is None:
+        return None
+    start_year = int(match.group("start"))
+    term = match.group("term").casefold()
+    if term == "1" or term == "fall":
+        return date(start_year, 9, 1)
+    if term == "2" or term == "spring":
+        return date(start_year + 1, 1, 1)
+    return date(start_year + 1, 5, 1)
+
+
+def parse_grade_due_date(text: str) -> date | None:
+    """解析 My Grades 截止文本里的日期；缺少年份或无法识别时返回 ``None``。"""
+    cleaned = _clean(text)
+    if not cleaned:
+        return None
+    for pattern in (_ISO_DATE_RE, _SLASH_DATE_RE, _CN_DATE_RE):
+        match = pattern.search(cleaned)
+        if match is None:
+            continue
+        year_raw = match.group("year")
+        if not year_raw:
+            return None
+        year = int(year_raw)
+        if year < 100:
+            year += 2000
+        try:
+            return date(year, int(match.group("month")), int(match.group("day")))
+        except ValueError:
+            return None
+    for pattern in (_MONTH_DAY_RE, _DAY_MONTH_RE):
+        for match in pattern.finditer(cleaned):
+            month = _MONTH_BY_PREFIX.get(match.group("month")[:3].casefold())
+            year_raw = match.group("year")
+            if month is None or not year_raw:
+                continue
+            try:
+                return date(int(year_raw), month, int(match.group("day")))
+            except ValueError:
+                continue
+    return None
+
+
+def is_stale_upcoming(item: GradeItem, term_start: date | None) -> bool:
+    """判断一行是否是旧学期遗留的未提交 / 未公布行。
+
+    规则（必须同时满足，避免误伤本学期正常 upcoming 或已提交待评分项）：
+
+    1. 课程标题能解析出本学期起点；
+    2. 页面状态归一后是 ``upcoming``（``grading`` 等状态一律保留）；
+    3. 未公布且没有真实分数（空串、``-`` 等占位）；
+    4. 截止日期可解析，且严格早于本学期起点。
+    """
+    if term_start is None or item.status != "upcoming":
+        return False
+    if item.published or not is_blank_score(item.grade):
+        return False
+    due = parse_grade_due_date(item.due_text)
+    return due is not None and due < term_start
+
+
+def split_stale_items(
+    items: Sequence[GradeItem],
+    course_title: str,
+    *,
+    include_stale: bool = False,
+) -> tuple[list[GradeItem], int]:
+    """按旧学期规则过滤条目，返回 ``(保留条目, 隐藏数量)``。
+
+    ``include_stale=True`` 时保留全部条目并给遗留行打上 ``stale=True``，
+    此时隐藏数量为 0；默认隐藏时被隐藏的行为从列表中移除。
+    """
+    term_start = parse_term_start(course_title)
+    kept: list[GradeItem] = []
+    hidden = 0
+    for item in items:
+        stale = is_stale_upcoming(item, term_start)
+        if not stale:
+            kept.append(item)
+        elif include_stale:
+            kept.append(replace(item, stale=True))
+        else:
+            hidden += 1
+    return kept, hidden
+
+
+def _score_pair(grade: str, points: str) -> tuple[float, float] | None:
+    """把 ``43.35`` + ``/51`` 解析成 ``(得分, 满分)``；缺项或非正满分返回 ``None``。"""
+    grade_text = _clean(grade)
+    points_text = _clean(points)
+    if is_blank_score(grade_text) or is_blank_score(points_text):
+        return None
+    grade_match = _SCORE_NUMBER_RE.search(grade_text)
+    points_match = _SCORE_NUMBER_RE.search(points_text)
+    if grade_match is None or points_match is None:
+        return None
+    denominator = float(points_match.group())
+    if denominator <= 0:
+        return None
+    return float(grade_match.group()), denominator
+
+
+def visible_graded_sum(items: Iterable[GradeItem]) -> tuple[float, float] | None:
+    """统计当前可见的已评分条目之和，返回 ``(得分合计, 满分合计)``。
+
+    只累加同时有真实分数与正满分的条目：未公布、无分数、缺满分的行都不参与，
+    避免把 ``-`` 当成 0 分；``stale=True`` 的旧学期遗留行即使被
+    ``--include-stale`` 显示也不参与统计。没有任何可累加条目时返回 ``None``。
+    """
+    total_grade = 0.0
+    total_points = 0.0
+    counted = 0
+    for item in items:
+        if item.stale:
+            continue
+        pair = _score_pair(item.grade, item.points_possible)
+        if pair is None:
+            continue
+        total_grade += pair[0]
+        total_points += pair[1]
+        counted += 1
+    if not counted:
+        return None
+    return round(total_grade, 2), round(total_points, 2)
+
+
+def build_total_check(course: CourseGrades) -> TotalCheck | None:
+    """对比页面总评与可见已评分项之和，仅在超出容差时返回核对结果。
+
+    规则：
+
+    1. 优先用页面 ``Total``，它缺分数时退回 ``Weighted Total``；
+    2. 页面总评或可见条目没有可比数值（如 ``-``、缺满分）时不做判定；
+    3. 得分与满分分别比较，任一差值超过 :data:`TOTAL_TOLERANCE` 才算不一致；
+    4. 只用于提示，总评数值一律以页面原值为准，不推算不可见条目。
+    """
+    visible = visible_graded_sum(course.items)
+    if visible is None:
+        return None
+    for summary in (course.total, course.weighted_total):
+        if summary is None:
+            continue
+        page = _score_pair(summary.grade, summary.points_possible)
+        if page is None:
+            continue
+        check = TotalCheck(
+            summary=summary.title,
+            page_grade=page[0],
+            page_points=page[1],
+            visible_grade=visible[0],
+            visible_points=visible[1],
+            tolerance=TOTAL_TOLERANCE,
+        )
+        return check if check.mismatch else None
+    return None
 
 
 def score_text(grade: str, points: str = "", *, published: bool = True) -> str:
@@ -270,12 +503,19 @@ def field_text(value: str, *, placeholder: str = "-") -> str:
 
 
 __all__ = [
+    "TOTAL_TOLERANCE",
+    "build_total_check",
     "field_text",
     "is_blank_score",
+    "is_stale_upcoming",
+    "parse_grade_due_date",
     "parse_grade_item",
     "parse_gradebook",
     "parse_published_flag",
+    "parse_term_start",
     "score_text",
+    "split_stale_items",
     "status_label",
     "summary_kind",
+    "visible_graded_sum",
 ]

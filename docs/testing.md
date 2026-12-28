@@ -29,6 +29,7 @@
 | `tests/test_skill.py` | agent skill 管理：随包源发现、`install` / `update` / `status` 状态机、内容哈希防覆盖与首次运行自动同步 |
 | `tests/test_status.py` | My Grades 与提交回执的纯解析、`status` 默认过滤与 `--all` 行为及 `--json` 输出 |
 | `tests/test_grades.py` | My Grades 成绩与总评的纯解析、多种页面变体、`grades` CLI 契约、`--write` 落盘与默认不落盘、登录失效 / 断线退出码及 `grades --help` 冷启动 |
+| `tests/test_weights.py` | 配置 `weights` 校验与行级编辑边界、类别归因与加权估算、旧学期遗留行规则、Total 一致性核对（不一致 / 一致 / Total 为 `-` / 容差 / 旧学期行不误触发）及文本与 `--json` 契约 |
 | `tests/test_submit.py` | 作业页 URL 解析、预览模式与 `--yes` / `--resubmit` 提交流程及错误分支 |
 | `tests/test_update_e2e.py` | 自动更新检查：版本比较、24 小时缓存、`BB_SYNC_NO_UPDATE_CHECK` 开关与 stderr 通道隔离 |
 

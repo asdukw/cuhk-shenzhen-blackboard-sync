@@ -125,8 +125,14 @@ def _wait_for_rows(page: Page) -> None:
         page.wait_for_timeout(300)
 
 
-def scrape_course_grades(page: Page, course: Course, console: Console) -> CourseGrades:
-    """读取一门课的 My Grades 成绩项与总评。"""
+def scrape_course_grades(
+    page: Page,
+    course: Course,
+    console: Console,
+    *,
+    include_stale: bool = False,
+) -> CourseGrades:
+    """读取一门课的 My Grades 成绩项与总评；默认隐藏旧学期遗留 upcoming 行。"""
     url = f"{BASE}{GRADEBOOK_PATH}?course_id={course.bb_id}"
     resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
     _check_login(page)
@@ -155,10 +161,16 @@ def scrape_course_grades(page: Page, course: Course, console: Console) -> Course
             raise
         console.debug(f"[grades] {course.code or course.title}: 读取总评元素失败: {exc}")
 
-    result = grades_parsing.parse_gradebook(raw_rows, total_elements, course)
+    result = grades_parsing.parse_gradebook(
+        raw_rows,
+        total_elements,
+        course,
+        include_stale=include_stale,
+    )
     console.debug(
         f"[grades] {course.code or course.title}: "
         f"{len(result.items)} 个评分项，总评 {'有' if result.total else '无'}"
+        f"，隐藏旧学期遗留 {result.hidden_stale} 条"
     )
     return result
 

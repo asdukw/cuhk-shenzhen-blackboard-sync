@@ -35,3 +35,11 @@ announcements: true
 
 # 递归下钻内容子文件夹的最大深度（1 = 只下内容区第一层）
 max_depth: 3
+
+# 成绩手动权重（可选）：课程代码 -> 类别/关键词 -> 百分比
+# 供 bb-sync grades 估算加权成绩；未配置的课程只显示 My Grades 页面数据
+weights:
+  CSC5010:
+    Homework: 30
+    Midterm: 20
+    Project: 50

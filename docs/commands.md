@@ -177,11 +177,24 @@ bb-sync submit --url "<同上>" --file revised.pdf --resubmit --yes
 bb-sync grades
 bb-sync grades --course CSC5010
 bb-sync grades --course CSC5010 --course DDA5002 --include-retired
+bb-sync grades --include-stale
 bb-sync grades --write
 bb-sync --json grades --course CSC5010
 ```
 
 `--write` 默认关闭；只有显式传入时才把每门课的结果原子写入 `<root>/<课程目录>/grades.md`（覆盖更新，只碰 `grades.md`，不改动课件、公告或 `due.md`）。全程不上传、不提交，也不修改 Blackboard 任何内容。
+
+### 按配置权重估算
+
+在 `config.yaml` 的 `weights` 里按课程代码配置类别权重（如 `weights.CSC5010.Homework: 30`）后，`grades` 会把 My Grades 条目按类别 / 关键词归因到权重表，并额外输出一行「按配置权重估算」：已评分权重、已获得权重与当前折算分，标注来源 `config:<课程代码>`。这只是估算，不代表官方 Total；未配置权重的课程只显示页面数据，不报错。页面原本没有的 `weight` / `category` 字段仍保持留空。
+
+### 旧学期遗留行
+
+状态为 `upcoming`、未公布、无分数，且截止日期早于课程标题里本学期起点（`2026-27 Term 1` → 当年 9 月 1 日，`Term 2` → 次年 1 月 1 日，`Summer` / `Term 3` → 次年 5 月 1 日）的复制遗留行默认隐藏，并在文本输出里提示 `已隐藏 N 条旧学期遗留项，--include-stale 查看`。判定需要同时满足上述条件，因此本学期正常的 upcoming 行、已提交待评分（评分中）的项目、已评分的旧行都不会被隐藏；课程标题里没有学期标记或截止日期无法解析时也不隐藏。加 `--include-stale` 可临时查看这些行，文本里标注「旧学期遗留」，JSON 里标 `stale: true`。
+
+### Total 一致性提示
+
+页面 `Total` / `Weighted Total` 与可见已评分项之和不一致时，文本输出会在总评下加一句提示，说明页面 Total 含学生端不可见的项目、可见项合计仅供参照。判定容差为 0.5 分：优先比较页面 `Total`，缺分数时用 `Weighted Total`；只累加有真实分数与正满分的可见条目（被隐藏或标为 `stale` 的旧学期行不参与）。一致或页面总评为 `-` 时不提示。分数数值一律以网页原值为准，工具不会自行累计、修正总评或臆造缺失项。
 
 ## SIS 课程查询与购物车
 

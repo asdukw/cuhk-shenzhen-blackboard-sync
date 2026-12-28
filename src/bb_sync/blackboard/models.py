@@ -286,6 +286,12 @@ class GradeItem:
     last_activity: str = ""
     published: bool = False  # 页面显式标记优先，否则按是否有分数推断
     feedback: str = ""
+    #: 手动权重（配置 weights）归因到的类别；未归因时为空串
+    weight_category: str = ""
+    #: 手动权重类别对应的百分比数值；未归因时为 ``None``
+    weight_percent: float | None = None
+    #: 是否是被 --include-stale 临时显示的旧学期遗留 upcoming 行
+    stale: bool = False
 
     @property
     def course_label(self) -> str:
@@ -306,6 +312,116 @@ class GradeItem:
             "last_activity": self.last_activity,
             "published": self.published,
             "feedback": self.feedback,
+            "weight_category": self.weight_category,
+            "weight_percent": self.weight_percent,
+            "stale": self.stale,
+        }
+
+
+@dataclass(frozen=True)
+class WeightCategory:
+    """手动权重表里的一个类别，如 ``Homework 30%``。"""
+
+    name: str
+    weight: float
+
+    def as_dict(self) -> dict[str, object]:
+        return {"name": self.name, "weight": self.weight}
+
+
+@dataclass(frozen=True)
+class WeightEstimate:
+    """按手动权重对 My Grades 条目做的估算；不是官方 Total。"""
+
+    available: bool
+    #: 已归因且至少有一个已评分条目的类别权重合计（百分比数值）
+    graded_weight: float = 0.0
+    #: 已获得权重：各类别 ``权重 × 类别得分率`` 之和（相对配置总权重）
+    earned_weight: float = 0.0
+    #: 已评分权重归一化后的百分制折算分；无法计算时为 ``None``
+    current_score: float | None = None
+    #: 权重表里没有任何成绩项归因到的类别权重合计
+    unmatched_weight: float = 0.0
+    #: 已归因但尚无可用分数的类别权重合计
+    ungraded_weight: float = 0.0
+    #: 无法唯一归因到类别的条目名称
+    unmapped_items: tuple[str, ...] = ()
+    note: str = "按配置权重估算，非官方 Total"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "available": self.available,
+            "graded_weight": self.graded_weight,
+            "earned_weight": self.earned_weight,
+            "current_score": self.current_score,
+            "unmatched_weight": self.unmatched_weight,
+            "ungraded_weight": self.ungraded_weight,
+            "unmapped_items": list(self.unmapped_items),
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class WeightsInfo:
+    """一门课本次使用的权重来源、解析状态与估算结果。"""
+
+    #: 机器可读来源，如 ``config:CSC5010`` / ``file:C:/weights.yaml`` / ``none``
+    source: str
+    #: parsed（已解析出权重表）/ missing（未配置）/ error
+    status: str = "missing"
+    categories: tuple[WeightCategory, ...] = ()
+    total_weight: float = 0.0
+    detail: str = ""
+    estimate: WeightEstimate | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "source": self.source,
+            "status": self.status,
+            "detail": self.detail,
+            "categories": [category.as_dict() for category in self.categories],
+            "total_weight": self.total_weight,
+            "estimate": self.estimate.as_dict() if self.estimate else None,
+        }
+
+
+@dataclass(frozen=True)
+class TotalCheck:
+    """页面 ``Total`` 与可见已评分项之和的核对结果。
+
+    只用于提示「页面 Total 含学生端不可见的项目」，**不修改**总评原值，也不推算
+    缺失项。分数一律以网页 ``Total`` / ``Weighted Total`` 原值为准。
+    """
+
+    summary: str
+    page_grade: float
+    page_points: float
+    visible_grade: float
+    visible_points: float
+    tolerance: float = 0.5
+
+    @property
+    def mismatch(self) -> bool:
+        """得分或满分任一超出容差即算不一致。"""
+        return (
+            abs(self.page_grade - self.visible_grade) > self.tolerance
+            or abs(self.page_points - self.visible_points) > self.tolerance
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "summary": self.summary,
+            "page": {"grade": self.page_grade, "points_possible": self.page_points},
+            "visible_graded_sum": {
+                "grade": self.visible_grade,
+                "points_possible": self.visible_points,
+            },
+            "difference": {
+                "grade": round(self.page_grade - self.visible_grade, 2),
+                "points_possible": round(self.page_points - self.visible_points, 2),
+            },
+            "tolerance": self.tolerance,
+            "mismatch": self.mismatch,
         }
 
 
@@ -321,10 +437,20 @@ class CourseGrades:
     weighted_total: GradeSummary | None = None
     #: ``--write`` 实际落盘的绝对路径；未写入时为空字符串
     path: str = ""
+    #: 手动权重来源与估算；配置里没有该课权重时为 ``None``
+    weights: WeightsInfo | None = None
+    #: 本次默认隐藏的旧学期遗留 upcoming 行数（--include-stale 时为 0）
+    hidden_stale: int = 0
+    #: 页面 Total 与可见已评分项之和的核对；无法核对时为 ``None``
+    total_check: TotalCheck | None = None
 
     @property
     def course_label(self) -> str:
         return self.course_code or self.course_title or self.course_id
+
+    @property
+    def total_mismatch(self) -> bool:
+        return self.total_check is not None and self.total_check.mismatch
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -335,6 +461,11 @@ class CourseGrades:
             "total": self.total.as_dict() if self.total else None,
             "weighted_total": self.weighted_total.as_dict() if self.weighted_total else None,
             "path": self.path,
+            "weights_source": self.weights.source if self.weights else "",
+            "weights": self.weights.as_dict() if self.weights else None,
+            "hidden_stale": self.hidden_stale,
+            "total_mismatch": self.total_mismatch,
+            "total_check": self.total_check.as_dict() if self.total_check else None,
         }
 
 
@@ -349,11 +480,21 @@ class GradesStats:
     def total(self) -> int:
         return sum(len(course.items) for course in self.courses)
 
+    @property
+    def hidden_stale(self) -> int:
+        return sum(course.hidden_stale for course in self.courses)
+
+    @property
+    def total_mismatch(self) -> bool:
+        return any(course.total_mismatch for course in self.courses)
+
     def as_dict(self) -> dict[str, object]:
         return {
             "courses": [course.as_dict() for course in self.courses],
             "failed": self.failed,
             "total": self.total,
+            "hidden_stale": self.hidden_stale,
+            "total_mismatch": self.total_mismatch,
         }
 
 
@@ -378,4 +519,8 @@ __all__ = [
     "StatusStats",
     "SubmissionItem",
     "SyncStats",
+    "TotalCheck",
+    "WeightCategory",
+    "WeightEstimate",
+    "WeightsInfo",
 ]

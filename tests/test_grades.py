@@ -115,7 +115,14 @@ def _patch_service(
         calls["include"] = include
         return list(course_list)
 
-    def fake_grades(_page: object, course: Course, _console: object) -> CourseGrades:
+    def fake_grades(
+        _page: object,
+        course: Course,
+        _console: object,
+        *,
+        include_stale: bool = False,
+    ) -> CourseGrades:
+        calls["include_stale"] = include_stale
         requested = calls.setdefault("requested", [])
         assert isinstance(requested, list)
         requested.append(course.code)

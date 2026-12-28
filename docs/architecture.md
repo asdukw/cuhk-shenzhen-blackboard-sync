@@ -11,7 +11,7 @@
 | `src/bb_sync/paths.py` | 运行时根目录 `BB_SYNC_HOME`（默认 `~/.bb-sync`）与 `config.yaml` 查找顺序 |
 | `src/bb_sync/creds.py` | 系统钥匙串（keyring）凭据读写与账号脱敏 |
 | `src/bb_sync/commands/` | 13 个子命令模块，按命令拆分：`run`、`due`、`doctor`、`config`、`auth`、`course`、`sis`、`submit`、`status`、`grades`、`cte`、`skill`、`browser` |
-| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步、待办与成绩编排）、`due`（`due.md` 合并与渲染）、`grades`（`grades.md` 渲染与原子写入）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（24 小时缓存的新版本提示） |
+| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步、待办与成绩编排）、`due`（`due.md` 合并与渲染）、`grades`（`grades.md` 渲染与原子写入）、`weights`（配置权重归因与加权估算）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（24 小时缓存的新版本提示） |
 | `src/bb_sync/blackboard/` | Blackboard 站点交互：`login`（ADFS SSO）、`scraper`（课程、内容区、公告与待办抓取）、`downloader`（版本核验、冲突保护与流式下载）、`submitter`（作业上传与 Start New 追加提交）、`status`（My Grades 与提交回执查询）、`grades`（My Grades 成绩与总评只读抓取）、`grades_parsing`（成绩纯解析）、`models`（领域模型与序列化） |
 | `src/bb_sync/sis/` | SIS 站点交互：`client`（VPN + ADFS 登录、Class Search 与 Shopping Cart 操作）、`parsing`（页面解析与拒收提示）、`models`（查询与购物车模型） |
 | `src/bb_sync/octe/` | OCTE 评教交互：`client`（复用 ADFS 登录态调用 `/admin-api/cte/**`）、`survey`（问卷答卷与提交负载构建） |
