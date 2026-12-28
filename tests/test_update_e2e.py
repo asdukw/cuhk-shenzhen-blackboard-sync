@@ -1,7 +1,7 @@
 """自动更新提示的 CLI 端到端测试。
 
 更新检查默认关闭在 ``tests/conftest.py`` 的隔离装置里；本文件只验证成功命令后的
-提示通道，网络与版本比较本身由 ``tests/test_units.py`` 覆盖。
+提示通道，网络与版本比较本身由 ``tests/test_core.py`` 覆盖。
 """
 
 from __future__ import annotations
