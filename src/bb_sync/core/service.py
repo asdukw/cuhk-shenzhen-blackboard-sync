@@ -105,6 +105,18 @@ class SubmitOptions:
 
 
 @dataclass
+class CourseListOptions:
+    """``bb-sync course list`` 的运行时选项。"""
+
+    console: Console
+    courses: list[str] | None = None
+    course_dirs: dict[str, str] = field(default_factory=dict)
+    headed: bool = False
+    #: 跑完保留后台浏览器（默认跑完就关）
+    keep_open: bool = False
+
+
+@dataclass
 class StatusOptions:
     """``bb-sync status`` 的运行时选项。"""
 
@@ -564,7 +576,7 @@ def _print_due_details(
         )
 
 
-def list_courses(options: SyncOptions) -> list[Course]:
+def list_courses(options: CourseListOptions) -> list[Course]:
     """仅列出课程（不下载），供 ``bb-sync course list`` 使用。"""
     console = options.console
     scope = launcher.browser_session(console, headed=options.headed, keep_open=options.keep_open)
@@ -577,7 +589,7 @@ def list_courses(options: SyncOptions) -> list[Course]:
         include = options.courses if options.courses else "all"
         courses = scraper.scrape_courses(page, include, console)
         for course in courses:
-            course.slug = folder_name(course, options.settings.course_dirs)
+            course.slug = folder_name(course, options.course_dirs)
     return courses
 
 
@@ -724,6 +736,7 @@ def collect_status(options: StatusOptions) -> StatusStats:
 
 
 __all__ = [
+    "CourseListOptions",
     "SyncOptions",
     "DueOptions",
     "SubmitOptions",

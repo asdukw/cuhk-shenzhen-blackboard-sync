@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +20,7 @@ from playwright.sync_api import TimeoutError as PWTimeout
 from bb_sync import ISSUES_URL
 from bb_sync.blackboard.models import BASE
 from bb_sync.browser.errors import is_target_closed
-from bb_sync.core.errors import BbSyncError, NotFoundError, UsageError
+from bb_sync.core.errors import AuthError, BbSyncError, NotFoundError, UsageError
 from bb_sync.core.output import Console
 
 #: 作业提交页路径
@@ -302,7 +301,7 @@ def _fill_comment(page: Page, comment: str) -> None:
 
 
 def _click_submit(page: Page) -> None:
-    """点提交；站点弹确认框时直接确认。"""
+    """点提交（严格只点一次，避免超时重试导致重复提交）；站点弹确认框时直接确认。"""
     selector = _first_present(page, _SUBMIT_SELECTORS)
     if selector is None:
         raise BbSyncError(
@@ -311,15 +310,28 @@ def _click_submit(page: Page) -> None:
         )
 
     page.on("dialog", lambda dialog: dialog.accept())
-    with (
-        contextlib.suppress(PWTimeout),
-        page.expect_navigation(wait_until="domcontentloaded", timeout=60000),
-    ):
-        page.click(selector)
+    clicked = False
+    try:
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+            page.click(selector)
+            clicked = True
         return
-    # 没有触发整页跳转时（AJAX 提交），退化为普通点击并等待页面稳定
-    page.click(selector)
-    page.wait_for_load_state("domcontentloaded", timeout=30000)
+    except PWTimeout as exc:
+        if not clicked:
+            raise BbSyncError(
+                "点击提交按钮超时，未能确认是否已提交",
+                "请到 Blackboard 作业页确认提交状态，避免重复提交；必要时加 --headed 重试",
+            ) from exc
+
+    # 点击已触发但未发生整页跳转（例如 AJAX 提交或响应较慢）：绝不二次点击，
+    # 只等待页面稳定，随后由 _wait_confirmation 核验回执。
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+    except PWTimeout:
+        return
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
 
 
 def _wait_confirmation(page: Page, console: Console) -> str:
@@ -371,7 +383,7 @@ def submit_assignment(
     _accept_terms_if_needed(page)
 
     if "adfs" in page.url.lower() or "/webapps/login" in page.url.lower():
-        raise BbSyncError(
+        raise AuthError(
             "打开作业页时被退回登录页",
             "登录态已失效；重跑一次让 bb-sync 重新登录（必要时加 --headed）",
         )
