@@ -1,6 +1,6 @@
 ---
 name: bb-sync
-description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态、预览或提交带附件的作业；经 VPN 只读查询 SIS（sis.cuhk.edu.cn）课程信息；以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、SIS、选课、课程信息、课程同步、due.md、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
+description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态与成绩、预览或提交带附件的作业；经 VPN 只读查询 SIS（sis.cuhk.edu.cn）课程信息；以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、SIS、选课、课程信息、课程同步、due.md、成绩、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
 ---
 
 # bb-sync
@@ -22,6 +22,7 @@ bb-sync --json <命令> ...
 
 - `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
 - `status` 是只读查询，不会提交或修改成绩。
+- `grades` 只读查询成绩与总评；默认不写盘，只有显式 `--write` 才写本地课程目录的 `grades.md`，不改 Blackboard。总评数值一律以页面 Total / Weighted Total 原值为准，配置权重估算与 Total 一致性提示都只是提示，不要据此改写或纠偏分数。
 - `sis course` 只读查询课程目录，不会选课、退课或修改 SIS 数据。
 - `sis cart` 只读；`sis add` / `sis remove` 只改购物车，不会正式选课或退课。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
@@ -41,12 +42,15 @@ bb-sync --json <命令> ...
 | 生成待办 | `bb-sync due --course CSC5010` |
 | 列出课程 | `bb-sync course list` |
 | 退役 / 恢复课程 | `bb-sync course retire CSC1001` / `bb-sync course unretire CSC1001` |
-| 临时包含已退役课程 | `bb-sync run --include-retired`（`due` / `status` 同理） |
+| 临时包含已退役课程 | `bb-sync run --include-retired`（`due` / `status` / `grades` 同理） |
 | 查询 SIS 课程 | `bb-sync --json sis course MDS5111 --term next` |
 | 查看 SIS 购物车 | `bb-sync --json sis cart` |
 | 加入购物车 | `bb-sync --json sis add 1124` |
 | 移出购物车 | `bb-sync --json sis remove 1124` |
 | 查询提交状态 | `bb-sync --json status --course CSC5010` |
+| 查询成绩与总评 | `bb-sync --json grades --course CSC5010` |
+| 查看旧学期遗留行 | `bb-sync grades --course CSC5010 --include-stale` |
+| 写入课程 grades.md | `bb-sync grades --write`（默认不写盘） |
 | 一键完成评教 | `bb-sync cte`（先 `--dry-run` 预览作答） |
 | 包含未提交项 | `bb-sync status --course CSC5010 --all` |
 | 预览提交 | `bb-sync submit --url "<作业页>" --file report.pdf` |
@@ -94,6 +98,26 @@ bb-sync --json status --course CSC5010
 - `content_id`：作业提交页的内部 ID。
 
 如果状态是 `grading` 但仍有 `submitted_at` 和 `files`，说明提交已经存在，当前只是评分状态，不要据此判断“没交”。
+
+### 查询成绩与总评
+
+```shell
+bb-sync --json grades --course CSC5010
+bb-sync grades --course CSC5010 --write
+```
+
+成绩来自课程 My Grades 页面，按课程分组返回 `items` 与 `total` / `weighted_total`（无总评时为 `null`）。
+关键字段：
+
+- `items[]`：`title`、`grade`、`points_possible`、`weight`、`category`、`due_text`、`last_activity`、`status`、`published`、`feedback`，以及 `weight_category` / `weight_percent`（配置权重归因结果）和 `stale`（旧学期遗留行标记）。
+- `published`：该项是否已公布；未公布或无分数的 `grade` 保持空串，终端与 Markdown 显示「未公布」或 `-` 占位。
+- `total` / `weighted_total`：`title`、`grade`、`points_possible`、`weight`，永远是页面原值。
+- `path`：仅当显式 `--write` 且成功落盘时为 `grades.md` 绝对路径，默认写 `""`。
+- `weights_source` / `weights`：本次使用的权重来源（有配置时为 `config:<课程代码>`）与权重表、估算结果；`estimate.note` 明确写了这是估算、不是官方 Total。
+- `hidden_stale`：默认隐藏的旧学期遗留 upcoming 行数；`--include-stale` 时为 0，这些行以 `stale: true` 出现。
+- `total_mismatch` / `total_check`：页面 Total 与可见已评分项之和不一致时为 `true` / 非 `null`，只作提示，不改动 `total` 的值。
+
+页面没有提供的权重 / 类别 / 反馈保持空串，不要臆造或把其他课程的权重套用过来；`--write` 只覆盖课程目录下的 `grades.md`，不会改动课件、公告或 `due.md`。
 
 ### 查询 SIS 课程信息
 

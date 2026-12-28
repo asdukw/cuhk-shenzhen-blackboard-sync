@@ -199,6 +199,12 @@ def apply_to_file(path: Path, key: str, raw: str | None) -> str:
         raise ConfigError(f"配置文件不存在：{path}", "运行 bb-sync config init 生成默认配置")
     lines = path.read_text(encoding="utf-8").splitlines()
 
+    if key.startswith("weights.") and key.count(".") >= 2:
+        raise ConfigError(
+            "weights 是「课程代码 → 类别 → 百分比」三层配置，config set 暂不支持",
+            "运行 bb-sync config edit 或直接编辑 config.yaml 的 weights 块",
+        )
+
     if raw is None:
         if "." in key:
             parent, child = key.split(".", 1)

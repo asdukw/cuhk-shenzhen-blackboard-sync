@@ -12,8 +12,8 @@
 | `--quiet` / `-q` | 全局（子命令之前） | 全部命令 | 抑制 stderr 普通日志并跳过自动更新检查 |
 | `--verbose` / `-v` | 全局（子命令之前） | 全部命令 | 在 stderr 输出调试日志 |
 | `--config <路径>` | 全局（子命令之前） | 全部命令 | 指定配置文件路径 |
-| `--headed` | 子命令之后 | `run`、`due`、`status`、`submit`、`sis *`、`cte` | 显示浏览器窗口，用于首次登录、MFA 或观察页面 |
-| `--keep-open` | 子命令之后 | `run`、`due`、`course list`、`status`、`submit`、`sis *`、`cte` | 命令结束后保留后台浏览器实例，供连续命令复用 |
+| `--headed` | 子命令之后 | `run`、`due`、`status`、`grades`、`submit`、`sis *`、`cte` | 显示浏览器窗口，用于首次登录、MFA 或观察页面 |
+| `--keep-open` | 子命令之后 | `run`、`due`、`course list`、`status`、`grades`、`submit`、`sis *`、`cte` | 命令结束后保留后台浏览器实例，供连续命令复用 |
 
 ## 同步课程与待办
 
@@ -71,7 +71,7 @@ bb-sync run --headed --keep-open
 
 `bb-sync due` 仅扫描课程主页的 Due / To Do 模块与课程公告，更新 `<root>/due.md`，不下载课件也不写入 `announcements.md`。`bb-sync course list` 列出账号下全部课程的代码、标题、本地目录名与退役状态（已退役课程标记为 `[retired]`）。
 
-对于已结课的往期课程，可用 `bb-sync course retire` 将其加入配置文件的 `retired` 列表：默认在 `run`、`due`、`status` 中跳过（不删除本地已下载文件）；需要临时包含时加 `--include-retired`，或用 `bb-sync course unretire` 恢复。当一门未退役课程连续达到 `stale_days`（默认 30 天）无更新且当前没有尚未到期的未来 deadline 时，`bb-sync run` 会在末尾向 stderr 输出低打扰退役建议。
+对于已结课的往期课程，可用 `bb-sync course retire` 将其加入配置文件的 `retired` 列表：默认在 `run`、`due`、`status`、`grades` 中跳过（不删除本地已下载文件）；需要临时包含时加 `--include-retired`，或用 `bb-sync course unretire` 恢复。当一门未退役课程连续达到 `stale_days`（默认 30 天）无更新且当前没有尚未到期的未来 deadline 时，`bb-sync run` 会在末尾向 stderr 输出低打扰退役建议。
 
 ```shell
 bb-sync due
@@ -166,6 +166,35 @@ bb-sync submit --course _18482_1 --content _691169_1 --file report.pdf --file co
 bb-sync submit --url "<同上>" --file revised.pdf --resubmit
 bb-sync submit --url "<同上>" --file revised.pdf --resubmit --yes
 ```
+
+## 成绩查询（grades）
+
+源码位置：`src/bb_sync/commands/grades.py`、`src/bb_sync/blackboard/grades.py`、`src/bb_sync/blackboard/grades_parsing.py`、`src/bb_sync/core/grades.py`。
+
+`bb-sync grades` 只读访问课程 My Grades，按课程分组输出每个评分项的名称、得分、满分、权重（如页面提供）、类别 / 截止、状态、是否已公布，以及课程总评 `Total` / `Weighted Total`（如页面提供）。未公布或无分数的条目以「未公布」/ `-` 占位；页面没有的字段保持占位，不推测数值。默认查询全部未退役课程，`--course` 可重复，`--include-retired` 的语义与 `status` 一致。
+
+```shell
+bb-sync grades
+bb-sync grades --course CSC5010
+bb-sync grades --course CSC5010 --course DDA5002 --include-retired
+bb-sync grades --include-stale
+bb-sync grades --write
+bb-sync --json grades --course CSC5010
+```
+
+`--write` 默认关闭；只有显式传入时才把每门课的结果原子写入 `<root>/<课程目录>/grades.md`（覆盖更新，只碰 `grades.md`，不改动课件、公告或 `due.md`）。全程不上传、不提交，也不修改 Blackboard 任何内容。
+
+### 按配置权重估算
+
+在 `config.yaml` 的 `weights` 里按课程代码配置类别权重（如 `weights.CSC5010.Homework: 30`）后，`grades` 会把 My Grades 条目按类别 / 关键词归因到权重表，并额外输出一行「按配置权重估算」：已评分权重、已获得权重与当前折算分，标注来源 `config:<课程代码>`。这只是估算，不代表官方 Total；未配置权重的课程只显示页面数据，不报错。页面原本没有的 `weight` / `category` 字段仍保持留空。
+
+### 旧学期遗留行
+
+状态为 `upcoming`、未公布、无分数，且截止日期早于课程标题里本学期起点（`2026-27 Term 1` → 当年 9 月 1 日，`Term 2` → 次年 1 月 1 日，`Summer` / `Term 3` → 次年 5 月 1 日）的复制遗留行默认隐藏，并在文本输出里提示 `已隐藏 N 条旧学期遗留项，--include-stale 查看`。判定需要同时满足上述条件，因此本学期正常的 upcoming 行、已提交待评分（评分中）的项目、已评分的旧行都不会被隐藏；课程标题里没有学期标记或截止日期无法解析时也不隐藏。加 `--include-stale` 可临时查看这些行，文本里标注「旧学期遗留」，JSON 里标 `stale: true`。
+
+### Total 一致性提示
+
+页面 `Total` / `Weighted Total` 与可见已评分项之和不一致时，文本输出会在总评下加一句提示，说明页面 Total 含学生端不可见的项目、可见项合计仅供参照。判定容差为 0.5 分：优先比较页面 `Total`，缺分数时用 `Weighted Total`；只累加有真实分数与正满分的可见条目（被隐藏或标为 `stale` 的旧学期行不参与）。一致或页面总评为 `-` 时不提示。分数数值一律以网页原值为准，工具不会自行累计、修正总评或臆造缺失项。
 
 ## SIS 课程查询与购物车
 

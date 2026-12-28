@@ -49,6 +49,7 @@ def test_no_args_prints_help_and_exit_zero(cli) -> None:
         "sis",
         "submit",
         "status",
+        "grades",
         "cte",
         "skill",
         "browser",

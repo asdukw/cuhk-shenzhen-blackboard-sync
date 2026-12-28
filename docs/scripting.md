@@ -59,7 +59,7 @@ fi
 
 ## 命令 JSON 输出参考
 
-下表覆盖全部 12 个子命令组在 `--json` 下的 stdout 输出格式：
+下表覆盖全部 13 个子命令组在 `--json` 下的 stdout 输出格式：
 
 | 命令 | stdout JSON 结构 | 说明 |
 | --- | --- | --- |
@@ -71,6 +71,19 @@ fi
 | `submit`（预览，无 `--yes`） | `{"course_id","content_id","url","files","resubmit","submitted"}` | `submitted` 恒为 `false`，不含 `page_url` 与 `message` |
 | `submit --yes` | `{"course_id","content_id","url","files","resubmit","submitted","page_url","message"}` | 站点回执确认后 `submitted` 为 `true`；`resubmit` 表示是否启用 Start New 追加提交 |
 | `status` | `{"courses","failed","total","items"}` | `items` 元素含 `course_id`、`course_code`、`course_title`、`title`、`status`（`submitted` / `graded` / `grading` / `upcoming` / `unknown`）、`due_text`、`last_activity`、`grade`、`points_possible`、`content_id`、`submitted_at`、`files`；默认省略 `upcoming`，加 `--all` 才包含 |
+| `grades` | `{"courses","failed","total","hidden_stale","total_mismatch"}` | `courses` 元素含 `course_id`、`course_code`、`course_title`、`path`、`items`、`total`、`weighted_total`、`weights_source`、`weights`、`hidden_stale`、`total_mismatch`、`total_check`；`items` 元素含 `course_id`、`course_code`、`course_title`、`title`、`status`（同 `status` 命令的机器值）、`grade`、`points_possible`、`weight`、`category`、`due_text`、`last_activity`、`published`（布尔）、`feedback`、`weight_category`、`weight_percent`、`stale`；`total` / `weighted_total` 为 `{"title","grade","points_possible","weight"}` 或 `null`；`path` 仅在 `--write` 实际落盘时为绝对路径，否则为空字符串 |
+
+### grades 的权重、旧学期行与 Total 核对字段
+
+`weights_source` 为本次实际使用的权重来源：配置里为该课程配了 `weights` 时是 `config:<课程代码>`，否则为空字符串。`weights` 为 `null` 或 `{"source","status","detail","categories","total_weight","estimate"}`：
+
+- `categories` 为 `[{"name","weight"}]`，`total_weight` 为类别权重合计；`detail` 为合计不为 100% 等提示文案，未配置时为空字符串。
+- `estimate` 仅在实例化加权估算时非 `null`，含 `available`（布尔）、`graded_weight`、`earned_weight`、`current_score`、`unmatched_weight`、`ungraded_weight`、`unmapped_items`（数组）、`note`；`note` 固定说明这是「按配置权重估算，非官方 Total」。
+
+`items` 里的 `weight_category` / `weight_percent` 是配置权重归因结果（未归因为 `""` / `null`），不改动页面原始的 `weight` / `category` / `feedback` 语义。`stale` 标记该行是旧学期遗留的 upcoming 行：默认隐藏（此时不出现在 `items` 里，`hidden_stale` 为该课程被隐藏的行数，加 `--include-stale` 时保留并标 `stale: true`，`hidden_stale` 为 0）。判定规则是状态为 `upcoming`、未公布且无分数、截止日期可解析并早于课程标题里的本学期起点（`2026-27 Term 1` → 当年 9 月 1 日，Term 2 → 次年 1 月 1 日，Summer / Term 3 → 次年 5 月 1 日）；缺少学期标记或截止日期时不隐藏。
+
+`total_mismatch` 是该课程（顶层为全部课程的或）页面 `Total` / `Weighted Total` 与可见已评分项之和不一致的布尔标记；`total_check` 为 `null` 或 `{"summary","page","visible_graded_sum","difference","tolerance","mismatch"}`，其中 `page` 与 `visible_graded_sum` 均为 `{"grade","points_possible"}`。核对规则：优先用页面 `Total`，缺分数时退回 `Weighted Total`；只累加同时有真实分数与正满分的非 `stale` 条目；得分或满分任一差值超过 `tolerance`（0.5 分）才算不一致，一致或页面总评为 `-` 时不输出（`total_check` 为 `null`、`total_mismatch` 为 `false`）。这些字段只用于提示，`total` / `weighted_total` 永远保持页面原值，不做累计或修正。
+
 | `sis course` | `{"term":{"code","label"},"career":{"code","label"},"courses"}` | 每门课含 `code`、`title`、`units`、`grading_basis`、`description`、`textbook`、`sections`；每个教学班含 `section`、`component`、`class_number`、`status`、`campus`、`instruction_mode`、`capacity`、`enrolled`、`available_seats`、`waitlist_capacity`、`waitlist_total`、`consent`、`meetings`（`days_times` / `room` / `instructor` / `dates`） |
 | `sis cart` | `{"term","count","items"}` | `items` 元素含 `course_code`、`title`、`section`、`component`、`class_number`、`days_times`、`room`、`instructor`、`units`、`status` |
 | `sis add` / `sis remove` | `{"action","term","message","hint","count","items"}` | `action` 为 `add` 或 `remove`，`items` 结构同 `sis cart`；SIS 拒绝时命令以退出码 1 结束、stdout 为空，错误与中文建议走 stderr |

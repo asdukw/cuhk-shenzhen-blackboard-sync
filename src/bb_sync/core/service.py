@@ -11,11 +11,12 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path, PurePosixPath
 
 from bb_sync.blackboard import downloader, scraper, submitter
+from bb_sync.blackboard import grades as grades_scraper
 from bb_sync.blackboard import status as status_scraper
 from bb_sync.blackboard.login import ensure_login
 from bb_sync.blackboard.models import (
@@ -23,6 +24,7 @@ from bb_sync.blackboard.models import (
     DueItem,
     DueStats,
     FileItem,
+    GradesStats,
     SavedFile,
     StaleCourse,
     StatusStats,
@@ -31,6 +33,8 @@ from bb_sync.blackboard.models import (
 from bb_sync.browser import launcher
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import activity, due
+from bb_sync.core import grades as grades_writer
+from bb_sync.core import weights as weights_writer
 from bb_sync.core.config import Settings
 from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
 from bb_sync.core.output import (
@@ -132,6 +136,30 @@ class StatusOptions:
     headed: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
+
+
+@dataclass
+class GradesOptions:
+    """``bb-sync grades`` 的运行时选项。"""
+
+    console: Console
+    courses: list[str] | None = None
+    retired: list[str] = field(default_factory=list)
+    #: 临时包含已退役课程（不取消配置文件中的 retired 状态）
+    include_retired: bool = False
+    headed: bool = False
+    #: 跑完保留后台浏览器（默认跑完就关）
+    keep_open: bool = False
+    #: 把每门课的成绩写入对应课程目录下的 grades.md（默认只读不写盘）
+    write: bool = False
+    #: 课程资源根目录（仅在 --write 时需要）
+    root: Path | None = None
+    #: 课程代码 → 本地文件夹名的显式映射
+    course_dirs: dict[str, str] = field(default_factory=dict)
+    #: 配置文件里的 weights：课程代码 → 类别 → 百分比
+    weights: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: 临时显示旧学期遗留的 upcoming 行（默认隐藏）
+    include_stale: bool = False
 
 
 def plan_root(settings: Settings, config_path: Path, cli_root: str | None) -> Path:
@@ -807,12 +835,96 @@ def collect_status(options: StatusOptions) -> StatusStats:
     return stats
 
 
+def collect_grades(options: GradesOptions) -> GradesStats:
+    """只读收集 My Grades 成绩与总评；单门课失败不影响其他课程。
+
+    可选 ``write=True`` 时把每门课的结果写到 ``<root>/<课程目录>/grades.md``，
+    复用同步的课程目录命名与配置映射；写入失败只警告，不丢掉已经读取到的成绩。
+    """
+    console = options.console
+    stats = GradesStats()
+    root = options.root
+    if options.write:
+        if root is None:
+            raise ConfigError(
+                "--write 需要课程资源根目录",
+                "请先运行 bb-sync config set root <目录>，或在配置文件中设置 root",
+            )
+        ensure_root_directory(root)
+
+    with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
+        ensure_login(page, console, headed=options.headed)
+
+        include = options.courses if options.courses else "all"
+        courses = scraper.scrape_courses(page, include, console)
+        if not courses:
+            raise NotFoundError(
+                "未发现课程",
+                "确认课程代码拼写；也可用 bb-sync course list 先看看账号下有哪些课",
+            )
+        courses = _apply_retired_filter(
+            courses,
+            options.retired,
+            include_retired=options.include_retired,
+            console=console,
+        )
+
+        for course in courses:
+            label = course.code or course.title
+            console.step(f"[grades] {label} 读取 My Grades")
+            try:
+                course_grades = grades_scraper.scrape_course_grades(
+                    page,
+                    course,
+                    console,
+                    include_stale=options.include_stale,
+                )
+            except AuthError:
+                raise
+            except Exception as exc:
+                if is_target_closed(exc):
+                    raise
+                stats.failed += 1
+                console.warn(f"{label} 读取成绩失败: {exc}")
+                continue
+
+            weights_info = weights_writer.weights_for_course(options.weights, course)
+            if weights_info is not None:
+                if weights_info.detail:
+                    console.warn(f"{label} {weights_info.detail}")
+                course_grades = weights_writer.apply_weights(course_grades, weights_info)
+
+            if options.write and root is not None:
+                course.slug = folder_name(course, options.course_dirs)
+                target = root / course.slug / "grades.md"
+                try:
+                    grades_writer.write_grades_markdown(target, course_grades)
+                except OSError as exc:
+                    console.warn(f"{label} 写入 grades.md 失败: {exc}")
+                else:
+                    course_grades = replace(course_grades, path=str(target))
+                    console.log(f"[grades] {label} 已写入 {target}")
+
+            stats.courses.append(course_grades)
+
+        if stats.failed == len(courses):
+            raise NetworkError(
+                "所有课程的 My Grades 都读取失败",
+                "检查网络与登录状态；也可先运行 bb-sync run --headed 刷新登录态",
+            )
+
+    console.log(f"[grades] 读取到 {stats.total} 个成绩项")
+    return stats
+
+
 __all__ = [
     "CourseListOptions",
     "SyncOptions",
     "DueOptions",
     "SubmitOptions",
+    "GradesOptions",
     "StatusOptions",
+    "collect_grades",
     "collect_status",
     "ensure_root_directory",
     "folder_name",
