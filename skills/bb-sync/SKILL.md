@@ -74,7 +74,11 @@ bb-sync run --course CSC5010 --dry-run
 bb-sync run --course CSC5010
 ```
 
-`run` 会增量下载课件/作业/指导，并更新 `announcements.md` 与 `due.md`；同名附件远端更新时会替换未修改的本地文件，本地改过或无版本记录且内容不同的文件会保留原文件并将远端版本另存。不要删除用户已有的课程文件；`due.md` 的生成区由 `<!-- bb-sync:begin -->` / `<!-- bb-sync:end -->` 包住，手动区要保留。
+`run` 增量下载课件、作业和指导材料，按配置保存 `announcements.md`，扫描完整后才更新 `due.md`。同名附件远端改版时，未修改的本地文件可正常更新。若本地也已修改，或没有历史记录且内容不同，将远端版本另存。保留已有课程文件和 `<!-- bb-sync:begin -->` 到 `<!-- bb-sync:end -->` 生成区外的手写笔记。
+
+- 另查 `run.failed` 和实际文件路径。出现待核对副本时保留原件，告知用户检查两个版本。
+- 课程目录冲突时不要删除或接管旧资料。即使只有 `.DS_Store` 也可能触发冲突，可为该课选择新的独立目录，避免跨课共用和嵌套。
+- `stale_courses` 仅供参考。退役前请用户确认课程 ID 和纸质版等各项交付要求。相对日期和另起一句的待定说明可能遗漏，不自动退役。
 
 ### 看截止日期和待办
 
@@ -82,7 +86,11 @@ bb-sync run --course CSC5010
 bb-sync --json due --course CSC5010
 ```
 
-读取 `.items[]` 的 `title`、`due_date`、`kind` 和 `aliases`。`kind` 可能是 `task`、`quiz`、`exam` 或 `assignment`；作业截止也可能来自公告，别只看 To Do。
+1. 对 `due` 和 `run`，先看退出码，再查 `due_complete`、`due_file_status` 和 `due_coverage`。即使退出码为 0，`due_complete=false` 也只代表本轮有预览，原清单未更新。主动告知原因、受影响课程和已读到的任务，不能据此清除旧提醒或断言没有待办。
+2. `skipped_scope` 表示范围缩小。可恢复原范围，退役课程用 `--include-retired` 临时包含。单课清单可另用 `--root` 保存到私人目录。`skipped_incomplete` 时检查 `todo_error`、`announcement_error`、`content_errors`、`grades_error` 和 `detail_errors`。报告局部重试、目录与公告复查次数，以及评分列替代数 `columns_used` 和详情实读数 `detail_pages`。
+3. 若有未归属的评分列 `unmatched_columns`、同名评分项、归属不明的公告 `ambiguous_announcements` 或旧任务缺失，请用户核对原页面。不要补猜对应作业、把公告复制到多门课或擅自勾选旧任务。遇到遮挡或不明确的折叠按钮，不代替用户确认弹窗。扫描只读原生作业截止栏，不进入 VeriGuide，不新建尝试或提交文件。
+4. 读取 `due.items[]` 或 `run.due_items[]` 的 `title`、`kind`、`aliases`、`sources` 和 `source_url`。`kind` 包括 `task`、`assignment`、`quiz` 和 `exam`。优先报告 `date_conflict` 各方的 `deadline_evidence`，并结合 `column_notes` 解释详情回读和时刻差异。冲突未核实时不更新日历。即使扫描完整，也要列出 `needs_review` 项的 `review_reasons`、交付步骤及要求。说明考试变更 `event_changes` 的原日期、新日期或取消状态。
+5. 无冲突时显示 `due_date` 和 `due_time`。缺少时刻时不要假定 23:59，只给出 `due_window` 时保留整个区间。日期已过、勾选或已有入口均不能判定已交或未交。如需核实，请查看提交回执。
 
 ### 查询是否提交成功
 
@@ -112,7 +120,7 @@ bb-sync grades --course CSC5010 --write
 - `items[]`：`title`、`grade`、`points_possible`、`weight`、`category`、`due_text`、`last_activity`、`status`、`published`、`feedback`，以及 `weight_category` / `weight_percent`（配置权重归因结果）和 `stale`（旧学期遗留行标记）。
 - `published`：该项是否已公布；未公布或无分数的 `grade` 保持空串，终端与 Markdown 显示「未公布」或 `-` 占位。
 - `total` / `weighted_total`：`title`、`grade`、`points_possible`、`weight`，永远是页面原值。
-- `path`：仅当显式 `--write` 且成功落盘时为 `grades.md` 绝对路径，默认写 `""`。
+- 显式 `--write` 时检查退出码、`failed` 和目标课程列表，再逐课确认 `path` 非空且对应文件存在。磁盘满时退出码和 `failed` 都可能为 0。路径缺失时报告写入失败，保留旧记录。未指定 `--write` 时 `path` 为空。
 - `weights_source` / `weights`：本次使用的权重来源（有配置时为 `config:<课程代码>`）与权重表、估算结果；`estimate.note` 明确写了这是估算、不是官方 Total。
 - `hidden_stale`：默认隐藏的旧学期遗留 upcoming 行数；`--include-stale` 时为 0，这些行以 `stale: true` 出现。
 - `total_mismatch` / `total_check`：页面 Total 与可见已评分项之和不一致时为 `true` / 非 `null`，只作提示，不改动 `total` 的值。

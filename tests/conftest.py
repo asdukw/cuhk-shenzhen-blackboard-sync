@@ -11,12 +11,18 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner, Result
+
+if TYPE_CHECKING:
+    from bb_sync.blackboard.models import ContentEntry, Course, DueItem
 
 
 @dataclass
@@ -182,3 +188,137 @@ def cli(monkeypatch: pytest.MonkeyPatch):
         )
 
     return invoke
+
+
+# 待办同步的模拟课程、作业与历史清单
+
+
+def file_snapshot(path: Path) -> tuple[bytes, int]:
+    """同时核对内容和修改时间，防止相同内容被静默重写。"""
+    return path.read_bytes(), path.stat().st_mtime_ns
+
+
+def raise_timeout(*args):
+    raise TimeoutError("模拟超时")
+
+
+def sample_task(course: Course, title: str) -> DueItem:
+    from bb_sync.blackboard.models import DueItem
+
+    return DueItem(course.bb_id, course.code, course.title, title, date(2030, 4, 1))
+
+
+def native_assignment(course: Course, n: int = 1, title: str = "Assignment 1") -> ContentEntry:
+    from bb_sync.blackboard.models import ContentEntry
+
+    return ContentEntry(
+        course.bb_id, f"_{n}0_1", title, "", "", href="/webapps/assignment/uploadAssignment"
+    )
+
+
+def paper_entry(course):
+    from bb_sync.blackboard.models import ContentEntry
+
+    return ContentEntry(
+        course_id=course.bb_id,
+        content_id="_765_1",
+        title=f"{course.code}期末论文提交入口",
+        body_text=(
+            "各门课分别提交一篇论文。\n纸质版提交时间为2026年12月10-11日课堂上。"
+            "请在提交纸质版前上传电子版。字数不低于2000字。"
+        ),
+        icon_alt="Veriguide Assignment",
+        source_url=f"https://bb.cuhk.edu.cn/webapps/blackboard/content/listContent.jsp?course_id={course.bb_id}&content_id=_15_1",
+        href="https://bb.cuhk.edu.cn/webapps/blackboard/content/contentWrapper.jsp",
+    )
+
+
+@pytest.fixture
+def courses(monkeypatch, config_file: Path, tmp_path: Path) -> list[Course]:
+    """默认两门课均无任务，测试按需覆盖对应来源。"""
+    from bb_sync.blackboard import columns as column_api
+    from bb_sync.blackboard.models import ContentScan, Course
+    from bb_sync.core import service
+    from bb_sync.core.errors import NetworkError
+
+    config_file.write_text("root: .\ninclude: all\n", encoding="utf-8")
+    monkeypatch.setattr("bb_sync.core.skill.default_skills_dir", lambda: tmp_path / "skills")
+    catalog = [Course("_1_1", "CSC5010"), Course("_2_1", "CEC5000")]
+    monkeypatch.setattr(service.launcher, "open_page", lambda *a, **kw: nullcontext(Mock()))
+    monkeypatch.setattr(service, "ensure_login", lambda *a, **kw: None)
+    monkeypatch.setattr(service.content, "scan_content_tree", lambda *a, **kw: ContentScan(pages=1))
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
+    monkeypatch.setattr(
+        column_api, "read_columns", Mock(side_effect=NetworkError("评分列接口不可用"))
+    )
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: [])
+    monkeypatch.setattr(service.scraper, "scrape_due_items", lambda *a: [])
+
+    def selected(page, include, console):
+        if include == "all":
+            return catalog
+        return [c for c in catalog if c.code in {code.upper() for code in include}]
+
+    monkeypatch.setattr(service.scraper, "scrape_courses", selected)
+    return catalog
+
+
+@pytest.fixture
+def previous(courses, tmp_path: Path) -> Path:
+    """已勾选且包含手写笔记的旧清单。"""
+    from bb_sync.core import due
+
+    path = tmp_path / "due.md"
+    due.write_due_markdown(path, courses, [sample_task(courses[1], "期末论文")])
+    text = path.read_text(encoding="utf-8").replace("- [ ]", "- [x]")
+    path.write_text(text + "\n## 手写笔记\n保留纸质版。\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def native_deadlines(courses, monkeypatch):
+    """仅第一门课有原生作业。日期来自 My Grades，具体时刻须从评分列或详情取得。"""
+    from datetime import datetime, timedelta, timezone
+
+    from bb_sync.blackboard import columns as column_api
+    from bb_sync.blackboard.columns import GradeColumn
+    from bb_sync.blackboard.models import ContentScan, DeadlineEvidence
+    from bb_sync.core import service
+
+    course = courses[0]
+    local = datetime(2026, 12, 27, 23, 59, tzinfo=timezone(timedelta(hours=8)))
+    column = GradeColumn("_50_1", "_10_1", local, "2026-12-27T15:59:00.000Z")
+    grade = DeadlineEvidence("grades", local.date(), "Due: Dec 27, 2026")
+    detail = DeadlineEvidence("detail", local.date(), "Dec 27, 2026 11:59 PM", "23:59")
+    monkeypatch.setattr(
+        service.content,
+        "scan_content_tree",
+        lambda p, c, **kw: ContentScan(
+            entries=[native_assignment(c)] if c == course else [], pages=1
+        ),
+    )
+    monkeypatch.setattr(
+        service.deadlines,
+        "read_grade_deadlines",
+        lambda p, c: [("Assignment 1", grade)] if c == course else [],
+    )
+    columns = Mock(return_value=[column])
+    details = Mock(return_value=detail)
+    monkeypatch.setattr(column_api, "read_columns", columns)
+    monkeypatch.setattr(service.deadlines, "read_detail_deadline", details)
+    return columns, details
+
+
+@pytest.fixture
+def fixed_scan_day(monkeypatch):
+    """公告发布、截止和清单更新均以同一天为参考。"""
+    from bb_sync.blackboard import announcements
+    from bb_sync.core import due, service
+
+    class ScanDay(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 25)
+
+    for module in (announcements, due, service):
+        monkeypatch.setattr(module, "date", ScanDay)

@@ -435,7 +435,7 @@ def test_course_list_uses_course_list_options_and_forwards_headed(
 def test_service_list_courses_accepts_course_list_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """service.list_courses 使用 CourseListOptions，正确透传 headed/keep_open 并计算 slug。"""
+    """按完整目录规划后只列出指定课程，同时透传 headed 和 keep_open。"""
     calls: dict[str, object] = {}
 
     class _PageCtx:
@@ -454,7 +454,10 @@ def test_service_list_courses_accepts_course_list_options(
 
     def _fake_scrape(_page: object, include: object, _console: object) -> list[Course]:
         calls["include"] = include
-        return [Course(bb_id="_1_1", title="CSC5010 Artificial Intelligence")]
+        return [
+            Course(bb_id="_2_1", title="CEC5000 Essay"),
+            Course(bb_id="_1_1", title="CSC5010 Artificial Intelligence"),
+        ]
 
     monkeypatch.setattr(service.launcher, "open_page", _fake_open_page)
     monkeypatch.setattr(service, "ensure_login", _fake_login)
@@ -473,10 +476,9 @@ def test_service_list_courses_accepts_course_list_options(
     assert calls == {
         "session": (True, True),
         "login_headed": True,
-        "include": ["CSC5010"],
+        "include": "all",
     }
-    assert len(courses) == 1
-    assert courses[0].slug == "My_AI"
+    assert [(c.bb_id, c.slug) for c in courses] == [("_1_1", "My_AI")]
 
 
 # ---------------------------------------------------------------- P2: announcements 模块拆分

@@ -11,18 +11,25 @@
 from __future__ import annotations
 
 import sys
+from collections import Counter
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path, PurePosixPath
 
-from bb_sync.blackboard import downloader, scraper, submitter
+from bb_sync.blackboard import columns, content, deadlines, downloader, scraper, submitter
 from bb_sync.blackboard import grades as grades_scraper
 from bb_sync.blackboard import status as status_scraper
 from bb_sync.blackboard.login import ensure_login
 from bb_sync.blackboard.models import (
+    ContentScan,
     Course,
+    DeadlineEvidence,
+    DueCoverage,
+    DueFileStatus,
     DueItem,
     DueStats,
+    EventChange,
     FileItem,
     GradesStats,
     SavedFile,
@@ -30,12 +37,17 @@ from bb_sync.blackboard.models import (
     StatusStats,
     SyncStats,
 )
+from bb_sync.blackboard.retry import PageReader, ReadCoverage, TransientReadError, read_coverage
 from bb_sync.browser import launcher
 from bb_sync.browser.errors import is_target_closed
-from bb_sync.core import activity, due
+from bb_sync.core import activity, course_dirs, due
 from bb_sync.core import grades as grades_writer
 from bb_sync.core import weights as weights_writer
+from bb_sync.core.column_plan import ColumnPlan, plan_columns
 from bb_sync.core.config import Settings
+from bb_sync.core.content_tasks import content_step_loss, missing_delivery, parse_content_tasks
+from bb_sync.core.course_dirs import folder_name
+from bb_sync.core.deadline_time import SOURCE_NAMES, resolve_deadline
 from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
 from bb_sync.core.output import (
     STYLE_ACCENT,
@@ -87,15 +99,38 @@ class DueScan:
     """一次全课程待办扫描的结果与失败统计。"""
 
     items: list[DueItem] = field(default_factory=list)
-    todo_failed: int = 0  # Due / To Do 模块抓取失败的课程数
-    announcement_failed: int = 0  # 公告抓取失败的课程数
-    both_failed: int = 0  # 两个来源都失败的课程数（该课程结果完全缺失）
-    incomplete_course_ids: set[str] = field(default_factory=set)  # 至少一个来源失败的课程 ID
+    coverage: list[DueCoverage] = field(default_factory=list)
+    excluded_grades: dict[str, tuple[tuple[str, DeadlineEvidence], ...]] = field(
+        default_factory=dict
+    )
+
+    @property
+    def todo_failed(self) -> int:
+        return sum(not row.todo_ok for row in self.coverage)
+
+    @property
+    def announcement_failed(self) -> int:
+        return sum(not row.announcement_ok for row in self.coverage)
+
+    @property
+    def content_failed(self) -> int:
+        return sum(bool(row.content_errors) for row in self.coverage)
 
     @property
     def incomplete(self) -> int:
-        """至少一个来源失败的课程数，用于提示 due.md 可能不完整。"""
-        return self.todo_failed + self.announcement_failed - self.both_failed
+        return sum(not row.complete for row in self.coverage)
+
+    @property
+    def all_failed(self) -> int:
+        return sum(
+            not row.todo_ok and not row.announcement_ok and bool(row.content_errors)
+            for row in self.coverage
+        )
+
+    @property
+    def both_failed(self) -> int:
+        """原有两个来源均失败的课程数，和加入 Content 后的 all_failed 分开。"""
+        return sum(not row.todo_ok and not row.announcement_ok for row in self.coverage)
 
 
 @dataclass
@@ -122,6 +157,8 @@ class CourseListOptions:
     headed: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
+    root: Path = Path(".")
+    retired: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -136,6 +173,8 @@ class StatusOptions:
     headed: bool = False
     #: 跑完保留后台浏览器（默认跑完就关）
     keep_open: bool = False
+    root: Path = Path(".")
+    course_dirs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -221,11 +260,35 @@ def ensure_root_directory(root: Path) -> bool:
     return first_run
 
 
-def folder_name(course: Course, explicit_dirs: dict[str, str]) -> str:
-    """课程本地文件夹名：显式映射优先，否则自动生成。"""
-    if course.code and course.code in explicit_dirs:
-        return explicit_dirs[course.code]
-    return scraper.make_slug(course)
+def _read_content(
+    page,
+    course: Course,
+    settings: Settings,
+    console: Console,
+    *,
+    collect_files: bool,
+    on_home: content.HomeReader | None = None,
+) -> ContentScan:
+    """每门课只遍历一次内容区。单课失败时保留其他来源，禁止据此清空待办。"""
+    label = course.code or course.title
+    console.step(f"[content] {label} 读取课程内容 …")
+    try:
+        result = content.scan_content_tree(
+            page,
+            course,
+            max_depth=settings.max_depth,
+            keywords=settings.keywords,
+            collect_files=collect_files,
+            on_home=on_home,
+        )
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
+        result = ContentScan(errors=[f"读取课程内容失败（{type(exc).__name__}）"])
+    if result.retries:
+        console.log(f"[content] {label} 菜单或目录重试 {result.retries} 次")
+    console.log(f"[content] {label} 已读取 {result.pages} 页，{len(result.entries)} 个内容条目")
+    return result
 
 
 def sync_course(
@@ -236,11 +299,12 @@ def sync_course(
     stats: SyncStats,
     downloads: downloader.DownloadSession,
     announcements: list[dict[str, str]] | None = None,
-) -> None:
-    """同步单门课程：公告 → 内容区 → 逐文件下载。"""
+    *,
+    on_home: content.HomeReader | None = None,
+) -> ContentScan:
+    """同步单门课程，待办直接复用本次读取的内容条目。"""
     console = options.console
     settings = options.settings
-    keywords = settings.keywords
 
     console.line(
         ("=== ", STYLE_MUTED),
@@ -252,35 +316,32 @@ def sync_course(
         (" ===", STYLE_MUTED),
     )
     if not options.dry_run:
-        course_dir.mkdir(parents=True, exist_ok=True)
+        course_dirs.claim(course_dir, course)
 
     if settings.announcements and announcements is not None:
         scraper.write_announcements(course, course_dir, announcements, options.dry_run, console)
 
-    all_items: list[FileItem] = []
-    visited: set[str] = set()
-    menu = scraper.collect_menu_links(page, course)
-    menu_ids = {cid for url, _ in menu if (cid := scraper.content_id(url))}
-    areas = ", ".join(n for _, n in menu) or "(无)"
-    console.line(("    内容区: ", STYLE_MUTED), (areas, STYLE_TEXT))
-    for area_url, area_name in menu:
-        all_items += scraper.find_files(
-            page,
-            area_url,
-            area_name,
-            1,
-            settings.max_depth,
-            keywords,
-            visited,
-            menu_ids=menu_ids,
-        )
+    result = _read_content(page, course, settings, console, collect_files=True, on_home=on_home)
+    _sync_files(course, course_dir, result.files, options, stats, downloads)
+    return result
+
+
+def _sync_files(
+    course: Course,
+    course_dir: Path,
+    files: list[FileItem],
+    options: SyncOptions,
+    stats: SyncStats,
+    downloads: downloader.DownloadSession,
+) -> None:
+    console = options.console
 
     # 去重（同一文件可能出现在多个位置）。按分类优先级排序后处理，
     # 让同一文件名同时出现在具体内容区（assignments/tutorials）与兜底 lectures 时，
     # 落盘位置不随左侧菜单顺序变化。
     priority = {"assignments": 0, "tutorials": 1, "lectures": 2}
     uniq: dict[str, FileItem] = {}
-    for item in sorted(all_items, key=lambda entry: priority.get(entry.category, 3)):
+    for item in sorted(files, key=lambda entry: priority.get(entry.category, 3)):
         uniq.setdefault(item.url, item)
     console.line(
         ("    发现 ", STYLE_MUTED),
@@ -295,6 +356,11 @@ def sync_course(
     for item in uniq.values():
         try:
             status, name = downloads.download_item(item, course_dir, options.dry_run, index)
+            if status == "downloaded":
+                target = downloads.saved_path
+                if target is None or not target.is_file():
+                    raise NetworkError(f"未找到下载后的附件：{name}")
+                _record_saved(stats, label, course_dir, item, target)
         except Exception as exc:  # 单个文件失败不中断整门课
             if is_target_closed(exc):
                 raise
@@ -302,8 +368,6 @@ def sync_course(
             console.warn(f"    [{item.category}] 下载失败: {exc}")
             continue
         stats.bump(status)
-        if status == "downloaded":
-            _record_saved(stats, label, course_dir, item, name)
         display_category = item.category
         if status == "exists":
             # 已有文件可能按自己的分类目录归档（如同名副本已在 assignments/）；
@@ -315,21 +379,15 @@ def sync_course(
 
 
 def _record_saved(
-    stats: SyncStats, course_label: str, course_dir: Path, item: FileItem, name: str
+    stats: SyncStats, course_label: str, course_dir: Path, item: FileItem, target: Path
 ) -> None:
-    """把本次新落盘的文件记入明细，供末尾汇总与 ``--json`` 使用。
-
-    落盘位置直接复用 :func:`bb_sync.blackboard.downloader.category_dir`，
-    与真实写入保持同一套目录规则（作业会落到 ``assignments/hwN/``；编号以实际
-    下载文件名 ``name`` 为准，避免页面显示名不含 hwN 时明细与落盘不一致）。
-    """
-    target = downloader.category_dir(course_dir, item, name=name) / name
+    """分类取本轮来源，路径取下载器实际写入的文件，包括历史路径和冲突副本。"""
     stats.files.append(
         SavedFile(
             course=course_label,
             category=item.category,
-            name=downloader.relative_path(target, course_dir),
-            path=str(target),
+            name=downloader.relative_path(target.resolve(), course_dir.resolve()),
+            path=str(target.resolve()),
         )
     )
 
@@ -377,17 +435,377 @@ def _print_plan(console: Console, courses: list[Course], root: Path, dry_run: bo
 
 
 def _load_announcements(
-    page, courses: list[Course], console: Console
+    page,
+    courses: list[Course],
+    console: Console,
+    ambiguous: dict[str, list[str]] | None = None,
+    *,
+    recheck: bool = False,
+    retired: Collection[str] = (),
 ) -> dict[str, list[dict[str, str]]] | None:
     """一次抓取全部公告并按课程分发；返回 None 表示抓取失败（所有课程公告缺失）。"""
     try:
-        entries = scraper.scrape_announcement_entries(page)
+        if recheck:
+            # 此处已经是因旧公告缺失而进行的额外复查，不在复查内再次重试。
+            entries = scraper.scrape_announcement_entries(page)
+        else:
+            reader = PageReader(page)
+            entries = reader.read(scraper.scrape_announcement_entries)
+            if reader.retries:
+                console.log("[due] 公告页重试成功")
+        return scraper.group_announcement_entries(
+            entries, courses, ambiguous=ambiguous, retired=retired
+        )
     except Exception as exc:  # 公告失败不阻塞主流程
         if is_target_closed(exc):
             raise
         console.warn(f"公告抓取失败（全部课程）: {exc}")
         return None
-    return scraper.group_announcement_entries(entries, courses)
+
+
+@dataclass
+class _NoticeCheck:
+    """复用每门课的公告解析结果。仅未完成任务缺失时追加复查。"""
+
+    items: list[DueItem] = field(default_factory=list)
+    error: str = ""
+    rechecks: int = 0
+    changes: list[EventChange] = field(default_factory=list)
+
+
+def _check_announcements(
+    page,
+    courses: list[Course],
+    console: Console,
+    groups: dict[str, list[dict[str, str]]] | None,
+    ambiguous: dict[str, list[str]],
+    path: Path,
+    pending: dict[str, due.PendingTodos],
+    *,
+    catalog: list[Course],
+    retired: Collection[str],
+) -> dict[str, _NoticeCheck]:
+    """全局页只补读一次。只替换复核通过的整门课，禁止拼接两个版本的公告。"""
+    if not groups:
+        return {}
+    expected = due.pending_announcements(path)
+    checks: dict[str, _NoticeCheck] = {}
+    missing: set[str] = set()
+    for course in courses:
+        cid = course.bb_id
+        if cid in ambiguous or cid not in groups:
+            continue
+        check = checks[cid] = _NoticeCheck()
+        try:
+            check.items = scraper.parse_announcement_due_items(
+                groups[cid], course, changes=check.changes
+            )
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
+            check.changes.clear()
+            check.error = f"公告解析失败（{type(exc).__name__}）"
+            continue
+        # 混合任务可迁移，须等其他来源到齐才能下结论。此前不能让缺项公告覆盖旧文件。
+        if cid in pending and pending[cid].recheck_source("announcement", check.items):
+            missing.add(cid)
+        if cid not in expected:
+            continue
+        if lost := due.missing_announcements(cid, expected[cid], check.items, check.changes):
+            check.error = "未勾选的公告任务缺失或截止时刻不完整，请核对：" + "、".join(
+                title for _, title in lost
+            )
+            missing.add(cid)
+    if not missing:
+        return checks
+
+    console.log(f"[due] {len(missing)} 门课缺少上次的公告任务，复查全局公告页")
+    uncertain: dict[str, list[str]] = {}
+    fresh = _load_announcements(page, catalog, console, uncertain, recheck=True, retired=retired)
+    for course in courses:
+        cid = course.bb_id
+        if cid not in checks:
+            continue
+        check = checks[cid]
+        # 存在歧义时，能明确归属的公告列表可能为空，不能走下方的空快照回退。
+        if cid in uncertain:
+            check.rechecks = 1
+            ambiguous[cid] = uncertain[cid]
+            continue
+        if cid not in missing:
+            # 复查拿到的是全局页。另一门课若有新增或更改，也须整课验证，不能只看触发者。
+            # 未返回该课任何公告时，沿用该课已验证的首读，不能用空快照撤下它。
+            if check.error or not fresh or cid not in fresh:
+                continue
+            if not fresh[cid] and groups[cid]:
+                continue
+            if fresh[cid] == groups[cid]:
+                continue
+        check.rechecks = 1
+        if not fresh or cid not in fresh:
+            check.error = check.error or "复查时未取得本课程公告，请核对"
+            continue
+        try:
+            revised_changes: list[EventChange] = []
+            revised = scraper.parse_announcement_due_items(
+                fresh[cid], course, changes=revised_changes
+            )
+        except Exception as exc:
+            if is_target_closed(exc):
+                raise
+            check.error = f"复查公告解析失败（{type(exc).__name__}）"
+            continue
+        reduced = Counter(scraper.announcement_keys(groups[cid])) - Counter(
+            scraper.announcement_keys(fresh[cid])
+        )
+        if reduced or due.missing_announcements(
+            cid, due.observed_notices(check.items), revised, revised_changes
+        ):
+            check.error = "复查时部分公告、正文或截止时刻消失，请核对"
+        elif due.missing_announcements(cid, expected.get(cid, []), revised, revised_changes):
+            check.error = check.error or "复查的公告仍不能核实旧清单，请核对"
+        else:
+            groups[cid] = fresh[cid]
+            check.items = revised
+            check.changes = revised_changes
+            check.error = ""
+    return checks
+
+
+def _native_tasks(items: list[DueItem], course: Course) -> list[DueItem]:
+    return [
+        t
+        for t in items
+        if t.provider == "blackboard" and t.content_id and t.course_id == course.bb_id
+    ]
+
+
+def _content_tasks(result: ContentScan, course: Course) -> list[DueItem]:
+    try:
+        return parse_content_tasks(result.entries, course)
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
+        result.errors.append(f"作业要求解析失败（{type(exc).__name__}）")
+        return []
+
+
+def _content_reduced(first: DueItem, revised: DueItem, *, losses: list[str] | None = None) -> bool:
+    """同一轮两次目录读取之间，入口仍在也可能只加载了部分提交要求。"""
+
+    def missing(reason: str) -> bool:
+        if losses is not None:
+            losses.append(f"{first.content_id} 缺少{reason}")
+        return True
+
+    before, after = first.content_snapshot, revised.content_snapshot
+    if before and not after:
+        return missing("正文记录")
+    if before and after and (loss := content_step_loss(before, after)):
+        return missing(loss)
+    if (
+        (first.due_window and not before and not revised.due_window)
+        or (first.content_due_text and not revised.content_due_text)
+        or missing_delivery(first.deliverables, revised)
+        or len(first.requirements) > len(revised.requirements)
+    ):
+        return missing("正文时间、交付步骤或要求")
+    if first.provider in {"blackboard", "veriguide"} and first.provider != revised.provider:
+        return missing("原提交入口")
+    if first.due_window and not first.window_year_inferred and revised.window_year_inferred:
+        return missing("交付年份")
+
+    def clauses(text: str) -> set[str]:
+        return {part.strip() for part in text.replace("，", ",").split(",") if part.strip()}
+
+    for old, new in (
+        (first.requirements, revised.requirements),
+        (first.deliverables, revised.deliverables),
+    ):
+        removed, added = set(old) - set(new), set(new) - set(old)
+        if any(b in a or clauses(b) < clauses(a) for a in removed for b in added):
+            return missing("部分正文要求")
+    return False
+
+
+def _verify_content(
+    course: Course,
+    result: ContentScan,
+    tasks: list[DueItem],
+    pending: dict[str, due.PendingContent],
+    rows: list[columns.GradeColumn] | None,
+    recheck: Callable[[Course], ContentScan] | None,
+    console: Console,
+) -> tuple[ContentScan, list[DueItem], int]:
+    """旧任务、正文或带日期的评分列缺失时，只复查一次本课程，不猜测提交页地址。"""
+
+    def reduced(items: list[DueItem]) -> set[str]:
+        return {
+            t.content_id
+            for t in items
+            if t.content_id in pending and pending[t.content_id].reduced(t)
+        }
+
+    expected = {r.content_id for r in rows or [] if r.content_id and r.due_at}
+    known = {t.content_id for t in tasks}
+    native = {t.content_id for t in _native_tasks(tasks, course)}
+    rechecks = 0
+    if (
+        not result.errors
+        and recheck
+        and (pending.keys() - known or expected - native or reduced(tasks))
+    ):
+        console.log(f"[content] {course.code} 旧待办、正文或评分列对应入口不完整，复查本课程目录")
+        rechecks = 1
+        fresh = recheck(course)
+        revised = _content_tasks(fresh, course)
+        by_id = {t.content_id: t for t in revised}
+        losses: list[str] = []
+        for task in tasks:
+            if task.content_id not in by_id:
+                losses.append(f"{task.content_id} 缺少入口")
+            else:
+                _content_reduced(task, by_id[task.content_id], losses=losses)
+        if fresh.errors or losses:
+            # 两次快照不可拼接，复查有缺损时保留首轮预览。
+            result.errors.extend(
+                fresh.errors or [f"复查时部分作业入口或正文缺失（{'、'.join(losses)}）"]
+            )
+            result.retries += fresh.retries
+        else:
+            fresh.retries += result.retries
+            result, tasks = fresh, revised
+    if missing := pending.keys() - {t.content_id for t in tasks}:
+        result.errors.append(
+            f"上次未勾选的 Content 任务缺失（{', '.join(sorted(missing))}），请核实是否已撤下"
+        )
+    if lost := reduced(tasks):
+        result.errors.append(
+            f"未勾选任务的 Content 正文缺少原有时间、交付步骤或要求（{', '.join(sorted(lost))}），"
+            "请核实原文是否变更，确认后可用 --root 在新目录生成清单"
+        )
+    return result, tasks, rechecks
+
+
+def _read_todos(
+    reader: PageReader,
+    course: Course,
+    console: Console,
+    expected: due.PendingTodos | None,
+    observe_menu: Callable[[], None] | None = None,
+) -> tuple[list[DueItem], str]:
+    """复用单页重试预算。复查后等合并其他来源再判断旧任务是否真的缺失。"""
+    preview: list[DueItem] = []
+
+    def read(page, retrying: bool) -> list[DueItem]:
+        nonlocal preview
+        if observe_menu is not None and not retrying:
+            items = scraper.scrape_due_items(page, course, console, observe_menu)
+        else:
+            items = scraper.scrape_due_items(page, course, console)
+        if expected and (lost := read_coverage().missing_todos(items)):
+            raise scraper.IncompleteDueError(
+                f"复查时部分 To Do 任务或截止时刻缺失（{'、'.join(lost)}）", preview
+            )
+        if (
+            not retrying
+            and expected
+            and (expected.missing(course.bb_id, items) or expected.recheck_source("todo", items))
+        ):
+            preview = items
+            console.log(f"[due] {course.code or course.title} 缺少上次的待办，复查本课程 To Do")
+            raise scraper.IncompleteDueError("未勾选的 To Do 任务缺失", items)
+        return items
+
+    try:
+        return reader.read_attempt(read), ""
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
+        console.warn(f"[due] {course.code or course.title} To Do 抓取失败: {exc}")
+        if isinstance(exc, scraper.IncompleteDueError):
+            return preview or exc.items, exc.message
+        return preview, f"读取失败（{type(exc).__name__}）"
+
+
+@dataclass
+class _HomeTodos:
+    """只在本轮同步内复用 To Do 结果，课程菜单与 To Do 的重试、报错各自独立。"""
+
+    console: Console
+    pending: dict[str, due.PendingTodos]
+    results: dict[str, tuple[list[DueItem], str, int]] = field(default_factory=dict)
+    coverage: dict[str, ReadCoverage] = field(default_factory=dict)
+
+    def read(
+        self, page, course: Course, observe_menu: Callable[[], None]
+    ) -> tuple[bool, content.HomeCheck | None]:
+        cid = course.bb_id
+        prior = self.results.get(cid)
+        if prior and prior[1]:
+            # 上次 To Do 已失败，不在菜单的重试中再给一次独立重试。
+            return True, None
+        coverage = self.coverage.setdefault(cid, ReadCoverage())
+        coverage.todo_snapshot = None
+        reader = PageReader(page, coverage=coverage, allow_retry=prior is None)
+        items, error = _read_todos(
+            reader, course, self.console, None if prior else self.pending.get(cid), observe_menu
+        )
+        if prior and error:
+            items = prior[0]
+        self.results[cid] = items, error, prior[2] if prior else reader.retries
+        if error:
+            # 只有 To Do 自己重新导航且未能确认页面时，菜单才需要从头打开。
+            return not reader.retries, None
+        if coverage.todo_snapshot is None:
+            return True, None
+
+        def confirm() -> bool:
+            previous, problem, retries = self.results[cid]
+            if problem:
+                return True
+            snapshot = coverage.todo_snapshot
+            # 原页局部复核，不重新导航，沿用已见行、时刻和已尝试展开的分组。
+            current, problem = _read_todos(
+                PageReader(page, coverage=coverage, allow_retry=False),
+                course,
+                self.console,
+                None,
+                observe_menu,
+            )
+            self.results[cid] = previous if problem else current, problem, retries
+            # 即使变化后恢复原值，重新稳定也会产生新快照，菜单要重新确认。
+            return not problem and coverage.todo_snapshot is snapshot
+
+        return True, confirm
+
+
+def _read_grades(
+    reader: PageReader, course: Course, expected: due.PendingTodos | None, console: Console
+) -> tuple[list[tuple[str, DeadlineEvidence]], str]:
+    """旧清单的成绩日期缺失时，复用当前页面的一次重试。复查失败仍保留首读预览。"""
+    preview: list[tuple[str, DeadlineEvidence]] = []
+
+    def read(page, retrying: bool) -> list[tuple[str, DeadlineEvidence]]:
+        nonlocal preview
+        rows = deadlines.read_grade_deadlines(page, course)
+        excluded = rows.excluded if isinstance(rows, deadlines.GradeDeadlines) else ()
+        if (
+            not retrying
+            and expected
+            and expected.without_stale_grades(excluded).recheck_grades(course, rows)
+        ):
+            preview = rows
+            console.log(f"[due] {course.code} 缺少上次的成绩日期，复查 My Grades")
+            raise TransientReadError("My Grades 日期缺失")
+        return rows
+
+    try:
+        return reader.read_attempt(read), ""
+    except Exception as exc:
+        if is_target_closed(exc):
+            raise
+        return preview, f"My Grades 未读全（{type(exc).__name__}）"
 
 
 def _scan_due_items(
@@ -395,40 +813,210 @@ def _scan_due_items(
     courses: list[Course],
     console: Console,
     announcements: dict[str, list[dict[str, str]]] | None = None,
+    *,
+    content_scans: dict[str, ContentScan],
+    pending: dict[str, dict[str, due.PendingContent]] | None = None,
+    home: _HomeTodos | None = None,
+    recheck: Callable[[Course], ContentScan] | None = None,
+    ambiguous: dict[str, list[str]] | None = None,
+    checks: dict[str, _NoticeCheck] | None = None,
 ) -> DueScan:
-    """逐课程抓取 To Do；公告复用已按课程分发的全局抓取结果，并统计失败情况。"""
+    """逐课程抓取 To Do，与已取得的公告和内容合并。缺少来源时不假定该来源为空。"""
     scan = DueScan()
     for course in courses:
         label = course.code or course.title
-        todo_items: list[DueItem] = []
+        reader = PageReader(page)
         announcement_items: list[DueItem] = []
-        todo_ok = False
         announcement_ok = False
-        try:
-            todo_items = scraper.scrape_due_items(page, course, console)
-            todo_ok = True
-        except Exception as exc:  # 单门课失败不阻断其它课程
-            if is_target_closed(exc):
-                raise
-            scan.todo_failed += 1
-            console.warn(f"[due] {label} To Do 抓取失败: {exc}")
-        if announcements is not None:
+        uncertain = tuple((ambiguous or {}).get(course.bb_id, ()))
+        if uncertain:
+            console.warn(
+                f"[due] {label} 有 {len(uncertain)} 条公告归属不明确，请核对：{'、'.join(uncertain)}"
+            )
+        expected = home.pending.get(course.bb_id) if home else None
+        if home and course.bb_id in home.results:
+            todo_items, todo_error, reader.retries = home.results[course.bb_id]
+        else:
+            # 菜单导航失败或没有共同主页时，仍单独尝试读取 To Do。
+            todo_items, todo_error = _read_todos(reader, course, console, expected)
+        check = (checks or {}).get(course.bb_id)
+        if check is not None:
+            announcement_items = check.items
+            announcement_ok = not check.error and not uncertain
+            if check.error:
+                console.warn(f"[due] {label} {check.error}")
+        elif announcements is not None:
             try:
-                entries = announcements.get(course.bb_id, [])
+                if course.bb_id not in announcements:
+                    raise ValueError("缺少本课程的公告分组")
+                entries = announcements[course.bb_id]
                 announcement_items = scraper.parse_announcement_due_items(entries, course)
-                announcement_ok = True
+                announcement_ok = not uncertain
             except Exception as exc:  # 公告解析失败不影响已读到的 To Do
                 if is_target_closed(exc):
                     raise
                 console.warn(f"[due] {label} 公告解析失败: {exc}")
-        if not announcement_ok:
-            scan.announcement_failed += 1
-        if not todo_ok and not announcement_ok:
-            scan.both_failed += 1
-        if not todo_ok or not announcement_ok:
-            scan.incomplete_course_ids.add(course.bb_id)
-        # 公告里的作业 deadline 常与 To Do 模块重复：同一个事件只保留 To Do 那份。
-        scan.items.extend(due.merge_due_items(todo_items, announcement_items))
+        result = content_scans.get(course.bb_id)
+        if result is None:
+            result = ContentScan(errors=["未取得课程内容扫描结果"])
+        tasks = _content_tasks(result, course)
+        console.log(f"[due] {label} 核对 My Grades 和原生作业详情 …")
+        grade_rows, grades_error = _read_grades(reader, course, expected, console)
+        if grades_error:
+            console.warn(f"[due] {label} {grades_error}")
+        elif isinstance(grade_rows, deadlines.GradeDeadlines) and grade_rows.excluded:
+            scan.excluded_grades[course.bb_id] = grade_rows.excluded
+            if expected:
+                expected = expected.without_stale_grades(grade_rows.excluded)
+
+        plan = ColumnPlan()
+        rows = None
+        outstanding = (pending or {}).get(course.bb_id, {})
+        # 首次快照可能丢了整组原生作业，仍按旧清单或 My Grades 的线索查询一次。
+        missing_old = outstanding.keys() - {t.content_id for t in tasks}
+        if (
+            not (grades_error or result.errors)
+            and not todo_error
+            and announcement_ok
+            and (_native_tasks(tasks, course) or missing_old or grade_rows)
+        ):
+            try:
+                rows = columns.read_columns(page, course)
+            except Exception as exc:
+                if is_target_closed(exc):
+                    raise
+                reason = f"评分列不可用（{type(exc).__name__}），逐项读详情"
+                plan = ColumnPlan(status="unavailable", notes=[reason])
+        result, tasks, rechecks = _verify_content(
+            course, result, tasks, outstanding, rows, recheck, console
+        )
+        for reason in result.errors:
+            console.warn(f"[content] {label} {reason}")
+        original = due.merge_due_items(todo_items, announcement_items, tasks)
+        # 先按标题找候选，供评分列决定哪些入口需要读详情。归属待 ID 证据核实。
+        items = due.merge_grade_deadlines(course, original, grade_rows)
+        items = [resolve_deadline(item) for item in items]
+        if rows is not None:
+            plan = plan_columns(_native_tasks(items, course), rows, len(grade_rows))
+            if result.errors:
+                plan.ready.clear()
+            # 旧清单的冲突须读原生详情复核，不能单靠评分列消除提示。
+            for content_id, old in outstanding.items():
+                if old.conflict and plan.ready.pop(content_id, None):
+                    plan.notes.append(f"{content_id} 上次截止时间有冲突，重新核对详情")
+        for note in plan.notes:
+            console.log(f"[due] {label} {note}")
+        detail_pages = detail_dates = 0
+        detail_errors: list[str] = []
+        details: dict[int, DeadlineEvidence] = {}
+        unverified: set[str] = set()
+        for index, item in enumerate(items):
+            cid = item.content_id
+            if (
+                item.provider != "blackboard"
+                or item.course_id != course.bb_id
+                or not cid
+                or cid in plan.ready
+            ):
+                continue
+            try:
+                detail = reader.read(deadlines.read_detail_deadline, course, cid)
+                detail_pages += 1
+                if detail:
+                    details[index] = detail
+                    detail_dates += int(detail.day is not None)
+                # 入口原名也可能正是手工评分项的名字。两种按 ID 查证的途径
+                # 都没有得到日期时，不能把成绩页的同名日期借给这个入口。
+                if (
+                    "grades" in item.sources
+                    and cid not in plan.matched
+                    and not (detail and detail.day)
+                ):
+                    unverified.add(cid)
+            except Exception as exc:
+                if is_target_closed(exc):
+                    raise
+                reason = f"{item.title}（{cid}）详情读取失败（{type(exc).__name__}）"
+                detail_errors.append(reason)
+                console.warn(f"[due] {label} {reason}")
+        if unverified:
+            items = due.merge_grade_deadlines(
+                course, original, grade_rows, unverified_native=unverified
+            )
+        # 合并成绩只会在原列表末尾追加独立项。逐项保留详情，重复 ID 也不能借用另一页的结果。
+        for index, item in enumerate(items):
+            detail = details.get(index)
+            stamp = (
+                plan.matched.get(item.content_id)
+                if item.provider == "blackboard" and item.course_id == course.bb_id
+                else None
+            )
+            scan.items.append(resolve_deadline(item, *(e for e in (detail, stamp) if e)))
+        if not todo_error and expected and (missing := expected.missing(course.bb_id, scan.items)):
+            todo_error = (
+                f"未勾选的 To Do 任务或日期缺失（{'、'.join(missing)}），"
+                "请核实是否已撤下，确认后可在旧清单勾选再同步"
+            )
+            console.warn(f"[due] {label} {todo_error}")
+        announcement_error = check.error if check else ""
+        if expected:
+            losses = expected.missing_mixed(course.bb_id, scan.items)
+            for task in scan.items:
+                if task.course_id != course.bb_id or task.content_id not in expected.content_dates:
+                    continue
+                origin, _ = expected.content_dates[task.content_id]
+                prior = outstanding.get(task.content_id)
+                if prior and not prior.reduced(task) and prior.reduced(task, merged=True):
+                    losses.setdefault(origin, []).append(task.title)
+            for source, titles in losses.items():
+                message = (
+                    f"多来源任务或截止依据缺失（{SOURCE_NAMES[source]}：{'、'.join(titles)}），"
+                    "保留旧清单，确认已撤下后可勾选旧项再同步"
+                )
+                console.warn(f"[due] {label} {message}")
+                if source == "announcement":
+                    announcement_ok = False
+                    announcement_error = announcement_error or message
+                elif source == "grades":
+                    grades_error = grades_error or message
+                else:
+                    todo_error = todo_error or message
+        console.log(
+            f"[due] {label} My Grades {len(grade_rows)} 条日期记录，评分列代替 {len(plan.ready)} 页，"
+            f"详情 {detail_pages} 页，读到 {detail_dates} 个截止日期，单页重试 {reader.retries} 次"
+        )
+        scan.coverage.append(
+            DueCoverage(
+                course.bb_id,
+                label,
+                not todo_error,
+                announcement_ok,
+                result.pages,
+                len(result.entries),
+                tuple(result.errors),
+                todo_error=todo_error,
+                grades_error=grades_error,
+                grade_dates=len(grade_rows),
+                detail_pages=detail_pages,
+                detail_dates=detail_dates,
+                detail_errors=tuple(detail_errors),
+                content_retries=result.retries,
+                page_retries=reader.retries,
+                columns_status=plan.status,
+                columns_used=len(plan.ready),
+                column_dates=plan.dates,
+                column_notes=tuple(plan.notes),
+                unmatched_columns=tuple(
+                    {"column_id": col.column_id, "content_id": col.content_id, "due_at": col.raw}
+                    for col in plan.unmatched
+                ),
+                ambiguous_announcements=uncertain,
+                content_rechecks=rechecks,
+                announcement_rechecks=check.rechecks if check else 0,
+                announcement_error=announcement_error,
+                event_changes=tuple(dict.fromkeys(check.changes)) if check else (),
+            )
+        )
     scan.items = due.sort_due_items(scan.items)
     return scan
 
@@ -455,6 +1043,169 @@ def _apply_retired_filter(
     return active
 
 
+def _course_scope(
+    page, options: SyncOptions | DueOptions | CourseListOptions | StatusOptions | GradesOptions
+) -> tuple[list[Course], list[Course], set[str]]:
+    """列表一次返回全部课程。先确定目录与退役别名，再仅对指定课程读取详情。"""
+    if isinstance(options, (SyncOptions, DueOptions)):
+        settings = options.settings
+        include = options.courses or settings.include
+    else:
+        settings = options
+        include = options.courses
+    catalog = scraper.scrape_courses(page, "all", options.console)
+    course_dirs.assign(catalog, options.root or Path("."), settings.course_dirs)
+    course_dirs.resolve_retired_aliases(catalog, settings.retired, options.console)
+    selected = catalog
+    missing: set[str] = set()
+    if isinstance(include, list) and include:
+        wanted = {code.upper() for code in include}
+        selected = [c for c in catalog if c.code and c.code.upper() in wanted]
+        missing = wanted - {c.code.upper() for c in selected}
+    return selected, catalog, missing
+
+
+def _due_courses(
+    page, options: SyncOptions | DueOptions
+) -> tuple[list[Course], list[Course], set[str]]:
+    """先核对 BB 是否返回所有指定课程，再过滤已退役的课程。"""
+    selected, catalog, missing = _course_scope(page, options)
+    if not selected:
+        raise NotFoundError(
+            "未发现课程，未写入 due.md",
+            "请核对登录状态与选课范围，或用 bb-sync course list 查看课程",
+        )
+    courses = _apply_retired_filter(
+        selected,
+        options.settings.retired,
+        include_retired=options.include_retired,
+        console=options.console,
+    )
+    return courses, catalog, missing
+
+
+def _update_due_file(
+    options: SyncOptions | DueOptions,
+    courses: list[Course],
+    scan: DueScan,
+    *,
+    missing: set[str],
+    dry_run: bool = False,
+    blocked: int = 0,
+) -> DueFileStatus:
+    """两个命令共用相同的保护条件，明确区分预览、跳过和真正的空清单。"""
+    console = options.console
+    path = options.root / "due.md"
+    status = due.update_due_markdown(
+        path,
+        courses,
+        scan.items,
+        failed=scan.incomplete + len(missing) + blocked,
+        dry_run=dry_run,
+        excluded_grades=scan.excluded_grades,
+        event_changes={
+            row.course_id: row.event_changes for row in scan.coverage if row.event_changes
+        },
+    )
+    if not status.complete:
+        reasons = []
+        if missing:
+            reasons.append(f"未找到指定课程 {', '.join(sorted(missing))}")
+        if blocked:
+            reasons.append(f"{blocked} 门课目录冲突")
+        if scan.todo_failed:
+            reasons.append(f"{scan.todo_failed} 门课 To Do 抓取失败")
+        if scan.announcement_failed:
+            reasons.append(f"{scan.announcement_failed} 门课公告抓取失败")
+        if scan.content_failed:
+            reasons.append(f"{scan.content_failed} 门课 Content 扫描不完整")
+        if grades_failed := sum(bool(row.grades_error) for row in scan.coverage):
+            reasons.append(f"{grades_failed} 门课 My Grades 读取失败")
+        if detail_failed := sum(len(row.detail_errors) for row in scan.coverage):
+            reasons.append(f"{detail_failed} 个作业详情未读全")
+        if unmatched := sum(len(row.unmatched_columns) for row in scan.coverage):
+            reasons.append(f"{unmatched} 个带截止日期的评分列未匹配原生入口，请核对")
+        if status == DueFileStatus.SKIPPED_SCOPE:
+            if options.settings.retired and not options.include_retired:
+                reasons.append(
+                    "本次课程范围未覆盖原清单，请用 --include-retired 包含退役课程或用 --root 指定新目录"
+                )
+            else:
+                reasons.append("本次课程范围未覆盖原清单，请恢复完整范围或用 --root 指定新目录")
+        if not reasons:
+            reasons.append(
+                "写入前发现旧清单中有未勾选的 To Do、公告、Content 任务或正文缺失，请重新核对"
+            )
+        console.warn(
+            f"[due] 待办扫描不完整（{'，'.join(reasons)}），未写入 {path}。"
+            f"本次仅供预览，共读到 {len(scan.items)} 项，请核对 Blackboard。"
+        )
+    elif status == DueFileStatus.DRY_RUN:
+        console.log(f"[due] 待办 {len(scan.items)} 项（dry-run，未写入 due.md）")
+    else:
+        result = f"已写入 {path}" if status == DueFileStatus.WRITTEN else f"{path} 内容未变，未重写"
+        console.line(
+            ("[due] ", STYLE_ACCENT), (f"发现 {len(scan.items)} 项待办，{result}", STYLE_TEXT)
+        )
+        if note := due.conflict_note(scan.items):
+            console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
+    for row in scan.coverage:
+        for change in row.event_changes:
+            old = str(change.old_date or "原日期未注明")
+            new = "已取消" if change.cancelled else str(change.new_date or "新日期待确认")
+            console.warn(f"[due] {row.course} · {change.title} · {old} → {new}，请核对公告")
+    for item in scan.items:
+        if item.date_conflict:
+            console.warn(f"[due] {item.course_label} {item.title} · {item.review_reasons[0]}")
+    review = sum(item.needs_review for item in scan.items)
+    if review:
+        console.warn(f"[due] {review} 项待办需要核对，请查看原文和交付要求。")
+    return status
+
+
+def _update_activity(
+    options: SyncOptions,
+    courses: list[Course],
+    scan: DueScan,
+    downloads: Counter[str],
+    download_failed: set[str],
+    local_dates: dict[str, date | None],
+    announcements: dict[str, list[dict[str, str]]] | None,
+) -> list[StaleCourse]:
+    """复用核对后的每课结果，未读全的来源不能把旧记录更新为空。"""
+    by_course: dict[str, list[DueItem]] = {}
+    for item in scan.items:
+        by_course.setdefault(item.course_id, []).append(item)
+    signals = [
+        activity.CourseActivitySignal(
+            course=course,
+            downloaded=downloads[course.bb_id],
+            download_failed=course.bb_id in download_failed,
+            announcements=(
+                announcements.get(course.bb_id)
+                if announcements is not None and coverage.announcement_ok
+                else None
+            ),
+            due_items=by_course.get(course.bb_id, []),
+            due_complete=coverage.complete,
+            local_material_date=local_dates[course.bb_id],
+        )
+        for course, coverage in zip(courses, scan.coverage, strict=True)
+    ]
+    updated, stale = activity.evaluate_courses(
+        activity.load_activity_store(),
+        signals,
+        stale_days=options.settings.stale_days,
+        retired=options.settings.retired,
+    )
+    if not options.dry_run:
+        try:
+            activity.save_activity_store(updated)
+        except OSError as exc:
+            options.console.warn(f"保存课程活跃度状态失败: {exc}")
+    return stale
+
+
 def run_sync(options: SyncOptions) -> SyncStats:
     """执行一次完整同步。"""
     console = options.console
@@ -465,135 +1216,127 @@ def run_sync(options: SyncOptions) -> SyncStats:
         console.log(f"[info] 首次运行：课程文件将下载到 {options.root}")
         console.log("       （永久修改：bb-sync config set root <目录>；临时指定：--root）")
 
-    include = options.courses if options.courses else settings.include
-    explicit_dirs = settings.course_dirs
     stats = SyncStats()
 
-    # ---- 浏览器：独立 profile，登录态跨次运行保留；跑完默认自动关闭 ----
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
+        courses, catalog, missing = _due_courses(page, options)
 
-        courses = scraper.scrape_courses(page, include, console)
-        if not courses:
-            raise NotFoundError(
-                "未发现课程",
-                "确认已登录且账号下有课程；也可用 bb-sync course list 先看看",
-            )
-        courses = _apply_retired_filter(
-            courses,
-            settings.retired,
-            include_retired=options.include_retired,
-            console=console,
+        writable = course_dirs.writable(courses, options.root, console, catalog=catalog)
+        blocked = len(courses) - len(writable)
+        courses = writable
+        ambiguous: dict[str, list[str]] = {}
+        announcements = _load_announcements(
+            page, catalog, console, ambiguous, retired=settings.retired
         )
-
-        # 先算出每门课的落盘目录并整体打印，再逐门开始下载
-        for course in courses:
-            course.slug = folder_name(course, explicit_dirs)
-        announcements = _load_announcements(page, courses, console)
+        home = _HomeTodos(console, due.pending_todos(options.root / "due.md"))
+        checks = _check_announcements(
+            page,
+            courses,
+            console,
+            announcements,
+            ambiguous,
+            options.root / "due.md",
+            home.pending,
+            catalog=catalog,
+            retired=settings.retired,
+        )
         _print_plan(console, courses, options.root, options.dry_run)
 
-        downloads = downloader.DownloadSession(page, page.request, options.console)
-        course_downloads: dict[str, int] = {}
-        local_material_dates: dict[str, date | None] = {}
+        downloads = downloader.DownloadSession(page, page.request, console)
+        downloaded: Counter[str] = Counter()
+        download_failed: set[str] = set()
+        local_dates: dict[str, date | None] = {}
+        content_scans: dict[str, ContentScan] = {}
+        deferred: dict[str, list[dict[str, str]]] = {}
         for course in courses:
             stats.courses.append(course.code or course.title)
-            course_dir = options.root / course.slug
-            local_material_dates[course.bb_id] = activity.latest_course_material_date(course_dir)
-            course_announcements = (
-                None if announcements is None else announcements.get(course.bb_id, [])
+            local_dates[course.bb_id] = activity.latest_course_material_date(
+                options.root / course.slug
             )
-            before_downloaded = stats.downloaded
-            before_would = stats.would_download
-            sync_course(
+            course_announcements = (
+                None
+                if announcements is None
+                or course.bb_id in ambiguous
+                or (course.bb_id in checks and checks[course.bb_id].error)
+                else announcements.get(course.bb_id)
+            )
+            # 混合行可能已改由其他来源提供。等本课核对完成后再决定能否更新公告原文。
+            prior = home.pending.get(course.bb_id)
+            if (
+                settings.announcements
+                and course_announcements
+                and prior
+                and (
+                    any("announcement" in t.sources for t in prior.mixed.values())
+                    or any(source == "announcement" for source, _ in prior.content_dates.values())
+                )
+            ):
+                deferred[course.bb_id] = course_announcements
+                course_announcements = None
+            before = stats.downloaded + stats.would_download
+            failures = stats.failed
+            content_scans[course.bb_id] = sync_course(
                 page,
                 course,
-                course_dir,
+                options.root / course.slug,
                 options,
                 stats,
                 downloads,
                 course_announcements,
-            )
-            delta_downloaded = stats.downloaded - before_downloaded
-            delta_would = stats.would_download - before_would
-            course_downloads[course.bb_id] = delta_downloaded + (
-                delta_would if options.dry_run else 0
+                on_home=home.read,
             )
 
-        scan = _scan_due_items(page, courses, console, announcements)
-        due_items = scan.items
-        due_path = options.root / "due.md"
-        if options.dry_run:
-            if scan.both_failed == len(courses):
-                message = "待办抓取全部失败"
-            elif not due_items and not scan.incomplete:
-                message = "Congratulations! 没有待办"
-            else:
-                message = f"待办 {len(due_items)} 项"
-            console.line(
-                ("[due] ", STYLE_ACCENT),
-                (f"{message}（dry-run，未写入 due.md）", STYLE_MUTED),
-            )
-        elif scan.both_failed == len(courses):
-            console.warn("[due] 所有课程待办抓取失败，保留现有 due.md")
-        else:
-            changed = due.write_due_markdown(due_path, courses, due_items, failed=scan.incomplete)
-            tail = _due_write_tail(changed)
-            if due_items:
-                console.line(("[due] ", STYLE_ACCENT), (f"{len(due_items)} 项{tail}", STYLE_TEXT))
-            elif scan.incomplete:
-                console.line(
-                    ("[due] ", STYLE_ACCENT),
-                    (f"未读取到待办（部分课程失败）{tail}", STYLE_MUTED),
-                )
-            else:
-                console.line(
-                    ("[due] ", STYLE_ACCENT), (f"Congratulations! 没有待办{tail}", STYLE_SUCCESS)
-                )
-            if note := due.conflict_note(due_items):
-                console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
+            if stats.failed > failures:
+                download_failed.add(course.bb_id)
+            downloaded[course.bb_id] = stats.downloaded + stats.would_download - before
 
-        due_by_course: dict[str, list[DueItem]] = {}
-        for item in due_items:
-            due_by_course.setdefault(item.course_id, []).append(item)
-        signals = [
-            activity.CourseActivitySignal(
-                course=course,
-                downloaded=course_downloads.get(course.bb_id, 0),
-                announcements=(
-                    None if announcements is None else announcements.get(course.bb_id, [])
-                ),
-                due_items=due_by_course.get(course.bb_id, []),
-                due_complete=course.bb_id not in scan.incomplete_course_ids,
-                local_material_date=local_material_dates.get(course.bb_id),
-            )
-            for course in courses
-        ]
-        existing_store = activity.load_activity_store()
-        updated_store, stale_courses = activity.evaluate_courses(
-            existing_store,
-            signals,
-            stale_days=settings.stale_days,
-            retired=settings.retired,
+        def recheck(course: Course) -> ContentScan:
+            fresh = _read_content(page, course, settings, console, collect_files=True)
+            seen = {item.url for item in content_scans[course.bb_id].files}
+            if extra := [item for item in fresh.files if item.url not in seen]:
+                before = stats.downloaded + stats.would_download
+                failures = stats.failed
+                _sync_files(course, options.root / course.slug, extra, options, stats, downloads)
+                if stats.failed > failures:
+                    download_failed.add(course.bb_id)
+                downloaded[course.bb_id] += stats.downloaded + stats.would_download - before
+            return fresh
+
+        scan = _scan_due_items(
+            page,
+            courses,
+            console,
+            announcements,
+            content_scans=content_scans,
+            pending=due.pending_content_details(options.root / "due.md"),
+            home=home,
+            recheck=recheck,
+            ambiguous=ambiguous,
+            checks=checks,
         )
-        stats.stale_courses = stale_courses
-        if not options.dry_run:
-            try:
-                activity.save_activity_store(updated_store)
-            except OSError as exc:
-                console.warn(f"保存课程活跃度状态失败: {exc}")
+        stats.due_coverage = scan.coverage
+        stats.due_items = scan.items
+        for course, coverage in zip(courses, scan.coverage, strict=True):
+            if coverage.complete and (entries := deferred.get(course.bb_id)):
+                scraper.write_announcements(
+                    course, options.root / course.slug, entries, options.dry_run, console
+                )
 
-    # 浏览器由 open_page 收尾：默认已关闭（--keep-open 则留在后台）
+    stats.stale_courses = _update_activity(
+        options, courses, scan, downloaded, download_failed, local_dates, announcements
+    )
     _print_summary(console, stats, options.dry_run)
     _print_saved_files(console, stats.files)
-    if scan.both_failed < len(courses):
-        _print_due_details(console, due_items, scan.incomplete)
+    stats.due_file_status = _update_due_file(
+        options, courses, scan, missing=missing, dry_run=options.dry_run, blocked=blocked
+    )
+    if scan.items or (
+        stats.due_file_status.complete and not any(r.event_changes for r in scan.coverage)
+    ):
+        _print_due_details(console, scan.items)
     _print_stale_courses(console, stats.stale_courses, settings.stale_days)
     return stats
-
-
-def _due_write_tail(changed: bool) -> str:
-    """due.md 写入结果的后缀：没变化时说明未重写，免得以为命令没生效。"""
-    return " → due.md" if changed else "（due.md 内容未变，未重写）"
 
 
 def _print_summary(console: Console, stats: SyncStats, dry_run: bool) -> None:
@@ -657,12 +1400,19 @@ def _print_due_details(
     day = today or date.today()
     console.rule("待办明细")
     for item in items:
-        due_date = item.due_date.isoformat() if item.due_date else "日期未知"
-        date_style = STYLE_TEXT if item.due_date is not None else STYLE_MUTED
-        if item.due_date is not None and item.due_date < day:
+        due_date = due.display_date(item)
+        if item.year_unverified:
+            due_date += "（年份为推断）"
+        if item.due_time:
+            due_date += f" {item.due_time}"
+        if item.date_conflict:
+            due_date += "（时间冲突）"
+        end = item.due_date or (item.due_window[1] if item.due_window else None)
+        date_style = STYLE_TEXT if end else STYLE_MUTED
+        if end is not None and end < day:
             due_date = f"{due_date}（{due.relative_due(item, day)}）"
             date_style = STYLE_ERROR  # 逾期 / 已考过：唯一需要马上去看的
-        elif item.due_date == day:
+        elif end == day:
             date_style = STYLE_WARN
         label = due.kind_label(item.kind)
         badge = f"【{label}】" if label else ""
@@ -674,7 +1424,29 @@ def _print_due_details(
             (" | ", STYLE_MUTED),
             (badge, STYLE_BADGE),
             (due.display_title(item), STYLE_TEXT),
+            (" · VeriGuide" if item.provider == "veriguide" else "", STYLE_MUTED),
         )
+        if item.content_due_text and item.content_due_text not in item.deliverables:
+            console.log(f"      时间原文 · {item.content_due_text}")
+        if item.needs_review:
+            console.log(f"      待核对 · {'，'.join(item.review_reasons)}")
+        for record in item.deadline_evidence:
+            if (
+                item.date_conflict
+                or (record.source == "todo" and item.needs_review)
+                or record.source
+                in (
+                    "detail",
+                    "columns",
+                    "grades",
+                    "announcement",
+                )
+            ):
+                console.log(f"      {SOURCE_NAMES[record.source]} · {record.display_text}")
+        for requirement in (*item.deliverables, *item.requirements):
+            console.log(f"      · {requirement}")
+        if item.source_url:
+            console.log(f"      来源 · {item.source_url}")
 
 
 def _print_stale_courses(
@@ -691,76 +1463,73 @@ def list_courses(options: CourseListOptions) -> list[Course]:
     console = options.console
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
-        include = options.courses if options.courses else "all"
-        courses = scraper.scrape_courses(page, include, console)
-        for course in courses:
-            course.slug = folder_name(course, options.course_dirs)
+        courses, _, _ = _course_scope(page, options)
     return courses
 
 
 def run_due(options: DueOptions) -> DueStats:
-    """扫描课程主页的 To Do 模块，并生成全局 ``due.md``。"""
+    """扫描 To Do、公告及课程正文，生成全局 ``due.md``。"""
     console = options.console
     settings = options.settings
     first_run = ensure_root_directory(options.root)
     if first_run:
-        console.log(f"[info] 待办文件将写入 {options.root / 'due.md'}")
+        console.log(f"[info] 待办文件路径 {options.root / 'due.md'}")
 
-    include = options.courses if options.courses else settings.include
     stats = DueStats(path=str(options.root / "due.md"))
-
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
-
-        courses = scraper.scrape_courses(page, include, console)
-        if not courses:
-            raise NotFoundError(
-                "未发现课程",
-                "确认已登录且账号下有课程；也可用 bb-sync course list 先看看",
-            )
-        courses = _apply_retired_filter(
-            courses,
-            settings.retired,
-            include_retired=options.include_retired,
-            console=console,
-        )
-
+        courses, catalog, missing = _due_courses(page, options)
         stats.courses = [course.code or course.title for course in courses]
-        announcements = _load_announcements(page, courses, console)
-        scan = _scan_due_items(page, courses, console, announcements)
+        ambiguous: dict[str, list[str]] = {}
+        announcements = _load_announcements(
+            page, catalog, console, ambiguous, retired=settings.retired
+        )
+        home = _HomeTodos(console, due.pending_todos(options.root / "due.md"))
+        checks = _check_announcements(
+            page,
+            courses,
+            console,
+            announcements,
+            ambiguous,
+            options.root / "due.md",
+            home.pending,
+            catalog=catalog,
+            retired=settings.retired,
+        )
+        content_scans = {
+            course.bb_id: _read_content(
+                page, course, settings, console, collect_files=False, on_home=home.read
+            )
+            for course in courses
+        }
+        scan = _scan_due_items(
+            page,
+            courses,
+            console,
+            announcements,
+            content_scans=content_scans,
+            pending=due.pending_content_details(options.root / "due.md"),
+            home=home,
+            recheck=lambda c: _read_content(page, c, settings, console, collect_files=False),
+            ambiguous=ambiguous,
+            checks=checks,
+        )
+        stats.due_coverage = scan.coverage
         stats.failed = scan.todo_failed
         stats.announcement_failed = scan.announcement_failed
 
-        if scan.both_failed == len(courses):
+        if scan.all_failed == len(courses) and not scan.items:
             raise NetworkError(
-                "所有课程的待办与公告都抓取失败",
+                "所有课程的 To Do、公告和 Content 均抓取失败，未写入 due.md",
                 "检查网络连接与登录状态，或先用 bb-sync run --headed 刷新登录态",
             )
 
         stats.items = scan.items
-        changed = due.write_due_markdown(
-            options.root / "due.md",
-            courses,
-            scan.items,
-            failed=scan.incomplete,
-        )
 
     console.rule("待办汇总")
-    console.line(
-        ("发现 ", STYLE_TEXT),
-        (str(stats.total), f"{STYLE_HEADING} {STYLE_WARN if stats.total else STYLE_SUCCESS}"),
-        (" 项待办，", STYLE_TEXT),
-        (f"已写入 {stats.path}" if changed else f"{stats.path} 内容未变，未重写", STYLE_MUTED),
-    )
-    problems = []
-    if stats.failed:
-        problems.append(f"{stats.failed} 门课程 To Do 抓取失败")
-    if stats.announcement_failed:
-        problems.append(f"{stats.announcement_failed} 门课程公告抓取失败")
-    if note := due.conflict_note(stats.items):
-        console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
-    if problems:
-        console.warn("；".join(problems) + "，due.md 可能不完整")
+    stats.due_file_status = _update_due_file(options, courses, scan, missing=missing)
+    if scan.items:
+        _print_due_details(console, scan.items)
     return stats
 
 
@@ -797,8 +1566,7 @@ def collect_status(options: StatusOptions) -> StatusStats:
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
-        include = options.courses if options.courses else "all"
-        courses = scraper.scrape_courses(page, include, console)
+        courses, _, _ = _course_scope(page, options)
         if not courses:
             raise NotFoundError(
                 "未发现课程",
@@ -855,8 +1623,7 @@ def collect_grades(options: GradesOptions) -> GradesStats:
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
-        include = options.courses if options.courses else "all"
-        courses = scraper.scrape_courses(page, include, console)
+        courses, catalog, _ = _course_scope(page, options)
         if not courses:
             raise NotFoundError(
                 "未发现课程",
@@ -869,6 +1636,10 @@ def collect_grades(options: GradesOptions) -> GradesStats:
             console=console,
         )
 
+        if options.write and root is not None:
+            writable = course_dirs.writable(courses, root, console, catalog=catalog)
+            stats.failed = len(courses) - len(writable)
+            courses = writable
         for course in courses:
             label = course.code or course.title
             console.step(f"[grades] {label} 读取 My Grades")
@@ -895,10 +1666,14 @@ def collect_grades(options: GradesOptions) -> GradesStats:
                 course_grades = weights_writer.apply_weights(course_grades, weights_info)
 
             if options.write and root is not None:
-                course.slug = folder_name(course, options.course_dirs)
                 target = root / course.slug / "grades.md"
                 try:
-                    grades_writer.write_grades_markdown(target, course_grades)
+                    with course_dirs.writing(target.parent, course):
+                        grades_writer.write_grades_markdown(target, course_grades)
+                except ConfigError as exc:
+                    stats.failed += 1
+                    console.warn(f"{label} 写入 grades.md 失败: {exc}")
+                    continue
                 except OSError as exc:
                     console.warn(f"{label} 写入 grades.md 失败: {exc}")
                 else:
@@ -907,7 +1682,7 @@ def collect_grades(options: GradesOptions) -> GradesStats:
 
             stats.courses.append(course_grades)
 
-        if stats.failed == len(courses):
+        if not stats.courses:
             raise NetworkError(
                 "所有课程的 My Grades 都读取失败",
                 "检查网络与登录状态；也可先运行 bb-sync run --headed 刷新登录态",

@@ -17,7 +17,7 @@ from bb_sync.core.errors import ConfigError, UsageError
 
 HELP = """课程操作（列课、退役与恢复）。
 
-已退役课程保存在配置文件的 retired 列表中，默认在 run / due / status 时跳过
+已退役课程保存在配置文件的 retired 列表中，默认在 run / due / status / grades 时跳过
 （不会删除本地已下载文件），可随时用 --include-retired 临时包含或 unretire 恢复。
 
 示例：
@@ -25,7 +25,8 @@ HELP = """课程操作（列课、退役与恢复）。
   bb-sync course list --course CSC5010  只看指定课程（可重复）
   bb-sync course list --headed          有头模式（首次登录 / 观察页面）
   bb-sync --json course list            输出机器可读 JSON
-  bb-sync course retire CSC1001         将课程标记为已退役
+  bb-sync course retire _12345_1        仅退役该 Blackboard ID 对应的课程
+  bb-sync course retire CSC1001         退役所有同代码课程，含各学期
   bb-sync course retire CSC1001 MAT1001 批量退役多门课程
   bb-sync course unretire CSC1001       将课程移出退役列表
 """
@@ -113,11 +114,13 @@ def list_cmd(
 
     app_ctx: Context = ctx.obj
     console = app_ctx.console
-    settings, _config_path = app_ctx.load_settings()
+    settings, config_path = app_ctx.load_settings()
     options = service.CourseListOptions(
+        root=settings.resolve_root(config_path),
         console=console,
         courses=course or None,
         course_dirs=dict(settings.course_dirs),
+        retired=list(settings.retired),
         headed=headed,
         keep_open=keep_open,
     )
@@ -127,10 +130,11 @@ def list_cmd(
         {**c.as_dict(), "retired": activity.is_course_retired(c, retired_list)} for c in courses
     ]
     console.table(
-        ["课程代码", "标题", "本地文件夹", "状态"],
+        ["课程代码", "课程 ID", "标题", "本地文件夹", "状态"],
         [
             [
                 c.code or "-",
+                c.bb_id,
                 c.title,
                 c.slug,
                 "[retired]" if activity.is_course_retired(c, retired_list) else "",
@@ -147,7 +151,7 @@ def retire_cmd(
     courses: list[str] = typer.Argument(
         None,
         metavar="COURSE...",
-        help="要退役的一个或多个课程代码或标题，如 CSC1001 MAT1001",
+        help="要退役的课程 ID、目录、标题或代码。按代码操作会影响所有同码学期",
     ),
 ) -> None:
     """将一个或多个课程加入当前生效配置文件的 retired 列表（幂等去重）。"""
@@ -174,6 +178,10 @@ def retire_cmd(
     if added:
         config_store.apply_to_file(config_path, "retired", config_store.format_yaml_list(updated))
         console.success(f"已退役课程：{', '.join(added)}（已写入 {config_path}）")
+        if any(activity.is_course_code(item) for item in added):
+            console.hint(
+                "按代码退役会跳过所有同码课程。只退役一个学期请使用 course list 中的课程 ID。"
+            )
     if already_retired:
         console.log(f"[course] 以下课程已在退役列表中，跳过：{', '.join(already_retired)}")
 

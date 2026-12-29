@@ -27,6 +27,7 @@
 | `.browser-profile/<chrome\|edge>/` | 隔离的浏览器用户数据与登录态 |
 | `.browser-profile/leases/` | 多进程浏览器租约锁与会话元数据 |
 | `downloads/<sha256>.json` | 按课程目录与附件 URL 隔离的下载版本核验记录 |
+| `downloads/<sha256>.lock` | 按课程目录区分的写入锁，进程结束后自动释放，锁文件可以保留 |
 | `course_activity.json` | 各课程最近活跃日期与变更摘要（用于长期未更新退役提醒） |
 | `update-check.json` | 新版本检查结果缓存（24 小时 TTL，临时文件 + `os.replace` 原子写入） |
 | `browser.log` | 后台浏览器进程的标准输出与错误日志 |
@@ -45,7 +46,7 @@
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `BB_SYNC_HOME` | `~/.bb-sync` | 重定向运行时目录（配置、浏览器 profile、下载版本记录、更新缓存） |
-| `BB_SYNC_<KEY>` | 无 | 覆盖 `config.yaml` 中对应键（支持全部 8 个配置项） |
+| `BB_SYNC_<KEY>` | 无 | 覆盖 `config.yaml` 中对应键（支持下表全部配置项） |
 | `BB_SYNC_NO_UPDATE_CHECK` | 未设置 | 设为任意非空值时关闭命令成功后的自动更新检查 |
 | `BB_SYNC_NO_UPDATE_NOTIFIER` | 未设置 | `BB_SYNC_NO_UPDATE_CHECK` 的兼容别名，任意非空值关闭自动更新检查 |
 | `NO_UPDATE_NOTIFIER` | 未设置 | 通用禁用开关，任意非空值关闭自动更新检查 |
@@ -122,12 +123,13 @@ bb-sync config edit
 | --- | --- | --- | --- | --- |
 | `root` | `str`，默认 `"~/courses"` | `BB_SYNC_ROOT` | `run --root` / `due --root` | 课程资料与 `due.md` 的根目录 |
 | `include` | `"all" \| list[str]`，默认 `"all"` | `BB_SYNC_INCLUDE` | `run --course` / `due --course` / `course list --course` | 筛选要处理的课程代码 |
-| `retired` | `list[str]`，默认 `[]` | `BB_SYNC_RETIRED` | `run/due/status --include-retired` | 已退役课程列表，默认跳过（不删本地文件） |
+| `retired` | `list[str]`，默认 `[]` | `BB_SYNC_RETIRED` | `run` / `due` / `status` / `grades` 的 `--include-retired` | 已退役课程列表，默认跳过（不删本地文件） |
 | `stale_days` | `int`（`>= 0`），默认 `30` | `BB_SYNC_STALE_DAYS` | 无 | 连续无更新提醒退役的天数阈值（`0` 关闭） |
 | `course_dirs` | `dict[str, str]`，默认 `{}` | `BB_SYNC_COURSE_DIRS` | 无 | 课程代码到本地文件夹名的显式映射 |
 | `keywords` | `dict[str, list[str]]`，见下文 | `BB_SYNC_KEYWORDS` | 无 | 内容区文件归类关键词 |
-| `announcements` | `bool`，默认 `true` | `BB_SYNC_ANNOUNCEMENTS` | 无 | 是否抓取并写入 `announcements.md` |
+| `announcements` | `bool`，默认 `true` | `BB_SYNC_ANNOUNCEMENTS` | 无 | 是否由 `run` 写入 `announcements.md` |
 | `max_depth` | `int`（1-10），默认 `3` | `BB_SYNC_MAX_DEPTH` | 无 | 内容区子文件夹最大递归层数 |
+| `weights` | `dict[str, dict[str, float]]`，默认 `{}` | `BB_SYNC_WEIGHTS` | 无 | `grades` 使用的课程考核权重 |
 
 顶层存在未列出的键时，`Settings` 会忽略它们而不报错（`extra = "ignore"`）。
 
@@ -143,21 +145,25 @@ root: ~/courses
 
 ```yaml
 include: all
-
-include: [CSC5010, DDA5002]
+# 如只选两门课，将上一行替换为以下配置
+# include: [CSC5010, DDA5002]
 ```
 
-设为 `all` 时同步账号下全部课程；设为列表时按课程代码（从课程标题提取，如 `CSC5010`）过滤，不存在的代码会被跳过。配置单个字符串（如 `include: CSC5010`）时，校验器会自动归一为单元素列表 `["CSC5010"]`。命令行传入一个或多个 `--course` 时覆盖本项。
+设为 `all` 时选择账号下的全部课程，再按 `retired` 过滤。单个代码（如 `include: CSC5010`）会转换为列表。传入一个或多个 `--course` 时覆盖本项。通过环境变量指定多门课时，使用 YAML 列表，如 `[CSC5010, DDA5002]`。
+
+`run` 和 `due` 只能用覆盖原清单范围的完整扫描结果更新 `due.md`。若指定了 Blackboard 中找不到的课程，部分扫描不会写回清单。完全没有找到课程时命令会报错。
 
 ### retired
 
 ```yaml
-retired: []
-
 retired: [CSC1001, MAT1001]
 ```
 
-已退役的课程标识列表（支持课程代码、完整课程标题、本地目录名或内部 ID，大小写不敏感），独立于 `include` 管理。列在此处的课程默认在 `bb-sync run`、`bb-sync due` 与 `bb-sync status` 中跳过，不会删除已下载的本地文件；需要单次临时包含时在命令上加 `--include-retired`。可用 `bb-sync course retire <课程...>` 与 `bb-sync course unretire <课程...>` 幂等增删，也支持环境变量 `BB_SYNC_RETIRED`（如 `BB_SYNC_RETIRED="[CSC1001, MAT1001]"` 或单值 `CSC1001`）。
+已退役的课程标识列表（支持课程代码、完整课程标题、本地目录名或内部 ID，大小写不敏感），独立于 `include` 管理。列在此处的课程默认在 `bb-sync run`、`bb-sync due`、`bb-sync status` 和 `bb-sync grades` 中跳过，不会删除已下载的本地文件；需要单次临时包含时在命令上加 `--include-retired`。可用 `bb-sync course retire <课程...>` 与 `bb-sync course unretire <课程...>` 幂等增删，也支持环境变量 `BB_SYNC_RETIRED`（如 `BB_SYNC_RETIRED="[CSC1001, MAT1001]"` 或单值 `CSC1001`）。
+
+退役建议会显示完整课程标题，并优先使用 Blackboard 课程 ID。只想退役一个学期时，请使用 `course list` 中的 ID。按课程代码退役会影响所有同码学期。退役标识同时匹配一门课的课号或完整标题与另一门课的目录名时，程序提示歧义并优先匹配课号或完整标题。即使只用 `--course` 选择一门，目录名归属也按全部课程判断。
+
+如果退役使本轮范围比原清单更小，`run` 和 `due` 会保留原清单。可用 `bb-sync due --include-retired` 临时包含退役课程，或用 `bb-sync due --root ./current-term` 单独保存本学期清单。详见[待办保护](commands.md#何时保留原清单)。
 
 ### stale_days
 
@@ -166,6 +172,10 @@ stale_days: 30
 ```
 
 课程连续多少天未观察到任何更新（新下载/更新附件、公告变化、待办/作业变化或近期公告发布日期）且当前没有任何尚未到期的未来 deadline 时，在 `bb-sync run` 末尾向 stderr 输出低打扰的退役建议。合法范围为非负整数（`>= 0`）：设为 `0` 时关闭退役提醒；设为负数报 `ConfigError`（退出码 4）。支持环境变量 `BB_SYNC_STALE_DAYS`。
+
+程序检查已识别的交付日期和区间结束日。识别到未决交付、扫描不完整或附件下载失败时，暂缓建议退役该课。完整扫描发现作业要求或交付方式变化时会刷新活跃日期。升级后首次补录要求摘要仅建立基线。
+
+**退役前请人工确认。** 电子版已到期，纸质版写着“明天提交”或另起一句“具体日期待定”时，程序仍可能给出退役建议。请逐项核对交付要求和课程 ID。不要根据 `stale_courses` 自动执行退役。
 
 ### course_dirs
 
@@ -176,6 +186,14 @@ course_dirs:
 ```
 
 键为课程代码，值为 `<root>` 下的本地文件夹名。未在映射中列出的课程按 `课程代码_标题关键词` 自动生成目录名（例如 `MDS5122_Deep_Learning`）。需要保持既有目录名称不变时，将对应课程代码显式写入此映射。
+
+实际执行 `run` 时，课程目录内的 `.bb-sync-course.json` 记录 Blackboard 课程 ID。`grades --write` 只写 `grades.md`，把 ID 放在标题下的隐藏注释里。自动命名时，课程改名后仍沿用同一 ID 的唯一旧目录。同名新课使用带 ID 的目录，如 `TST1001_Writing_bb_12345_1`。可用 `course list` 查看分配结果。
+
+已有文件却无法确认归属的旧目录会原样保留，自动命名可能导致重新下载资料。指定的 `course_dirs` 发生冲突时，工具跳过受影响的写入，保留原待办清单。所有目标都冲突时会报配置错误。可先备份并核对旧资料，移除同码课程的固定映射后再同步。
+
+每门课请使用独立目录。两课共用尚无归属的目录时，`run` 和 `grades --write` 拒绝写入。已有归属的目录只允许对应课程写入。两门课的目录存在父子关系时，两者都不能写入。单课筛选不会解除这些限制。
+
+macOS 下，即使固定目录只有 Finder 生成的 `.DS_Store`，也可能触发归属冲突。此时为该课指定一个尚未创建的独立目录，再核对同步结果。保留原目录及其内容。
 
 ### keywords
 
@@ -202,7 +220,7 @@ keywords:
 announcements: true
 ```
 
-设为 `true` 时，抓取课程公告并写入有公告课程目录下的 `announcements.md`；设为 `false` 时跳过公告抓取。单门课程公告抓取失败不会中断文件同步流程。
+此项只控制 `run` 是否保存 `announcements.md`。即使设为 `false`，`run` 和 `due` 仍会读取公告以核对待办。公告归属不明或复查未通过时，保留受影响课程的旧公告，附件仍可同步。
 
 ### max_depth
 
@@ -210,7 +228,19 @@ announcements: true
 max_depth: 3
 ```
 
-限制抓取课程内容区时下钻子文件夹的最大层数，合法范围为 1-10。设为 `1` 表示仅抓取内容区第一层的文件，不进入子文件夹。
+限制抓取课程内容区时下钻子文件夹的最大层数，合法范围为 1-10。设为 `1` 表示仅抓取内容区第一层的文件，不进入子文件夹。若仍有目录未读，待办扫描被标为不完整。可根据 `due_coverage[].content_errors` 提示提高深度后重试。
+
+### weights
+
+```yaml
+weights:
+  CSC5010:
+    Homework: 30
+    Midterm: "25%"
+    Final: 45
+```
+
+按课程代码填写类别或关键词及百分比。每项取值 0 到 100，支持数字或百分数字符串。请使用课程实际公布的方案，示例数值仅演示格式。`bb-sync grades` 会标明估算来源，列出未能匹配类别的条目，并保留页面的官方总评。未配置的课程只展示页面数据。详情见[成绩字段](scripting.md#grades-的权重旧学期行与-total-核对字段)。
 
 ## 完整配置示例
 
@@ -235,6 +265,12 @@ keywords:
 announcements: true
 
 max_depth: 2
+
+weights:
+  CSC5010:
+    Homework: 30
+    Midterm: 25
+    Final: 45
 ```
 
 ## 常见配置问题

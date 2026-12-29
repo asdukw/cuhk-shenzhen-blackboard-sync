@@ -16,8 +16,8 @@
 
 ## 核心功能
 
-- **课件增量同步与本地保护**：按课程归类到 `lectures/`、`assignments/hwN/`、`tutorials/`；重跑时按远端 `ETag` / `Last-Modified` 与本地摘要核验，远端原地替换的同名课件自动更新，本地批注修改过的文件原样保留并将远端版本另存提醒。
-- **公告与待办汇总**：为有公告的课程生成 `announcements.md`；将全部课程的 To Do 及公告中的测验、考试与作业截止时间汇总到 `due.md`，支持复选框 `- [x]` 跨次保留与手动笔记区隔离。
+- **课件增量同步与本地保护**会按课程和作业编号归档。更新前再次检查本地修改，遇到批注冲突则保留原件并另存远端版本。仅在正文对应的版本可核实时跳过下载，部分大文件可能需要再次下载比对。详见[下载保护规则](docs/architecture.md#下载版本核验与本地修改保护)。
+- **公告与待办汇总**会从 To Do、公告和 Content 正文提取任务，包括 VeriGuide 论文入口。结合 My Grades 和系统截止时间核对日期，冲突项置顶。扫描不全或范围缩小时保留原 `due.md`、勾选和手写笔记。
 - **作业、成绩、SIS 与评教**：只读查询作业提交回执（`status`）与各课程成绩 / 总评（`grades`，支持配置权重估算、旧学期遗留行过滤与 Total 一致性提示，可选用 `--write` 写入本地 `grades.md`）、预览并代提交作业（`submit`，需显式 `--yes`）、经 VPN 查询 SIS 课程详情与操作购物车（`sis`，不执行最终 Enroll）、预览并完成 OCTE 评教（`cte`）。
 - **面向脚本与 Agent**：结果走 stdout、诊断走 stderr，支持全局 `--json` 输出与语义化退出码，随包内置 `bb-sync` agent skill。
 
@@ -106,12 +106,14 @@ bb-sync --json course list
 bb-sync --json run --dry-run
 ```
 
+**自动化脚本请先检查 [`due_complete`](docs/scripting.md#待办扫描状态)。** `run` 和 `due` 在部分成功时也可能返回退出码 0。若 `due_complete` 为 `false`，本次待办仅供预览，切勿据此清空旧提醒。
+
 ## 常用命令速查
 
 | 命令 | 作用 |
 | --- | --- |
-| `bb-sync run` | 增量同步全部课程、更新 `announcements.md` 与 `due.md`（支持 `--course` / `--include-retired` / `--dry-run` / `--root`） |
-| `bb-sync due` | 仅整理待办清单到 `due.md` |
+| `bb-sync run` | 增量同步课程附件与 `announcements.md`，核对后更新 `due.md`（支持 `--course` / `--include-retired` / `--dry-run` / `--root`） |
+| `bb-sync due` | 只读扫描待办，不下载课件。可用 `--root` 单独保存某门课的清单 |
 | `bb-sync course list` / `retire` / `unretire` | 列出课程（含 `[retired]` 状态）或管理已退役课程列表 |
 | `bb-sync status` | 只读查询已提交 / 已评分 / 评分中的作业回执（`--all` 含未提交项） |
 | `bb-sync grades` | 只读查询各课程成绩与 Total / Weighted Total 总评，可按 `config.yaml` 的 `weights` 估算加权分、默认隐藏旧学期遗留行（`--write` 写入课程目录的 `grades.md`，默认不写盘） |
@@ -129,6 +131,7 @@ bb-sync --json run --dry-run
 
 ## 常见问题
 
+- **只扫一门课为什么没写入 `due.md`？** 原清单还包含其他课程。恢复原范围，或用 `bb-sync due --course CSC5010 --root ./CSC5010-only` 单独生成。退役课程可用 `--include-retired` 临时包含。详见[待办保护](docs/commands.md#何时保留原清单)。
 - **提示找不到 `bb-sync`**：执行 `uv tool update-shell` 后重开终端（pip 安装可用 `python -m bb_sync`）。
 - **连不上 Blackboard**：校外无需校园 VPN；先跑 `bb-sync doctor` 检查网络，常见原因是本机代理无法转发 HTTPS，关掉代理重试。
 - **登录失败或更换密码**：运行 `bb-sync auth login` 更新凭据，再用 `bb-sync run --headed` 重试。

@@ -42,6 +42,7 @@ def build_grades_markdown(
     label = course_grades.course_label
     lines = [
         f"# {label} 成绩",
+        f"<!-- bb-sync:course-id {course_grades.course_id} -->",
         "",
         f"> 更新时间：{stamp}（本地时间）",
         "> 数据来自 Blackboard My Grades，只读抓取；页面未提供的字段以 `-` 或「未公布」占位。",

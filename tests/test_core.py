@@ -481,11 +481,10 @@ def test_sync_course_propagates_target_closed_and_keeps_ordinary_failure(
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
     item = FileItem("Tutorial 1", "https://bb/t1", "tutorials")
     monkeypatch.setattr(
-        service.scraper,
-        "collect_menu_links",
-        lambda page, course: [("https://bb/area", "Tutorials")],
+        service.content,
+        "scan_content_tree",
+        lambda *args, **kwargs: service.ContentScan(files=[item], pages=1),
     )
-    monkeypatch.setattr(service.scraper, "find_files", lambda *args, **kwargs: [item])
 
     class _FakeDownloads:
         def __init__(self, exc: Exception) -> None:
@@ -562,7 +561,7 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         service.scraper, "scrape_due_items", lambda *args: (_ for _ in ()).throw(error)
     )
     with pytest.raises(Exception) as got:
-        service._scan_due_items(object(), [course], console)
+        service._scan_due_items(object(), [course], console, content_scans={})
     assert got.value is error
 
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda *args: [])
@@ -572,7 +571,13 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         lambda *args: (_ for _ in ()).throw(error),
     )
     with pytest.raises(Exception) as got_ann:
-        service._scan_due_items(object(), [course], console, {course.bb_id: []})
+        service._scan_due_items(
+            object(),
+            [course],
+            console,
+            {course.bb_id: []},
+            content_scans={course.bb_id: service.ContentScan(pages=1)},
+        )
     assert got_ann.value is error
 
     monkeypatch.setattr(
@@ -581,7 +586,13 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         lambda *args: (_ for _ in ()).throw(RuntimeError("todo down")),
     )
     monkeypatch.setattr(service.scraper, "parse_announcement_due_items", lambda *args: [])
-    scan = service._scan_due_items(object(), [course], console, {course.bb_id: []})
+    scan = service._scan_due_items(
+        object(),
+        [course],
+        console,
+        {course.bb_id: []},
+        content_scans={course.bb_id: service.ContentScan(pages=1)},
+    )
     assert scan.todo_failed == 1 and scan.announcement_failed == 0
 
 

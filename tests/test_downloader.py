@@ -270,7 +270,9 @@ def test_download_skips_existing_without_fetching_body(tmp_path: Path) -> None:
     body = b"%PDF-1.7\nverified lecture\n"
     head = _head_response(len(body))
     head.headers["etag"] = '"version-1"'
-    request = _FakeRequestContext(head=head)
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers={"etag": '"version-1"'}, body=body)
+    )
     first_page = _FakePage(download=_FakeDownload(body))
     first_session = DownloadSession(first_page, request)
     first_status, _ = first_session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=False)
@@ -288,6 +290,85 @@ def test_download_skips_existing_without_fetching_body(tmp_path: Path) -> None:
     assert [call[0] for call in request.calls] == ["fetch"]
 
 
+def test_download_existing_trusted_name_matches_index_without_probe(tmp_path: Path) -> None:
+    """本地同名索引可离线查找。只有核实远端内容后才能采用跨目录的命中结果。"""
+    from bb_sync.blackboard.downloader import DownloadSession, _index_match, build_index
+
+    target = tmp_path / "assignments" / "hw1" / "HW1.pdf"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"x")
+    head = _head_response(1)
+    head.headers["etag"] = '"v1"'
+    request = _FakeRequestContext(head=head, get=_FakeAPIResponse(headers=head.headers, body=b"x"))
+    page = _FakePage(download=_FakeDownload(b"x"))
+    session = DownloadSession(page, request)
+    item = _file_item("HW1.pdf")
+    index = build_index(tmp_path)
+    assert _index_match(index, "HW1.pdf", None) == target
+    assert request.calls == []
+
+    status, name = session.download_item(item, tmp_path, dry_run=False, index=index)
+    assert (status, name) == ("exists", "assignments/hw1/HW1.pdf")
+    assert page.expect_calls == 0 and target.read_bytes() == b"x"
+    assert [c[0] for c in request.calls] == ["fetch", "get"]
+    assert not (tmp_path / "lectures" / "HW1.pdf").exists()
+    request.calls.clear()
+    assert session.download_item(item, tmp_path, False, index=index) == (status, name)
+    assert request.calls == [("fetch", "HEAD")] and page.expect_calls == 0
+
+
+def test_download_trusted_existing_dry_run_skips_body(tmp_path: Path) -> None:
+    """dry-run 核对已知文件名的版本。没有依据时预告下载，任何情况下均不取正文。"""
+    from bb_sync.blackboard.downloader import DownloadSession, _version_path
+
+    lectures = tmp_path / "lectures"
+    lectures.mkdir()
+    target = lectures / "Topic1.pdf"
+    target.write_bytes(b"x")
+    item = _file_item("Topic1.pdf")
+    record = _version_path(tmp_path, item.url)
+    page = _FakePage()
+    request = _FakeRequestContext(head=RuntimeError("HEAD 失败"))
+    assert DownloadSession(page, request).download_item(item, tmp_path, dry_run=True) == (
+        "would-download",
+        "Topic1.pdf",
+    )
+    assert request.calls == [("fetch", "HEAD")] and page.expect_calls == 0
+    assert not record.exists()
+
+    head = _head_response(1)
+    head.headers["etag"] = '"v1"'
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers=dict(head.headers), body=b"x")
+    )
+    DownloadSession(_FakePage(download=_FakeDownload(b"x")), request).download_item(
+        item, tmp_path, False
+    )
+    previous = record.read_bytes()
+    request.calls.clear()
+    session = DownloadSession(page, request)
+    assert session.download_item(item, tmp_path, dry_run=True) == ("exists", "Topic1.pdf")
+    head.headers["etag"] = '"v2"'
+    assert session.download_item(item, tmp_path, dry_run=True) == ("would-download", "Topic1.pdf")
+    assert request.calls == [("fetch", "HEAD")] * 2 and page.expect_calls == 0
+    assert record.read_bytes() == previous and target.read_bytes() == b"x"
+
+
+def test_trusted_link_name_rejects_placeholders_and_unknown_suffixes() -> None:
+    """只提供链接文本时，可信文件名可直接采用，其他名称仍需响应元数据或文件头。"""
+    from bb_sync.blackboard.downloader import _finalize_name, _name_needs_sniff
+
+    def trusted_name(raw: str | None) -> str | None:
+        item = _file_item(raw)  # type: ignore[arg-type]
+        name = _finalize_name(item, {}, b"", item.url)
+        return None if _name_needs_sniff(name) else name
+
+    assert trusted_name("Lecture 1.pdf") == "Lecture 1.pdf"
+    assert trusted_name(" bad/name?.pdf ") == "bad_name_.pdf"
+    for name in (None, "", "Download", "untitled", "LINK", "Lec 01", "raw.bin", "raw.exe"):
+        assert trusted_name(name) is None
+
+
 def test_download_adopts_existing_same_content_file(tmp_path: Path) -> None:
     """没有版本记录的既有文件，内容与远端一致时接管并写入版本记录。"""
     from bb_sync.blackboard.downloader import DownloadSession
@@ -298,7 +379,7 @@ def test_download_adopts_existing_same_content_file(tmp_path: Path) -> None:
     target.write_bytes(body)
     head = _head_response(len(body))
     head.headers["etag"] = '"v1"'
-    get = _FakeAPIResponse(headers={"etag": '"v1"'})
+    get = _FakeAPIResponse(headers={"etag": '"v1"'}, body=body)
     request = _FakeRequestContext(head=head, get=get)
     page = _FakePage(download=_FakeDownload(body))
     session = DownloadSession(page, request)
@@ -307,7 +388,8 @@ def test_download_adopts_existing_same_content_file(tmp_path: Path) -> None:
 
     assert (status, name) == ("exists", "Topic1.pdf")
     assert target.read_bytes() == body
-    assert page.expect_calls == 1
+    assert page.expect_calls == 0
+    assert [c[0] for c in request.calls] == ["fetch", "get"]
     request.calls.clear()
     page2 = _FakePage(download=_FakeDownload(b"unused"))
     status2, name2 = DownloadSession(page2, request).download_item(
@@ -607,7 +689,7 @@ def test_download_keeps_local_modification_when_remote_unchanged(tmp_path: Path)
     body = b"%PDF-1.7\noriginal lecture\n"
     head = _head_response(len(body))
     head.headers["etag"] = '"v1"'
-    get = _FakeAPIResponse(headers={"etag": '"v1"'})
+    get = _FakeAPIResponse(headers={"etag": '"v1"'}, body=body)
     first_session = DownloadSession(
         _FakePage(download=_FakeDownload(body)), _FakeRequestContext(head=head, get=get)
     )
@@ -638,7 +720,9 @@ def test_download_keeps_both_when_local_modified_and_remote_updated(tmp_path: Pa
     old_head.headers["etag"] = '"v1"'
     first_session = DownloadSession(
         _FakePage(download=_FakeDownload(old_body)),
-        _FakeRequestContext(head=old_head, get=_FakeAPIResponse(headers={"etag": '"v1"'})),
+        _FakeRequestContext(
+            head=old_head, get=_FakeAPIResponse(headers={"etag": '"v1"'}, body=old_body)
+        ),
     )
     first_session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=False)
     target = tmp_path / "lectures" / "Topic1.pdf"
@@ -647,7 +731,9 @@ def test_download_keeps_both_when_local_modified_and_remote_updated(tmp_path: Pa
 
     new_head = _head_response(len(new_body))
     new_head.headers["etag"] = '"v2"'
-    request = _FakeRequestContext(head=new_head, get=_FakeAPIResponse(headers={"etag": '"v2"'}))
+    request = _FakeRequestContext(
+        head=new_head, get=_FakeAPIResponse(headers={"etag": '"v2"'}, body=new_body)
+    )
     page = _FakePage(download=_FakeDownload(new_body))
     session = DownloadSession(page, request)
     status, name = session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=False)
@@ -675,7 +761,7 @@ def test_download_same_name_different_urls_coexist(tmp_path: Path) -> None:
     body_b = b"%PDF-1.7\nslides B\n"
     head = _head_response(len(body_a))
     head.headers["etag"] = '"v1"'
-    get = _FakeAPIResponse(headers={"etag": '"v1"'})
+    get = _FakeAPIResponse(headers={"etag": '"v1"'}, body=body_a)
     request = _FakeRequestContext(head=head, get=get)
     index = build_index(tmp_path)
     item_a = _file_item("Slides.pdf", url="https://bb.cuhk.edu.cn/bbcswebdav/a")
@@ -684,6 +770,9 @@ def test_download_same_name_different_urls_coexist(tmp_path: Path) -> None:
     status_a, name_a = DownloadSession(
         _FakePage(download=_FakeDownload(body_a)), request
     ).download_item(item_a, tmp_path, dry_run=False, index=index)
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers={"etag": '"v1"'}, body=body_b)
+    )
     status_b, name_b = DownloadSession(
         _FakePage(download=_FakeDownload(body_b)), request
     ).download_item(item_b, tmp_path, dry_run=False, index=index)
@@ -707,6 +796,343 @@ def test_download_same_name_different_urls_coexist(tmp_path: Path) -> None:
     assert (status_b2, name_b2) == ("exists", f"lectures/{name_b}")
     assert page_a.expect_calls == 0
     assert page_b.expect_calls == 0
+    assert request.calls == [("fetch", "HEAD")] * 2
+
+
+@pytest.mark.parametrize("same_name", [True, False])
+@pytest.mark.parametrize("updated", [0, 1])
+def test_deduplicated_sources_diverge_without_losing_other_version(
+    tmp_path: Path, same_name: bool, updated: int
+) -> None:
+    """两个独立来源先共用同一份课件，后来只改其中一份。"""
+    from bb_sync.blackboard.downloader import (
+        SIZE_DEDUP_THRESHOLD,
+        DownloadSession,
+        _read_version,
+        _version_path,
+        build_index,
+    )
+
+    items = [
+        _file_item("Slides.pdf", url="https://bb/a"),
+        _file_item("Slides.pdf" if same_name else "Notes.pdf", url="https://bb/b"),
+    ]
+    size = 8 if same_name else SIZE_DEDUP_THRESHOLD + 1
+    shared = tmp_path / "lectures" / "Slides.pdf"
+
+    def sync(i: int, version: str, expected: str, *, skip: bool = False) -> Path:
+        etag = f'"{version}"'
+        head = _head_response(size)
+        head.headers["etag"] = etag
+        body = version.encode() * size
+        request = _FakeRequestContext(
+            head=head, get=_FakeAPIResponse(headers={"etag": etag}, body=body)
+        )
+        page = _FakePage(download=_FakeDownload(body))
+        status, _ = DownloadSession(page, request).download_item(
+            items[i], tmp_path, False, index=build_index(tmp_path)
+        )
+        assert status == expected and page.expect_calls == 0
+        assert [c[0] for c in request.calls] == (["fetch"] if skip else ["fetch", "get"])
+        record = _read_version(_version_path(tmp_path, items[i].url))
+        assert record is not None and record["etag"] == etag
+        return Path(record["path"])
+
+    assert sync(0, "1", "downloaded") == shared
+    assert sync(1, "1", "exists") == shared
+    assert len(list(shared.parent.iterdir())) == 1
+    separate = sync(updated, "2", "downloaded")
+    assert separate != shared and separate.read_bytes() == b"2" * size
+    assert shared.read_bytes() == b"1" * size
+    assert sync(1 - updated, "1", "exists", skip=True) == shared
+    assert sync(updated, "2", "exists", skip=True) == separate
+    assert sync(updated, "3", "downloaded") == separate
+    assert separate.read_bytes() == b"3" * size and shared.read_bytes() == b"1" * size
+    shared.write_bytes(b"my notes")
+    latest = sync(1 - updated, "4", "downloaded")
+    assert latest not in {shared, separate}
+    assert shared.read_bytes() == b"my notes" and latest.read_bytes() == b"4" * size
+    assert sync(1 - updated, "4", "exists", skip=True) == latest
+    assert len(list(shared.parent.iterdir())) == 3
+
+
+@pytest.mark.parametrize("condition", ["no_range", "failed", "bad_status", "legacy"])
+def test_unconfirmed_browser_version_cannot_skip_next_download(
+    tmp_path: Path, condition: str
+) -> None:
+    """HEAD 先更新而浏览器仍拿到旧正文，未核实过的标识不能作为下轮跳过的依据。"""
+    import json
+
+    from bb_sync.blackboard.downloader import DownloadSession, _read_version, _version_path
+
+    item = _file_item("Topic1.pdf")
+    version_path = _version_path(tmp_path, item.url)
+    head = _head_response(3 if condition in {"failed", "bad_status"} else None)
+    head.headers.update({"etag": '"v2"', "last-modified": "Wed, 30 Dec 2026 10:00:00 GMT"})
+    if condition == "no_range":
+        head.headers["accept-ranges"] = "none"
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(status=503) if condition == "bad_status" else None
+    )
+    first = DownloadSession(_FakePage(download=_FakeDownload(b"old")), request)
+    assert first.download_item(item, tmp_path, False) == ("downloaded", "Topic1.pdf")
+    record = _read_version(version_path)
+    assert record is not None and record["etag"] == '"v2"'
+    assert record["verified"] is False
+    assert [call[0] for call in request.calls] == (
+        ["fetch", "get"] if condition in {"failed", "bad_status"} else ["fetch"]
+    )
+    if condition == "legacy":
+        # 2.10.0 的旧缓存没有区分标识来源，升级后必须先核对一次。
+        record.pop("verified", None)
+        record.pop("body_bound", None)
+        version_path.write_text(json.dumps(record), encoding="utf-8")
+
+    page = _FakePage(download=_FakeDownload(b"new"))
+    if condition != "no_range":
+        head.headers["content-length"] = "3"
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers={"etag": '"v2"'}, body=b"new")
+    )
+    target = tmp_path / "lectures" / "Topic1.pdf"
+    if condition == "no_range":
+        # 原生下载重读到不同正文，单独的 HEAD 仍无法确认哪一份更新。
+        unbound = DownloadSession(page, request)
+        status, name = unbound.download_item(item, tmp_path, False)
+        candidate = unbound.saved_path
+        assert candidate and candidate != target and candidate.read_bytes() == b"new"
+        assert (status, name) == ("downloaded", candidate.name)
+        assert target.read_bytes() == b"old" and _read_version(version_path) == record
+        assert page.expect_calls == 1 and request.calls == [("fetch", "HEAD")]
+        # 后续长度明确，完整 GET 可核实正文。
+        head.headers["content-length"] = "3"
+        request.calls.clear()
+
+    assert DownloadSession(page, request).download_item(item, tmp_path, False) == (
+        "downloaded",
+        "Topic1.pdf",
+    )
+    assert [call[0] for call in request.calls] == ["fetch", "get"]
+    assert target.read_bytes() == b"new"
+    # 失效期间未核实的记录，在 GET 核实后重新支持快速增量。
+    request.calls.clear()
+    assert DownloadSession(page, request).download_item(item, tmp_path, False) == (
+        "exists",
+        "Topic1.pdf",
+    )
+    assert page.expect_calls == int(condition == "no_range")
+    assert request.calls == [("fetch", "HEAD")]
+
+
+@pytest.mark.parametrize("mode", ["large", "unknown", "sniff"])
+def test_independent_range_cannot_verify_browser_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """HEAD 和另一条 Range 已是新版，浏览器仍返回同大小的旧正文。"""
+    from bb_sync.blackboard import downloader
+
+    old = b"%PDF-1.7\n" + b"A" * 4096
+    new = old[:-1] + b"B"
+    monkeypatch.setattr(downloader, "LARGE_FILE_NOTICE_BYTES", len(old))
+    sniff = mode == "sniff"
+    item = _file_item("Slides" if sniff else "Slides.pdf")
+    head = _head_response(None if mode == "unknown" else len(old))
+    head.headers["etag"] = '"v2"'
+    end = 4095 if sniff else 0
+    sample = _FakeAPIResponse(
+        status=206,
+        headers={"etag": '"v2"', "content-range": f"bytes 0-{end}/{len(new)}"},
+        body=new[: end + 1],
+    )
+    request = _FakeRequestContext(head=head, get=sample)
+    target = tmp_path / "lectures" / "Slides.pdf"
+    for body in (old, new):
+        page = _FakePage(download=_FakeDownload(body))
+        session = downloader.DownloadSession(page, request)
+        status, name = session.download_item(item, tmp_path, False)
+        saved = session.saved_path
+        assert saved and saved.read_bytes() == body
+        assert (status, name) == ("downloaded", saved.name)
+        assert page.expect_calls == 1 and target.read_bytes() == old
+        if body == old:
+            assert saved == target
+        else:
+            # 即使嗅探到了新版片段，也不能替原生正文确认版本。
+            assert saved != target
+        record = downloader._read_version(downloader._version_path(tmp_path, item.url))
+        assert record and not record["verified"] and not record["body_bound"]
+        assert Path(record["path"]) == target
+        assert record["sha256"] == downloader._file_digest(target)
+        expected: list[tuple] = [("fetch", "HEAD")]
+        if sniff:
+            expected.append(("get", {"Range": "bytes=0-4095"}))
+        assert request.calls == expected
+        request.calls.clear()
+
+
+@pytest.mark.parametrize("status", [200, 206])
+def test_complete_get_binds_bytes_and_allows_incremental_skip(tmp_path: Path, status: int) -> None:
+    """完整响应的字节与版本一起核验，次轮只做 HEAD。"""
+    from bb_sync.blackboard import downloader
+
+    body = b"%PDF-revision"
+    item = _file_item("Slides.pdf")
+    head = _head_response(len(body))
+    head.headers["etag"] = '"v2"'
+    headers = dict(head.headers)
+    if status == 206:
+        headers["content-range"] = f"bytes 0-{len(body) - 1}/{len(body)}"
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(status=status, headers=headers, body=body)
+    )
+    page = _FakePage(download=_FakeDownload(b"stale"))
+    session = downloader.DownloadSession(page, request)
+    assert session.download_item(item, tmp_path, False) == ("downloaded", "Slides.pdf")
+    assert request.calls == [("fetch", "HEAD"), ("get", {"Cache-Control": "no-cache"})]
+    record = downloader._read_version(downloader._version_path(tmp_path, item.url))
+    assert record and record["verified"] and record["body_bound"]
+    assert record["etag"] == '"v2"' and Path(record["path"]).read_bytes() == body
+    request.calls.clear()
+    assert session.download_item(item, tmp_path, False) == ("exists", "Slides.pdf")
+    assert request.calls == [("fetch", "HEAD")] and not page.expect_calls
+
+
+def test_legacy_cache_rejects_conflicting_get(tmp_path: Path) -> None:
+    """升级旧缓存时，HEAD 与完整 GET 冲突不能导致原件和版本记录回退。"""
+    import json
+
+    from bb_sync.blackboard import downloader
+
+    item = _file_item("Slides.pdf")
+    target = tmp_path / "lectures" / "Slides.pdf"
+    key = downloader._version_path(tmp_path, item.url)
+    current = b"%PDF-1.7\nrev2"
+    head = _head_response(len(current))
+    head.headers["etag"] = '"v2"'
+    good = _FakeAPIResponse(headers=head.headers, body=current)
+    page = _FakePage(error=RuntimeError("仅使用离线 GET"))
+    request = _FakeRequestContext(head=head, get=good)
+    session = downloader.DownloadSession(page, request)
+    assert session.download_item(item, tmp_path, False) == ("downloaded", item.name)
+    # v2.10.0 的版本记录没有 verified 和 body_bound。
+    legacy = json.loads(key.read_bytes())
+    del legacy["verified"], legacy["body_bound"]
+    key.write_text(json.dumps(legacy), encoding="utf-8")
+    before = key.read_bytes(), target.stat().st_mtime_ns
+
+    stale = _FakeAPIResponse(headers={"etag": '"v1"'}, body=b"%PDF-1.7\nrev1")
+    conflict = downloader.DownloadSession(page, _FakeRequestContext(head=head, get=stale))
+    with pytest.raises(NetworkError, match="HEAD.*GET"):
+        conflict.download_item(item, tmp_path, False)
+    assert target.read_bytes() == current
+    assert (key.read_bytes(), target.stat().st_mtime_ns) == before
+    assert conflict.saved_path is None and not list(tmp_path.rglob("*.part"))
+
+    # 下次取得一致的完整 GET 才能升级缓存，之后可以只发 HEAD。
+    request.calls.clear()
+    assert session.download_item(item, tmp_path, False) == ("exists", item.name)
+    assert [call[0] for call in request.calls] == ["fetch", "get"]
+    record = downloader._read_version(key)
+    assert record and record["body_bound"] and record["etag"] == '"v2"'
+    request.calls.clear()
+    assert session.download_item(item, tmp_path, False) == ("exists", item.name)
+    assert request.calls == [("fetch", "HEAD")] and not page.expect_calls
+
+
+def test_native_same_head_isolates_changed_body(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """10 MiB 原生下载依次返回 v2、v2、v1、v2，逐轮核对原件与缓存。"""
+    import hashlib
+
+    from bb_sync.blackboard import downloader
+    from bb_sync.core.output import Console
+
+    item = _file_item("Slides.pdf")
+    size = 10 * 1024 * 1024
+    current = b"%PDF-1.7\nrev2".ljust(size, b".")
+    stale = b"%PDF-1.7\nrev1".ljust(size, b".")
+    head = _head_response(size)
+    head.headers["etag"] = '"v2"'
+    target = tmp_path / "lectures" / "Slides.pdf"
+    key = downloader._version_path(tmp_path, item.url)
+    digest = hashlib.sha256(current).hexdigest()
+    before = None
+    for step, body in enumerate((current, current, stale, current), start=1):
+        request = _FakeRequestContext(head=head)
+        page = _FakePage(download=_FakeDownload(body))
+        session = downloader.DownloadSession(page, request, Console(quiet=True))
+        status, name = session.download_item(item, tmp_path, False)
+        assert page.expect_calls == 1 and request.calls == [("fetch", "HEAD")]
+        assert downloader._file_digest(target) == digest
+        record = downloader._read_version(key)
+        assert record and record["sha256"] == digest and Path(record["path"]) == target
+        assert not record["verified"] and not record["body_bound"]
+        if step == 1:
+            before = key.read_bytes(), target.stat().st_mtime_ns
+        else:
+            assert (key.read_bytes(), target.stat().st_mtime_ns) == before
+        if step == 3:
+            candidate = session.saved_path
+            assert candidate and candidate != target and candidate.read_bytes() == stale
+            assert (status, name) == ("downloaded", candidate.name)
+            assert candidate.name in capsys.readouterr().err
+        else:
+            assert name == item.name and status == ("downloaded" if step == 1 else "exists")
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_pre_binding_verified_record_cannot_skip_new_body(tmp_path: Path) -> None:
+    """旧版已将其他请求的 v2 错配给 v1，升级后不能沿用 verified 快跳。"""
+    import json
+
+    from bb_sync.blackboard import downloader
+
+    head = _head_response(3)
+    head.headers["etag"] = '"v2"'
+    item = _file_item("Slides.pdf")
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers=head.headers, body=b"old")
+    )
+    session = downloader.DownloadSession(_FakePage(download=_FakeDownload(b"old")), request)
+    assert session.download_item(item, tmp_path, False)[0] == "downloaded"
+    path = downloader._version_path(tmp_path, item.url)
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    assert legacy["verified"] and legacy["etag"] == '"v2"'
+    legacy.pop("body_bound", None)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers=head.headers, body=b"new")
+    )
+    session = downloader.DownloadSession(_FakePage(download=_FakeDownload(b"new")), request)
+    assert session.download_item(item, tmp_path, False) == ("downloaded", "Slides.pdf")
+    assert Path(legacy["path"]).read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("missing", ["get_etag", "head_etag", "all_get"])
+def test_missing_validator_cannot_confirm_unchanged(tmp_path: Path, missing: str) -> None:
+    """GET 与 HEAD 只有一侧有 ETag 时，不能依靠相同修改日期跳过。"""
+    from bb_sync.blackboard import downloader
+
+    head = _head_response(3)
+    head.headers.update({"etag": '"v2"', "last-modified": "Wed, 30 Dec 2026 10:00:00 GMT"})
+    item = _file_item("Slides.pdf")
+    first = dict(head.headers)
+    if missing == "get_etag":
+        del first["etag"]
+    elif missing == "all_get":
+        first.clear()
+    request = _FakeRequestContext(head=head, get=_FakeAPIResponse(headers=first, body=b"old"))
+    session = downloader.DownloadSession(_FakePage(download=_FakeDownload(b"old")), request)
+    assert session.download_item(item, tmp_path, False)[0] == "downloaded"
+    if missing == "head_etag":
+        del head.headers["etag"]
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers=head.headers, body=b"new")
+    )
+    session = downloader.DownloadSession(_FakePage(download=_FakeDownload(b"new")), request)
+    assert session.download_item(item, tmp_path, False) == ("downloaded", "Slides.pdf")
+    assert (tmp_path / "lectures" / "Slides.pdf").read_bytes() == b"new"
 
 
 def test_download_rejects_incomplete_206(tmp_path: Path) -> None:
@@ -797,20 +1223,25 @@ def test_download_prefers_get_validators_over_head(tmp_path: Path) -> None:
 
 
 def test_download_browser_path_confirms_get_validators(tmp_path: Path) -> None:
-    """浏览器下载通道通过 GET 侧确认版本标识，不把 HEAD 的新标识写进缓存。"""
+    """原生通道可用时，小文件优先用同一 GET 读取正文和版本标识。"""
     from bb_sync.blackboard.downloader import DownloadSession, _read_version, _version_path
 
     body = b"%PDF-1.7\nold content\n"
     head = _head_response(len(body))
     head.headers["etag"] = '"v2"'
-    request = _FakeRequestContext(head=head, get=_FakeAPIResponse(headers={"etag": '"v1"'}))
+    request = _FakeRequestContext(
+        head=head, get=_FakeAPIResponse(headers={"etag": '"v1"'}, body=body)
+    )
     item = _file_item("Topic1.pdf")
-    session = DownloadSession(_FakePage(download=_FakeDownload(body)), request)
+    page = _FakePage(download=_FakeDownload(b"stale"))
+    session = DownloadSession(page, request)
+
     status, _ = session.download_item(item, tmp_path, dry_run=False)
     assert status == "downloaded"
     record = _read_version(_version_path(tmp_path, item.url))
     assert record is not None
     assert record["etag"] == '"v1"'
+    assert page.expect_calls == 0 and Path(record["path"]).read_bytes() == body
 
 
 def test_download_verifies_content_when_validators_missing(tmp_path: Path) -> None:
@@ -1230,6 +1661,183 @@ class _RecordingRequestContext(_FakeRequestContext):
         return super().get(url, timeout=timeout, headers=headers, **kwargs)
 
 
+_LECTURE_BYTES = 53_945_458
+
+
+@pytest.mark.parametrize(
+    ("size", "expected_ms"),
+    [
+        (None, 600_000),
+        (0, 600_000),
+        (10 * 1024**2, 600_000),
+        (_LECTURE_BYTES, 1_646_285),
+        (128 * 1024**2, 1_800_000),
+    ],
+)
+def test_browser_download_default_budget(size: int | None, expected_ms: int) -> None:
+    from bb_sync.blackboard import downloader
+
+    assert downloader._browser_timeout_ms(size) == expected_ms
+
+
+class _PacedDownload(_AsyncFakeDownloadImpl):
+    """按虚拟时钟报告进度，复现大文件下载，无需等待真实的十几分钟。"""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, rate: int):
+        from types import SimpleNamespace
+
+        from bb_sync.blackboard import downloader
+
+        super().__init__(artifact_path=tmp_path / "artifact")
+        self.size = size
+        self.rate = rate
+        self.stop_after: int | None = None
+        self.elapsed = -10
+        clock = SimpleNamespace(
+            monotonic=self._tick, time=time.time, perf_counter=time.perf_counter
+        )
+        monkeypatch.setattr(downloader, "time", clock)
+        monkeypatch.setattr(downloader, "_observed_download_bytes", self._progress)
+
+    def _tick(self) -> float:
+        self.elapsed += 10
+        return self.elapsed
+
+    def _progress(self, artifact: Path, started: float) -> int:
+        active = self.elapsed if self.stop_after is None else min(self.elapsed, self.stop_after)
+        return min(self.size, active * self.rate)
+
+    async def failure(self) -> str | None:
+        while not self.canceled and self._progress(self._artifact_path, 0) < self.size:
+            await asyncio.sleep(0)
+        return "canceled" if self.canceled else None
+
+    async def save_as(self, path: str) -> None:
+        with Path(path).open("wb") as stream:
+            stream.write(b"%PDF-1.7\n")
+            stream.truncate(self.size)
+
+
+def test_large_download_survives_ten_minutes_of_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """实测讲义在 71 KiB/s 下持续增长，600 秒时仅完成约 81%。"""
+    from bb_sync.blackboard import downloader
+
+    impl = _PacedDownload(tmp_path, monkeypatch, _LECTURE_BYTES, 71 * 1024)
+    head = _head_response(_LECTURE_BYTES)
+    head.headers["etag"] = '"lecture"'
+    request = _RecordingRequestContext(head=head, get=TimeoutError("GET timeout"))
+    session = downloader.DownloadSession(
+        _FakePage(download=_AsyncFakeDownload(impl)), request, poll_interval_s=0
+    )
+    item = _file_item("Lecture.pdf")
+    assert session.download_item(item, tmp_path, False) == ("downloaded", item.name)
+    assert 600 < impl.elapsed < 800 and impl.deleted and not impl.canceled
+    assert request.calls == [("fetch", "HEAD")]
+    target = tmp_path / "lectures" / "Lecture.pdf"
+    assert target.stat().st_size == _LECTURE_BYTES
+    record = downloader._read_version(downloader._version_path(tmp_path, item.url))
+    assert record and record["sha256"] == downloader._file_digest(target)
+    assert not record["verified"] and not record["body_bound"]
+    assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize(
+    ("size", "override_ms", "deadline_s"),
+    [
+        (_LECTURE_BYTES, None, 1650),  # 约 1646.3 秒，虚拟时钟每次前进 10 秒
+        (128 * 1024**2, None, 1800),
+        (_LECTURE_BYTES, 600_000, 600),
+        (128 * 1024**2, 2_400_000, 2400),
+    ],
+)
+def test_large_download_deadline_preserves_original_without_restarting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    override_ms: int | None,
+    deadline_s: int,
+) -> None:
+    """持续低速直到总时限时保留旧件和绑定，避免从零再发一次预计超时的 GET。"""
+    from bb_sync.blackboard import downloader
+
+    item = _file_item("Lecture.pdf")
+    original = b"%PDF-1.7\noriginal"
+    old = _head_response(len(original))
+    old.headers["etag"] = '"v1"'
+    seed = _FakeRequestContext(head=old, get=_FakeAPIResponse(body=original, headers=old.headers))
+    downloader.DownloadSession(_FakePage(), seed).download_item(item, tmp_path, False)
+    path = tmp_path / "lectures" / "Lecture.pdf"
+    version = downloader._version_path(tmp_path, item.url)
+    before = path.stat().st_mtime_ns, version.read_bytes()
+
+    impl = _PacedDownload(tmp_path, monkeypatch, size, 20 * 1024)
+    request = _RecordingRequestContext(head=_head_response(size), get=TimeoutError("GET timeout"))
+    page = _FakePage(download=_AsyncFakeDownload(impl))
+    if override_ms is None:
+        session = downloader.DownloadSession(page, request, poll_interval_s=0)
+    else:
+        session = downloader.DownloadSession(
+            page, request, poll_interval_s=0, max_timeout_ms=override_ms
+        )
+    with pytest.raises(NetworkError, match="浏览器下载超时"):
+        session.download_item(item, tmp_path, False)
+    assert impl.elapsed == deadline_s
+    assert impl.canceled and impl.deleted and not session.browser_download_failed
+    assert request.calls == [("fetch", "HEAD")]
+    assert path.read_bytes() == original
+    assert (path.stat().st_mtime_ns, version.read_bytes()) == before
+    assert session.saved_path is None and not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize("stop_after", [0, 650])
+def test_large_download_stall_still_falls_back_after_sixty_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after: int
+) -> None:
+    """从未收到字节和已经持续下载超过十分钟后卡住，均从最后一次进度起计时。"""
+    from bb_sync.blackboard import downloader
+
+    impl = _PacedDownload(tmp_path, monkeypatch, _LECTURE_BYTES, 71 * 1024)
+    impl.stop_after = stop_after
+    request = _RecordingRequestContext(
+        head=_head_response(_LECTURE_BYTES), get=TimeoutError("GET timeout")
+    )
+    session = downloader.DownloadSession(
+        _FakePage(download=_AsyncFakeDownload(impl)), request, poll_interval_s=0
+    )
+    with pytest.raises(NetworkError, match="停滞超时.*整块下载超时"):
+        session.download_item(_file_item("Lecture.pdf"), tmp_path, False)
+    assert impl.elapsed == stop_after + 60
+    assert impl.canceled and impl.deleted
+    assert request.timeouts == [("fetch", downloader.PROBE_TIMEOUT_MS), ("get", 205_785)]
+    assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize("rate_kib", [20, 300])
+def test_short_explicit_limit_keeps_useful_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate_kib: int
+) -> None:
+    """短时限下已传输不足 10 MiB，或按均速可在整块时限内重下，均保留备用通道。"""
+    from bb_sync.blackboard import downloader
+
+    impl = _PacedDownload(tmp_path, monkeypatch, _LECTURE_BYTES, rate_kib * 1024)
+    request = _RecordingRequestContext(
+        head=_head_response(_LECTURE_BYTES), get=TimeoutError("GET timeout")
+    )
+    session = downloader.DownloadSession(
+        _FakePage(download=_AsyncFakeDownload(impl)),
+        request,
+        max_timeout_ms=100_000,
+        poll_interval_s=0,
+    )
+    with pytest.raises(NetworkError, match="浏览器下载超时.*整块下载超时"):
+        session.download_item(_file_item("Lecture.pdf"), tmp_path, False)
+    assert impl.elapsed == 100 and impl.canceled and impl.deleted
+    assert request.timeouts == [("fetch", downloader.PROBE_TIMEOUT_MS), ("get", 205_785)]
+    assert not list(tmp_path.rglob("*.part"))
+
+
 def test_browser_download_stall_timeout_cancels_and_falls_back(tmp_path: Path) -> None:
     """浏览器下载无进度卡死时必须触发停滞超时、取消 Chrome 下载并回退兜底通道。"""
     from bb_sync.blackboard.downloader import DownloadSession
@@ -1357,9 +1965,9 @@ def test_sync_course_continues_after_single_file_download_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """单文件超时失败只记失败告警，不能阻断同门课程后续文件的正常同步。"""
-    from bb_sync.blackboard import scraper
+    from bb_sync.blackboard import content
     from bb_sync.blackboard.downloader import DownloadSession
-    from bb_sync.blackboard.models import Course, FileItem, SyncStats
+    from bb_sync.blackboard.models import ContentScan, Course, FileItem, SyncStats
     from bb_sync.core.config import Settings
     from bb_sync.core.output import Console
     from bb_sync.core.service import SyncOptions, sync_course
@@ -1376,11 +1984,10 @@ def test_sync_course_continues_after_single_file_download_timeout(
     )
     ok_body = b"%PDF-1.7\nlecture 6 ok\n"
 
-    monkeypatch.setattr(scraper, "collect_menu_links", lambda page, course: [("u", "Content")])
     monkeypatch.setattr(
-        scraper,
-        "find_files",
-        lambda *args, **kwargs: [item_stuck, item_ok],
+        content,
+        "scan_content_tree",
+        lambda *args, **kwargs: ContentScan(files=[item_stuck, item_ok], pages=1),
     )
 
     class _PerUrlRequest:
@@ -1474,7 +2081,7 @@ def test_async_download_and_dispose_propagate_target_closed(tmp_path: Path) -> N
 
 
 def test_api_response_disposed_in_all_request_paths(tmp_path: Path) -> None:
-    """HEAD 探测、Range 嗅探、Range 版本确认与兜底 GET 无论成功失败都必须 dispose。"""
+    """HEAD 探测、Range 嗅探与完整 GET 无论成功失败都必须 dispose。"""
     from bb_sync.blackboard.downloader import DownloadSession
 
     head_resp = _DisposableAPIResponse(headers={"etag": '"v1"', "content-length": "16"})
@@ -1487,7 +2094,7 @@ def test_api_response_disposed_in_all_request_paths(tmp_path: Path) -> None:
     status, _ = session.download_item(_file_item("Topic1.pdf"), tmp_path, dry_run=False)
     assert status == "downloaded"
     assert head_resp.disposed == 1
-    assert get_resp.disposed == 1  # _confirm_get_headers
+    assert get_resp.disposed == 1
 
     # _peek_head 与 _try_buffered 即使 body() 抛异常也要 dispose
     peek_resp = _DisposableAPIResponse(body_error=RuntimeError("read broken"))
@@ -1501,11 +2108,14 @@ def test_api_response_disposed_in_all_request_paths(tmp_path: Path) -> None:
     assert buffered_resp.disposed == 1
 
 
-def test_browser_validators_skip_range_get_when_accept_ranges_none(tmp_path: Path) -> None:
+def test_browser_validators_skip_range_get_when_accept_ranges_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """HEAD 已声明 Accept-Ranges: none 时跳过确认 GET，避免把大文件再整包拉一遍。"""
     from bb_sync.blackboard.downloader import DownloadSession, _read_version, _version_path
 
     body = b"%PDF-1.7\nno range server\n"
+    monkeypatch.setattr("bb_sync.blackboard.downloader.LARGE_FILE_NOTICE_BYTES", len(body))
     head = _DisposableAPIResponse(
         headers={
             "content-length": str(len(body)),
@@ -1522,7 +2132,7 @@ def test_browser_validators_skip_range_get_when_accept_ranges_none(tmp_path: Pat
     assert status == "downloaded"
     assert [call[0] for call in request.calls] == ["fetch"]
     record = _read_version(_version_path(tmp_path, item.url))
-    assert record is not None and record["etag"] == '"v-head"'
+    assert record is not None and record["etag"] == '"v-head"' and not record["verified"]
 
 
 def test_buffered_timeout_scales_with_file_size(tmp_path: Path) -> None:
@@ -1716,13 +2326,14 @@ def test_cleanup_stale_parts_removes_only_stale_bb_sync_parts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """仅清理超过阈值的 .bb-sync-*.part 孤儿分片，保留新鲜分片、非前缀分片与 .git 内文件；dry-run 不删除。"""
-    from bb_sync.blackboard import scraper
+    from bb_sync.blackboard import content
     from bb_sync.blackboard.downloader import (
         STALE_PART_AGE_S,
         DownloadSession,
         cleanup_stale_parts,
     )
-    from bb_sync.blackboard.models import Course, SyncStats
+    from bb_sync.blackboard.models import ContentScan, Course, SyncStats
+    from bb_sync.core import course_dirs
     from bb_sync.core.config import Settings
     from bb_sync.core.output import Console
     from bb_sync.core.service import SyncOptions, sync_course
@@ -1731,6 +2342,9 @@ def test_cleanup_stale_parts_removes_only_stale_bb_sync_parts(
     old_mtime = now - (STALE_PART_AGE_S + 120)
     fresh_mtime = now - 30
 
+    course = Course(bb_id="_1_1", title="MDS5110:NLP")
+    tmp_path = tmp_path / "course"
+    course_dirs.claim(tmp_path, course)
     lectures = tmp_path / "lectures"
     lectures.mkdir()
     stale_part = lectures / ".bb-sync-old1.part"
@@ -1752,8 +2366,7 @@ def test_cleanup_stale_parts_removes_only_stale_bb_sync_parts(
         os.utime(p, (mtime, mtime))
 
     # dry-run 同步不能清理任何文件
-    monkeypatch.setattr(scraper, "collect_menu_links", lambda page, course: [])
-    course = Course(bb_id="_1_1", title="MDS5110:NLP")
+    monkeypatch.setattr(content, "scan_content_tree", lambda *a, **kw: ContentScan(pages=1))
     dry_opts = SyncOptions(
         settings=Settings(),
         config_path=tmp_path / "config.yaml",

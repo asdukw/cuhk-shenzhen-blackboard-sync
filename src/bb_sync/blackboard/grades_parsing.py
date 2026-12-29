@@ -28,8 +28,10 @@ from bb_sync.blackboard.models import (
 )
 from bb_sync.blackboard.status_parsing import normalize_status, status_label
 
+DUE_LABEL = re.compile(r"^(?:due\b(?:\s+date)?|截止(?:时间|日期)?|到期日)\s*[:：]?\s*", re.I)
+
 #: 空分数 / 未评分页面文案；出现这些时不把它当成真实得分。
-_BLANK_SCORES = frozenset(
+BLANK_SCORES = frozenset(
     {
         "",
         "-",
@@ -96,38 +98,6 @@ _TERM_SINGLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: 月份前三字母 → 月号（与公告解析一致的容错策略）。
-_MONTH_BY_PREFIX = {
-    "jan": 1,
-    "feb": 2,
-    "mar": 3,
-    "apr": 4,
-    "may": 5,
-    "jun": 6,
-    "jul": 7,
-    "aug": 8,
-    "sep": 9,
-    "oct": 10,
-    "nov": 11,
-    "dec": 12,
-}
-_MONTH_DAY_RE = re.compile(
-    r"\b(?P<month>[A-Za-z]{3,12})\.?[ \t]+(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)"
-    r"(?:\s*,?\s*(?P<year>\d{4})(?!\d))?",
-    re.IGNORECASE,
-)
-_DAY_MONTH_RE = re.compile(
-    r"\b(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d)\s+(?P<month>[A-Za-z]{3,12})\.?"
-    r"(?:\s*,?\s*(?P<year>\d{4})(?!\d))?",
-    re.IGNORECASE,
-)
-_ISO_DATE_RE = re.compile(r"(?P<year>\d{4})[-/](?P<month>\d{1,2})[-/](?P<day>\d{1,2})")
-_SLASH_DATE_RE = re.compile(r"(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{2,4})")
-_CN_DATE_RE = re.compile(
-    r"(?:(?P<year>\d{4})\s*年\s*)?(?P<month>\d{1,2})\s*月\s*(?P<day>\d{1,2})\s*日"
-)
-
-
 #: 页面 Total 与可见已评分项之和的容差（分）；浮点与四舍五入误差不触发提示。
 TOTAL_TOLERANCE = 0.5
 
@@ -155,7 +125,7 @@ def _strip_prefix(text: str, prefixes: Sequence[str]) -> str:
 
 def is_blank_score(value: str) -> bool:
     """页面上的得分是否是「没有分数」的占位。"""
-    return _clean(value).casefold() in _BLANK_SCORES
+    return _clean(value).casefold() in BLANK_SCORES
 
 
 def parse_published_flag(value: object) -> bool | None:
@@ -244,7 +214,7 @@ def parse_grade_item(raw: Mapping[str, object], course: Course) -> GradeItem | N
         points_possible=_clean(raw.get("points_possible")),
         weight=_strip_prefix(_clean(raw.get("weight")), _WEIGHT_PREFIXES),
         category=_strip_prefix(_clean(raw.get("category")), _CATEGORY_PREFIXES),
-        due_text=_strip_prefix(_clean(raw.get("due_text")), ("due:", "due", "截止:", "截止")),
+        due_text=DUE_LABEL.sub("", _clean(raw.get("due_text"))),
         last_activity=_clean(raw.get("last_activity")),
         published=_published(raw.get("published"), grade),
         feedback=_clean(raw.get("feedback")),
@@ -338,35 +308,10 @@ def parse_term_start(course_title: str) -> date | None:
 
 
 def parse_grade_due_date(text: str) -> date | None:
-    """解析 My Grades 截止文本里的日期；缺少年份或无法识别时返回 ``None``。"""
-    cleaned = _clean(text)
-    if not cleaned:
-        return None
-    for pattern in (_ISO_DATE_RE, _SLASH_DATE_RE, _CN_DATE_RE):
-        match = pattern.search(cleaned)
-        if match is None:
-            continue
-        year_raw = match.group("year")
-        if not year_raw:
-            return None
-        year = int(year_raw)
-        if year < 100:
-            year += 2000
-        try:
-            return date(year, int(match.group("month")), int(match.group("day")))
-        except ValueError:
-            return None
-    for pattern in (_MONTH_DAY_RE, _DAY_MONTH_RE):
-        for match in pattern.finditer(cleaned):
-            month = _MONTH_BY_PREFIX.get(match.group("month")[:3].casefold())
-            year_raw = match.group("year")
-            if month is None or not year_raw:
-                continue
-            try:
-                return date(int(year_raw), month, int(match.group("day")))
-            except ValueError:
-                continue
-    return None
+    """与待办共用明确日期的判定。多日期、缺年均不得凭首个日期认定是旧学期。"""
+    from bb_sync.blackboard.announcements import parse_due_date
+
+    return parse_due_date(_clean(text))
 
 
 def is_stale_upcoming(item: GradeItem, term_start: date | None) -> bool:
@@ -379,11 +324,22 @@ def is_stale_upcoming(item: GradeItem, term_start: date | None) -> bool:
     3. 未公布且没有真实分数（空串、``-`` 等占位）；
     4. 截止日期可解析，且严格早于本学期起点。
     """
-    if term_start is None or item.status != "upcoming":
+    return stale_deadline(
+        item.due_text,
+        term_start,
+        status=item.status,
+        published=item.published,
+        has_grade=not is_blank_score(item.grade),
+    )
+
+
+def stale_deadline(
+    text: str, term_start: date | None, *, status: str, published: bool, has_grade: bool
+) -> bool:
+    """待办与成绩使用相同的排除条件。只有明确早于本学期的未评分行才可排除。"""
+    if term_start is None or status != "upcoming" or published or has_grade:
         return False
-    if item.published or not is_blank_score(item.grade):
-        return False
-    due = parse_grade_due_date(item.due_text)
+    due = parse_grade_due_date(text)
     return due is not None and due < term_start
 
 

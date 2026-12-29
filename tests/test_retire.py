@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from bb_sync import paths
-from bb_sync.blackboard.models import Course, DueItem, FileItem, StaleCourse, SyncStats
+from bb_sync.blackboard.models import ContentScan, Course, DueItem, FileItem, StaleCourse, SyncStats
 from bb_sync.core import activity, config_store, service
 from bb_sync.core.config import DEFAULT_CONFIG_TEXT, Settings, load_settings
 from bb_sync.core.errors import ConfigError, NotFoundError, UsageError
@@ -420,23 +420,17 @@ def _patch_fake_sync_pipeline(
     monkeypatch.setattr(
         service,
         "_load_announcements",
-        lambda page, active, console: (
+        lambda page, active, console, ambiguous, **kw: (
             {c.bb_id: [] for c in active} if announcements is None else announcements
         ),
     )
 
-    def _fake_menu(_page, course: Course):
+    def _scan(_page, course: Course, **kwargs):
         synced_courses.append(course.code or course.title)
-        return [("https://bb/area", "Lectures")]
+        return ContentScan(pages=1, files=(files_by_course or {}).get(synced_courses[-1], []))
 
-    monkeypatch.setattr(service.scraper, "collect_menu_links", _fake_menu)
-    monkeypatch.setattr(
-        service.scraper,
-        "find_files",
-        lambda page, area_url, area_name, *args, **kwargs: (files_by_course or {}).get(
-            synced_courses[-1], []
-        ),
-    )
+    monkeypatch.setattr(service.content, "scan_content_tree", _scan)
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
 
     class _FakeDownloadSession:
         def __init__(self, *_args, **_kwargs) -> None:
@@ -455,7 +449,9 @@ def _patch_fake_sync_pipeline(
             item for item in (due_items or []) if item.course_id == course.bb_id
         ],
     )
-    monkeypatch.setattr(service.scraper, "parse_announcement_due_items", lambda entries, course: [])
+    monkeypatch.setattr(
+        service.scraper, "parse_announcement_due_items", lambda entries, course, **kwargs: []
+    )
     monkeypatch.setattr(
         service.status_scraper,
         "scrape_course_status",
@@ -611,9 +607,13 @@ def test_run_stale_reminder_text_quiet_and_json(
     text_res = cli(["run"])
     assert text_res.exit_code == 0
     assert text_res.stdout == ""
-    assert "提示：以下课程已超过 30 天无更新且无未到期任务：" in text_res.stderr
+    assert "提示：以下课程已超过 30 天无更新" in text_res.stderr
+    assert "请先核对纸质版等交付要求" in text_res.stderr
+    assert "无未到期任务" not in text_res.stderr
     assert "CSC1001" in text_res.stderr
-    assert "bb-sync course retire CSC1001" in text_res.stderr
+    hint = " ".join(text_res.stderr.split("提示：以下课程")[-1].split())
+    assert c_old.title in hint
+    assert "bb-sync course retire _1_1" in hint
     assert paths.activity_file().exists()
 
     # 2) --quiet 模式：退役提示静默
@@ -632,6 +632,80 @@ def test_run_stale_reminder_text_quiet_and_json(
     assert stale["course_id"] == "_1_1"
     assert stale["last_activity_at"] == "2026-07-01"
     assert stale["inactive_days"] >= 30
+
+
+def test_same_code_retire_hint_only_retires_the_old_term(cli, courses, tmp_path, monkeypatch):
+    """采纳实际提示后，同码在修课及其待办在全新根目录中也必须可见。"""
+    old = Course("_1_1", "CSC5010: ML Term 1")
+    current = Course("_2_1", "CSC5010: ML Term 2")
+    other = Course("_3_1", "CEC5000")
+    task = DueItem(current.bb_id, current.code, current.title, "Homework 1", date(2098, 1, 1))
+    _patch_fake_sync_pipeline(
+        monkeypatch,
+        [old, current, other],
+        announcements={
+            old.bb_id: [{"title": "Notice", "posted_on": "Posted on: July 1, 2020"}],
+            current.bb_id: [],
+            other.bb_id: [],
+        },
+        due_items=[task],
+    )
+    result = cli(["run"])
+    assert result.exit_code == 0, result.stderr
+    hint = " ".join(result.stderr.split("提示：以下课程")[-1].split())
+    assert old.title in hint and current.title not in hint
+    target = hint.split("bb-sync course retire ")[1].split()[0]
+    assert target == old.bb_id
+    assert cli(["--json", "course", "retire", target]).json()["added"] == [old.bb_id]
+    data = cli(["--json", "due", "--root", str(tmp_path / "fresh")]).json()
+    assert data["due_complete"]
+    assert [r["course_id"] for r in data["due_coverage"]] == [current.bb_id, other.bb_id]
+    [kept] = data["items"]
+    assert (kept["course_id"], kept["title"]) == (current.bb_id, task.title)
+
+
+@pytest.mark.parametrize("recheck", [False, True])
+def test_failed_attachment_defers_retirement_for_only_its_course(
+    cli, courses, monkeypatch, recheck
+):
+    """下载失败不等于没有更新，另一门课仍可独立提示退役。"""
+    from dataclasses import replace
+
+    from conftest import paper_entry
+
+    first, other = courses
+    notices = [{"title": "Notice", "posted_on": "Posted on: July 1, 2020"}]
+    files = [FileItem("new.pdf", "/new", "lectures")]
+    _patch_fake_sync_pipeline(
+        monkeypatch,
+        courses,
+        announcements={c.bb_id: notices for c in courses},
+        files_by_course={first.code: files},
+        download_status="failed",
+    )
+    if recheck:
+        # 首读遗漏上次已知的论文，复查找回论文，并首次发现新附件。
+        paper = paper_entry(first)
+        paper = replace(paper, body_text=paper.body_text.replace("2026", "2020"))
+        scans = iter(
+            [
+                ContentScan(pages=1, entries=[paper]),
+                ContentScan(pages=1),
+                ContentScan(pages=1, entries=[paper], files=files),
+            ]
+        )
+        monkeypatch.setattr(
+            service.content,
+            "scan_content_tree",
+            lambda page, c, **kw: next(scans) if c.bb_id == first.bb_id else ContentScan(pages=1),
+        )
+        assert cli(["--json", "due"]).json()["due_file_status"] == "written"
+    result = cli(["--json", "run"])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    assert data["failed"] == 1 and data["due_complete"]
+    assert data["due_coverage"][0]["content_rechecks"] == int(recheck)
+    assert [c["course_id"] for c in data["stale_courses"]] == [other.bb_id]
 
 
 def test_cli_include_retired_flag_forwarded_to_services(
@@ -792,6 +866,55 @@ def test_course_list_marks_retired_in_table_and_json(
     ]
 
 
+@pytest.mark.parametrize("mode", ["auto", "explicit", "duplicate"])
+@pytest.mark.parametrize("command", ["run", "due", "status", "grades"])
+def test_retired_folder_matches_course_list(cli, courses, config_file, monkeypatch, mode, command):
+    """各次读取必须拿到新对象，不能复用 course list 已经填好的 slug。"""
+    from bb_sync.blackboard.models import CourseGrades
+
+    first = "CSC5010: Machine Learning 1"
+    second = "CSC5010: Machine Learning 2" if mode == "duplicate" else "CEC5000"
+    if mode == "explicit":
+        config_file.write_text("root: .\ninclude: all\ncourse_dirs: {CSC5010: ML}\n")
+    monkeypatch.setattr(
+        service.scraper,
+        "scrape_courses",
+        lambda *a: [Course("_1_1", first), Course("_2_1", second)],
+    )
+    checked = []
+
+    def status(page, c, console):
+        checked.append(c.bb_id)
+        return []
+
+    monkeypatch.setattr(service.status_scraper, "scrape_course_status", status)
+    monkeypatch.setattr(
+        service.grades_scraper,
+        "scrape_course_grades",
+        lambda page, c, *a, **kw: CourseGrades(c.bb_id, c.code, c.title),
+    )
+    listing = ["--json", "course", "list"]
+    old, active = cli(listing).json()
+    folder = old["folder"]
+    assert folder != old["code"] and folder != active["folder"]
+    if mode == "explicit":
+        assert folder == "ML"
+    assert cli(["course", "retire", folder]).exit_code == 0
+    assert [c["retired"] for c in cli(listing).json()] == [True, False]
+    before = config_file.read_bytes()
+    for extra, expected in [([], ["_2_1"]), (["--include-retired"], ["_1_1", "_2_1"])]:
+        checked.clear()
+        result = cli(["--json", command, *extra])
+        assert result.exit_code == 0, result.stderr
+        data = result.json()
+        if command == "status":
+            assert checked == expected
+        else:
+            rows = data["courses" if command == "grades" else "due_coverage"]
+            assert [row["course_id"] for row in rows] == expected
+    assert config_file.read_bytes() == before
+
+
 def test_course_help_exposes_subcommands_and_multiline_examples(cli) -> None:
     result = cli(["course", "--help"])
     assert result.exit_code == 0
@@ -835,3 +958,227 @@ def test_activity_and_course_retire_do_not_import_playwright(tmp_path: Path) -> 
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+def test_retiring_a_course_protects_previous_due_file(
+    cli, command, courses, config_file, tmp_path, monkeypatch
+):
+    from conftest import sample_task
+
+    monkeypatch.setattr(
+        service.scraper,
+        "scrape_due_items",
+        lambda page, c, console: [sample_task(c, "HW " + c.code)],
+    )
+    args = ["--json", command, "--root", str(tmp_path)]
+    assert cli(args).json()["due_file_status"] == "written"
+    path = tmp_path / "due.md"
+    path.write_text(
+        path.read_text().replace("- [ ]", "- [x]") + "\n保留我的笔记。\n", encoding="utf-8"
+    )
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    config_file.write_text(
+        "root: .\ninclude: [CSC5010, CEC5000]\nretired: [CEC5000]\n", encoding="utf-8"
+    )
+    scoped = cli(args).json()
+    assert scoped["due_file_status"] == "skipped_scope"
+    assert not scoped["due_complete"]
+    assert len(scoped["due_coverage"]) == 1
+    missing = cli([*args, "--course", "CSC5010", "--course", "BAD1001"]).json()
+    assert missing["due_file_status"] == "skipped_incomplete"
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+    full = cli([*args, "--include-retired"]).json()
+    assert full["due_complete"] and len(full["due_coverage"]) == 2
+    assert path.read_text().count("\n- [x]") == 2
+    assert "保留我的笔记。" in path.read_text()
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("CSC5010: Writing (Term 1)", "CSC5010: Writing (Term 2)"),
+        ("CSC5010/MDS5122: Course", "MDS5122: ABC"),
+    ],
+)
+def test_retired_announcement_never_moves_to_an_active_course(
+    cli, command, courses, config_file, tmp_path, monkeypatch, first, second
+):
+    courses[:] = [Course("_1_1", first), Course("_2_1", second)]
+    config_file.write_text(yaml.safe_dump({"include": "all", "retired": [first]}))
+    notice = dict(
+        title="Assignment 1",
+        posted_to=first,
+        posted_on="December 11, 2026",
+        body_markdown="Assignment 1 due January 14, 2030.",
+    )
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: [notice])
+    args = ["--json", command, "--root", str(tmp_path)]
+    for filters in ([], ["--course", courses[1].code]):
+        partial = cli([*args, *filters]).json()
+        assert partial["due_complete"] and len(partial["due_coverage"]) == 1
+        assert not partial.get("items", partial.get("due_items"))
+        assert not list(tmp_path.glob("*/announcements.md"))
+    full = cli([*args, "--include-retired"]).json()
+    assert full["due_complete"]
+    assert [item["course_id"] for item in full.get("items", full.get("due_items"))] == ["_1_1"]
+    if command == "run":
+        assert [p.parent.name for p in tmp_path.glob("*/announcements.md")] == [courses[0].slug]
+
+
+def _assignment_notice(target: str, number: int) -> dict[str, str]:
+    return {
+        "title": f"Assignment {number}",
+        "posted_to": target,
+        "posted_on": "December 11, 2026",
+        "body_markdown": f"Assignment {number} due January 14, 2030.",
+    }
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize("scope", ["course", "include", "retired_all", "retired_course"])
+def test_scope_keeps_exact_announcement_owner(
+    cli, command, scope, courses, config_file, tmp_path, monkeypatch
+):
+    """筛选不能把交叉课或已不在目录中的退役课公告转给另一门同码课。"""
+    if scope.startswith("retired"):
+        other = "CSC5010: Writing (Term 1)"
+        active = Course("_2_1", "CSC5010: Writing (Term 2)")
+        courses[:] = [active]
+        config_file.write_text(yaml.safe_dump({"include": "all", "retired": [other]}))
+    else:
+        other = "CSC5010/MDS5122: Linear Algebra"
+        active = Course("_2_1", "MDS5122: Robotics")
+        courses[:] = [Course("_1_1", other), active]
+        if scope == "include":
+            config_file.write_text(yaml.safe_dump({"include": [active.code]}))
+    entries = [_assignment_notice(other, 1), _assignment_notice(active.title, 2)]
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: entries)
+    args = ["--json", command, "--root", str(tmp_path)]
+    if scope in ("course", "retired_course"):
+        args.extend(["--course", active.code])
+    result = cli(args).json()
+    assert result["due_complete"] and result["due_file_status"] == "written"
+    assert [row["course_id"] for row in result["due_coverage"]] == [active.bb_id]
+    items = result["items" if command == "due" else "due_items"]
+    assert [(t["course_id"], t["title"]) for t in items] == [(active.bb_id, "Assignment 2")]
+    paths_to_check = [tmp_path / "due.md"]
+    if command == "run":
+        paths_to_check.append(tmp_path / active.slug / "announcements.md")
+    for path in paths_to_check:
+        text = path.read_text(encoding="utf-8")
+        assert "Assignment 2" in text and "Assignment 1" not in text
+
+
+def test_scoped_run_preserves_cross_listed_course_files(cli, courses, tmp_path, monkeypatch):
+    """全量后再单课同步，清单的范围保护不能掩盖另一门课公告文件被污染。"""
+    from conftest import file_snapshot
+
+    other = Course("_1_1", "CSC5010/MDS5122: Linear Algebra")
+    selected = Course("_2_1", "MDS5122: Robotics")
+    courses[:] = [other, selected]
+    entries = [_assignment_notice(other.title, 1), _assignment_notice(selected.title, 2)]
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: entries)
+    args = ["--json", "run", "--root", str(tmp_path)]
+    assert cli(args).json()["due_complete"]
+    files = [tmp_path / "due.md", *(tmp_path / c.slug / "announcements.md" for c in courses)]
+    before = [file_snapshot(path) for path in files]
+    result = cli([*args, "--course", selected.code]).json()
+    assert not result["due_complete"] and result["due_file_status"] == "skipped_scope"
+    assert [file_snapshot(path) for path in files] == before
+    assert [t["title"] for t in result["due_items"]] == ["Assignment 2"]
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+def test_rechecked_announcement_stays_with_retired_owner(
+    cli, command, courses, config_file, tmp_path, monkeypatch
+):
+    courses[:] = [Course("_1_1", "CSC5010: Writing 1"), Course("_2_1", "CSC5010: Writing 2")]
+    config_file.write_text(yaml.safe_dump({"include": "all", "retired": [courses[0].title]}))
+    notice = dict(
+        title="Assignment 1",
+        posted_to=courses[1].title,
+        posted_on="December 11, 2026",
+        body_markdown="Assignment 1 due January 14, 2030.",
+    )
+    readings = iter([[notice], [], [{**notice, "posted_to": courses[0].title}]])
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: next(readings))
+    args = ["--json", command, "--root", str(tmp_path)]
+    assert cli(args).json()["due_file_status"] == "written"
+    previous = (tmp_path / "due.md").read_bytes()
+    result = cli(args).json()
+    assert result["due_file_status"] == "skipped_incomplete"
+    assert result["due_coverage"][0]["announcement_rechecks"] == 1
+    assert previous == (tmp_path / "due.md").read_bytes()
+
+
+def test_grades_and_sync_use_same_course_directories(courses, tmp_path, monkeypatch):
+    from bb_sync.blackboard.models import CourseGrades
+
+    courses[:] = [Course("_1_1", "CSC5010: Writing 1"), Course("_2_1", "CSC5010: Writing 2")]
+    console = Console(quiet=True)
+    monkeypatch.setattr(
+        service.grades_scraper,
+        "scrape_course_grades",
+        lambda page, c, *a, **kw: CourseGrades(c.bb_id, c.code, c.title),
+    )
+    options = service.GradesOptions(console=console, write=True, root=tmp_path)
+    listed = service.list_courses(service.CourseListOptions(console=console, root=tmp_path))
+    folders = {c.bb_id: c.slug for c in listed}
+    assert len(set(folders.values())) == 2
+    assert all(c.bb_id in c.slug for c in listed)
+    results = service.collect_grades(options)
+    assert {item.course_id: Path(item.path).parent.name for item in results.courses} == folders
+    for item in results.courses:
+        assert item.course_title in Path(item.path).read_text()
+    options.retired = [courses[0].title]
+    (active,) = service.collect_grades(options).courses
+    assert Path(active.path).parent.name == folders["_2_1"]
+    service.run_sync(
+        service.SyncOptions(
+            settings=Settings(retired=options.retired),
+            config_path=tmp_path / "config.yaml",
+            root=tmp_path,
+            console=console,
+        )
+    )
+    assert courses[1].slug == folders["_2_1"]
+    options.retired = []
+    options.course_dirs = {"CSC5010": "single"}
+    with pytest.raises(ConfigError, match="课程目录冲突"):
+        service.collect_grades(options)
+    assert not (tmp_path / "single").exists()
+
+
+def test_previous_grades_only_course_is_not_overwritten(courses, tmp_path, monkeypatch):
+    from bb_sync.blackboard.models import CourseGrades
+
+    monkeypatch.setattr(
+        service.grades_scraper,
+        "scrape_course_grades",
+        lambda page, c, *a, **kw: CourseGrades(c.bb_id, c.code, c.title),
+    )
+    options = service.GradesOptions(console=Console(quiet=True), write=True, root=tmp_path)
+    courses[:] = [Course("_1_1", "CSC5010: Writing 1")]
+    first = Path(service.collect_grades(options).courses[0].path)
+    old = first.read_bytes()
+    courses[:] = [Course("_2_1", "CSC5010: Writing 2")]
+    second = Path(service.collect_grades(options).courses[0].path)
+    assert first != second and old == first.read_bytes()
+    assert courses[0].title in second.read_text()
+
+
+def test_status_all_active_courses_failed_after_retirement(courses, tmp_path, monkeypatch):
+    from bb_sync.core.errors import NetworkError
+
+    def fail(*args):
+        raise OSError("offline")
+
+    courses[:] = [Course("_1_1", "CSC5010: Active"), Course("_2_1", "CEC5000: Old")]
+    monkeypatch.setattr(service.status_scraper, "scrape_course_status", fail)
+    options = service.StatusOptions(
+        console=Console(quiet=True), root=tmp_path, retired=["CEC5000_Old"]
+    )
+    with pytest.raises(NetworkError, match="所有课程"):
+        service.collect_status(options)

@@ -11,16 +11,42 @@
 | `src/bb_sync/paths.py` | 运行时根目录 `BB_SYNC_HOME`（默认 `~/.bb-sync`）与 `config.yaml` 查找顺序 |
 | `src/bb_sync/creds.py` | 系统钥匙串（keyring）凭据读写与账号脱敏 |
 | `src/bb_sync/commands/` | 13 个子命令模块，按命令拆分：`run`、`due`、`doctor`、`config`、`auth`、`course`、`sis`、`submit`、`status`、`grades`、`cte`、`skill`、`browser` |
-| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步、待办与成绩编排）、`due`（`due.md` 合并与渲染）、`grades`（`grades.md` 渲染与原子写入）、`weights`（配置权重归因与加权估算）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（`gh` 风格非阻塞更新检查：24 小时缓存、后台刷新、安装方式检测与 stderr 升级提示） |
-| `src/bb_sync/blackboard/` | Blackboard 站点交互：`login`（ADFS SSO）、`scraper`（课程、内容区、公告与待办抓取）、`downloader`（版本核验、冲突保护与流式下载）、`submitter`（作业上传与 Start New 追加提交）、`status`（My Grades 与提交回执查询）、`grades`（My Grades 成绩与总评只读抓取）、`grades_parsing`（成绩纯解析）、`models`（领域模型与序列化） |
-| `src/bb_sync/sis/` | SIS 站点交互：`client`（VPN + ADFS 登录、Class Search 与 Shopping Cart 操作）、`parsing`（页面解析与拒收提示）、`models`（查询与购物车模型） |
-| `src/bb_sync/octe/` | OCTE 评教交互：`client`（复用 ADFS 登录态调用 `/admin-api/cte/**`）、`survey`（问卷答卷与提交负载构建） |
-| `src/bb_sync/browser/launcher.py` | 本机 Chrome / Edge 探测、分离启动、CDP 接入、隔离 profile、多进程会话租约与控制锁 |
+| `src/bb_sync/core/` | 核心服务与基础组件：`config`（分层加载）、`config_store`（行级 YAML 编辑）、`service`（同步、待办与成绩编排）、`course_dirs`（目录归属与写入检查）、`activity`（课程活跃度与退役过滤）、`due`（`due.md` 合并与渲染）、`grades`（`grades.md` 渲染与原子写入）、`weights`（配置权重归因与加权估算）、`status`（提交状态解析）、`skill`（随包技能安装与哈希校验）、`doctor`（环境体检）、`output`（`Console` 与 16 色语义色板）、`errors`（异常体系与退出码）、`help`（帮助样式）、`update`（`gh` 风格非阻塞更新检查：24 小时缓存、后台刷新、安装方式检测与 stderr 升级提示） |
+| `src/bb_sync/blackboard/` | Blackboard 站点交互：`login`（ADFS SSO）、`scraper`（课程、内容区、公告与待办抓取）、`announcements`（公告解析、课程分发与 Markdown 渲染）、`downloader`（版本核验、冲突保护与流式下载）、`submitter`（作业上传与 Start New 追加提交）、`status` / `status_parsing`（My Grades 与提交回执查询和解析）、`gradebook`（My Grades 页面快照与课程校验）、`grades`（成绩与总评只读抓取）、`grades_parsing`（成绩纯解析）、`models`（领域模型与序列化） |
+| `src/bb_sync/sis/` | SIS 站点交互：`client`（兼容入口）、`service`（查询与购物车编排）、`session`（VPN + ADFS 登录）、`search`（Class Search）、`cart`（Shopping Cart 操作）、`parsing`（页面解析与拒收提示）、`models`（查询与购物车模型） |
+| `src/bb_sync/octe/` | OCTE 评教交互：`service`（评教编排）、`client`（复用 ADFS 登录态调用 `/admin-api/cte/**`）、`survey`（问卷答卷与提交负载构建） |
+| `src/bb_sync/browser/` | `launcher`（本机 Chrome / Edge 探测、分离启动、CDP 接入、隔离 profile 和标签页）、`leases`（多进程租约与控制锁）、`adfs`（共用登录流程） |
 | `src/bb_sync/browser/errors.py` | 基于 MRO 类名与模块前缀识别 Playwright `TargetClosedError`，运行期不导入 Playwright |
 | `skills/bb-sync/` | 随包分发的 agent skill 规范源；Hatch 构建 wheel 时通过 `pyproject.toml` 复制到 `bb_sync/skills/bb-sync` |
 | `tests/` | 全离线测试套件，含 `conftest.py` 与按职责拆分的测试模块（完整清单见 [testing.md](testing.md)） |
 | `scripts/debug_*.py` | 连接真实站点的手工调试脚本，不属于自动化测试套件 |
 | `docs/` | 面向用户与贡献者的技术文档：`commands.md`、`config.md`、`scripting.md`、`architecture.md`、`testing.md` |
+
+## 待办扫描与写入保护
+
+`core.service` 编排 `run` 和 `due` 的扫描。课程模块仍在加载时，仅凭侧栏链接无法确认范围。退役过滤和临时指定课程都可能缩小扫描范围。若遗漏旧清单中的课程，保留该文件。明确指定的课程在 Blackboard 上找不到时，也不能按空课处理。
+
+列课和各扫描命令按完整课程列表分配目录和识别退役标识，再筛选目标课程。只读规划不创建文件。同一 `BB_SYNC_HOME` 下的进程在创建课程归属标记和写入成绩时，按最终目录取得同一把锁，在锁内复查课程 ID。网络访问不占用这把锁。不要让不同配置根目录的进程并发写入同一输出目录。活动记录分别保存日期与交付要求的摘要，复查新增附件时的下载失败同样会抑制本课退役提醒。
+
+全局公告首读与复查共用完整课程目录，先匹配投递标题，再按唯一课程代码归属。即使只选一门课，其他课程仍参与归属判断。如果公告投递标题与已消失的退役课全名一致，或投递学期与唯一候选课程的学期明确冲突，程序不会按课号转交公告。复查只剩归属不明的公告时，保留相关课程的旧公告和原清单，不能按空组处理。只有本轮选中的课程才会进入待办和公告文件。
+
+判断课程是否仍有未来任务时，检查单日截止、交付区间和各来源的候选日期。自动生成的成绩与公告文件不计入课件更新。
+
+### 主页与目录
+
+`service._HomeTodos` 按课程 ID 暂存本轮 To Do 结果。首次进入课程主页时，`content._read_menu` 同时记录已见目录。两者分别判断快照是否完整。菜单重新导航时也复核 To Do，延续原来的行数、时刻和点击记录。菜单导航失败时仍可单独读取 To Do。首页直达本课目录时，菜单在取样前后核对站点、课程和目录 ID，To Do 仍须在课程主页读取。复查 Content 正文只遍历目录，不重置 To Do 的重试预算。
+
+`scraper.list_snapshot` 判断首屏加载时间与空提示可见性。目录显示空提示时，至少等首屏加载满 3 秒再确认连续快照。`retry.stable_view` 检查快照是否稳定，`ReadCoverage` 在局部重试间保留已见条目、未确认分组和尝试过的折叠组。公告按类型比较去重后的场次和作业数，避免同一天的多项中漏掉一项。
+
+To Do 逐组核对行数，缺少计数的空组不能默认算作零项。仅在课程主页识别到已知时间分组、明确正计数和唯一受控空列表时才尝试展开。悬停后，在同一浏览器调用内核对原按钮、受控列表、标题、点击处理器及实际遮挡，再触发展开。展开过的分组在同一页复查。
+
+### 任务与截止时间
+
+- `blackboard.events` 处理测验、考试场次和安排变更。`core.content_tasks`、`submission`、`project` 识别正文任务、交付步骤与项目阶段。扫描只读取 VeriGuide 入口，不进入提交流程。
+- `blackboard.gradebook` 为待办与成绩提供同一套课程校验、完整性判断和截止栏识别。读取前后核对同站同课，区分明确空态与尚未加载的页面。待办不改变筛选，不获取分数或教师反馈。课程学期明确时，浏览器只返回状态、公布标记和是否有分数，供 `grades_parsing` 判断旧学期遗留行。成绩命令在同一帧读取明细和总评，确认连续快照稳定且未缺项后才交给写入层。
+- `blackboard.columns` 读取评分列，`core.column_plan` 核对归属、数量和时间。评分列只能替代有独立证据的详情读取，不能仅凭标题新增作业。`blackboard.deadlines` 读取 My Grades 和详情，`core.deadline_time` 核对多来源截止时间。
+- 旧清单中的独立 My Grades 行若仍在同课稳定页面上、符合旧学期未评分排除条件，并且原题、日期、时刻均可唯一对应，允许迁移。仅凭名称或日期已过不能解除保护。复读公告或成绩页时发现截止候选或秒级精度缺失，按来源不完整处理。
+- `core.due` 在写入前重新核对磁盘清单。扫描不完整时保留原文件，正常更新时迁移已确认的勾选并保留生成区外的笔记。脚本应按[待办扫描状态](scripting.md#待办扫描状态)决定能否使用本轮结果。
 
 ## 输出通道约定
 
@@ -91,6 +117,8 @@
 
 源码位置：`src/bb_sync/browser/launcher.py`、`src/bb_sync/browser/errors.py`。
 
+服务层通过 `launcher.open_page` 统一管理浏览器租约、Playwright 会话与独占标签页，按逆序释放资源。
+
 `connect(p, session)` 作为上下文管理器使用，必须置于 `with sync_playwright() as p:` 块内。进入时通过 `ctx.new_page()` 为当前命令创建独立标签页，退出时仅关闭该命令自建的页面，保证 `page.close()` 在 Playwright 客户端退出前完成。
 
 `browser/errors.py` 通过异常类 MRO 中的 `TargetClosedError` 类名与 Playwright 模块前缀识别浏览器意外断开，不触发 Playwright 导入。下载探测、下载通道、同步编排、待办扫描、状态采集、提交回执与登录流程的容错边界遇到断线异常时一律向上传播，由 `cli.py` 顶层统一转换为 `EnvironmentError_`（退出码 7）并给出中文修复提示。
@@ -99,20 +127,30 @@
 
 源码位置：`src/bb_sync/blackboard/downloader.py`。
 
-附件下载分两步执行：`probe` 通过 `HEAD` 获取文件名、体积与版本标识（扩展名缺失或不可信时通过 `Range` 补读文件头嗅探）；实际下载优先触发浏览器原生 `<a download>` 流式落盘，首次失败后在当前会话熔断并回退到 `request.get` 整块读取。所有落盘先写入临时 `.part` 文件，校验完成后再通过 `os.replace` 原子替换。
+先通过 `HEAD` 探测文件名、体积和版本。缺少可信扩展名时用 `Range` 嗅探文件头。带版本标识且已知大小小于 10 MiB 的附件优先用一次完整 GET 同时取得正文和版本。其余附件优先通过浏览器原生下载流式写入。一个通道不可用时尝试另一通道，保留原生下载的连续失败保护。
+
+浏览器原生下载连续 60 秒无字节增长时取消。已知大小时按 32 KiB/s 估算总时限，默认最短 600 秒、最长 1,800 秒，大小未知时用 600 秒。显式总时限优先。启动失败或停滞时仍可回退到整块 GET。若原生下载触及总时限时已接收至少 10 MiB、尚未收完，且按平均速度预计无法在整块 GET 时限内从头下载，则只报告该文件失败，不熔断后续文件的原生通道。
+
+下载写入临时 `.part` 文件，不持有写入锁。校验完成后，同一课程的落盘和版本登记共用一个文件锁。先查其他来源，再复核目标的存在性、文件身份、时间戳和摘要。传输期间发生变化时保留原件，另存远端副本。新文件独占创建，只有可安全更新的已有版本才用 `os.replace` 替换。外部编辑器不受同步锁约束。
 
 版本记录保存在 `BB_SYNC_HOME/downloads/<sha256>.json`，按课程根目录与附件 URL 隔离，保存本地路径、文件大小、SHA-256 摘要以及 `ETag` / `Last-Modified`。同步按以下规则决策：
 
 | 本地文件状态 | 远端文件状态 | 处理行为 |
 | --- | --- | --- |
-| 未修改 | 未更新 | 跳过下载，仅发一次 `HEAD` |
-| 未修改 | 已更新 | 完整下载并校验后原子替换原文件 |
+| 未修改 | 已确认未更新 | 跳过正文下载 |
+| 未修改 | 已更新 | 完整下载并校验后原子替换。若多个来源共用原文件，改用独立路径 |
 | 已修改 | 未更新 | 保留本地修改，不覆盖 |
 | 已修改 | 已更新 | 保留本地修改，远端版本按 URL 摘要另存并输出警告 |
-| 无历史版本记录 | 内容一致 | 接管为已核验版本，写入版本记录 |
+| 本来源无历史版本记录 | 内容一致 | 无其他记录或与已登记的原文一致时可复用。若匹配的是另一来源的本地改稿，为本来源另存副本 |
 | 无历史版本记录 | 内容不同 | 保留原文件，远端版本按 URL 摘要另存并输出警告 |
 
-不同 URL 指向同一目标文件名且内容不同时，后续条目落盘到按 URL 摘要命名的稳定副本路径并写入各自版本记录，后续同步各自复用路径。下载校验拒绝三类异常响应：长度与 `Content-Length` 不符的文件、覆盖非 HTML 附件（含 `.csv` 等文本文件）的 HTML 登录拦截页、以及 `Content-Range` 未覆盖完整文件的 `206 Partial Content` 响应。版本缓存优先采信 `GET` 响应头；浏览器通道缺少响应头时通过一次 `Range: bytes=0-0` 请求确认 `GET` 侧版本标识。
+不同 URL 指向同一目标文件名且内容不同时，后续条目落盘到按 URL 摘要命名的稳定副本路径并写入各自版本记录，后续同步各自复用路径。下载校验拒绝三类异常响应：长度与 `Content-Length` 不符的文件、覆盖非 HTML 附件（含 `.csv` 等文本文件）的 HTML 登录拦截页、以及 `Content-Range` 未覆盖完整文件的 `206 Partial Content` 响应。
+
+只有完整正文和版本来自同一次 GET，且下次探测的标识仍一致时，才能跳过正文。单独的 HEAD、嗅探或 Range 响应不能证明浏览器下载到的版本。旧缓存缺少 `body_bound` 标记时仍可用于定位和保护本地修改，但需要重新核对正文。浏览器原生下载无法取得对应响应头时，再次同步可能重复下载大文件。
+
+已有原件和记录时，HEAD 与完整 GET 的标识发生冲突会阻止写入。HEAD 标识未变且没有体积变化证据时，无法绑定版本的不同正文另存待核对，原件和原记录保留。若预期非空却得到空响应，先尝试可用的备用通道。仍未取得正文时计入附件失败，不按真实空附件跳过。
+
+多个来源曾共用路径时，若磁盘内容属于另一来源，则恢复当前来源缺少的版本。课程根目录的 `grades.md`、`announcements.md` 和 `.bb-sync-course.json` 不参与附件去重。旧缓存指向这些文件时也会被忽略。
 
 ### 港中深站点操作边界
 

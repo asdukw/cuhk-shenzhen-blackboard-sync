@@ -315,29 +315,15 @@ class _GradesPage:
     def wait_for_selector(self, *args: object, **kwargs: object) -> None:
         return None
 
-    def evaluate(self, *args: object, **kwargs: object) -> None:
+    def evaluate(self, script: str) -> object:
+        if script == grades_scraper.gradebook.GRADES_VIEW:
+            return {"rows": self.rows, "totals": self.totals, "partial": False}
         if self.evaluate_error is not None:
             raise self.evaluate_error
+        return None
 
     def wait_for_timeout(self, *args: object, **kwargs: object) -> None:
         return None
-
-    def locator(self, selector: str):
-        rows = self.rows
-
-        class _Loc:
-            def __init__(self) -> None:
-                self.first = self
-
-            def count(self) -> int:
-                return len(rows)
-
-        return _Loc()
-
-    def eval_on_selector_all(self, selector: str, *args: object, **kwargs: object):
-        if selector == ".sortable_item_row":
-            return self.rows
-        return self.totals
 
 
 def test_scrape_course_grades_reads_rows_and_totals() -> None:
@@ -395,13 +381,14 @@ def test_scrape_course_grades_redirect_to_login_raises_auth_error() -> None:
 
 
 def test_grades_json_contract(cli, monkeypatch) -> None:
-    calls = _patch_service(monkeypatch)
+    calls = _patch_service(monkeypatch, courses=[_course(), Course("_2_1", "CEC5000: Essay")])
 
     result = cli(["--json", "grades", "--course", "CSC5010"])
 
     assert result.exit_code == 0, result.stderr
     payload = json.loads(result.stdout)
-    assert calls["include"] == ["CSC5010"]
+    assert calls["include"] == "all"
+    assert calls["requested"] == ["CSC5010"]
     assert payload["failed"] == 0
     assert payload["total"] == 2
     course = payload["courses"][0]
@@ -485,14 +472,18 @@ def test_grades_write_only_creates_grades_md_and_is_overwrite(
     course_dir = courses_root / "Custom_AI"
     course_dir.mkdir(parents=True)
     announcements = course_dir / "announcements.md"
-    announcements.write_text("keep me", encoding="utf-8")
 
     default = cli(["grades", "--course", "CSC5010"])
     assert default.exit_code == 0, default.stderr
     assert not (course_dir / "grades.md").exists()
 
     stale = course_dir / "grades.md"
-    stale.write_text("stale content", encoding="utf-8")
+    # 用同课已写入的旧报告验证更新。无归属的旧文件不得仅按目录名覆盖。
+    first = cli(["--json", "grades", "--course", "CSC5010", "--write"])
+    assert first.exit_code == 0 and _course().bb_id in stale.read_text(encoding="utf-8")
+    announcements.write_text("keep me", encoding="utf-8")
+    with stale.open("a", encoding="utf-8") as stream:
+        stream.write("stale content")
     wrote = cli(["--json", "grades", "--course", "CSC5010", "--write"])
 
     assert wrote.exit_code == 0, wrote.stderr
@@ -620,3 +611,103 @@ def test_grades_status_stats_models_remain_serializable() -> None:
     assert payload["courses"][0]["total"]["grade"] == "88"
     # ``status`` 的汇总结构保持原样，不被成绩模型污染。
     assert StatusStats().as_dict() == {"courses": [], "failed": 0, "total": 0, "items": []}
+
+
+@pytest.mark.parametrize(
+    "change", ["lost-row", "lost-total", "lost-grade", "late-redirect", "recover"]
+)
+def test_grade_snapshots_guard_previous_observations(change: str) -> None:
+    from bb_sync.core.errors import NetworkError
+    from bb_sync.core.output import Console
+
+    class _ChangingPage(_GradesPage):
+        reads = 0
+
+        def evaluate(self, script: str) -> object:
+            if script != grades_scraper.gradebook.GRADES_VIEW:
+                return super().evaluate(script)
+            self.reads += 1
+            first = self.reads == 1
+            if change == "late-redirect" and self.reads == 3:
+                self.url = self.url.replace("_18482_1", "_2_1")
+            rows = [{"title": "Lab", "grade": "82"}]
+            totals = [{"title": "Total", "grade": "82"}]
+            if not first:
+                if change == "lost-row":
+                    rows = []
+                elif change == "lost-total":
+                    totals = []
+                elif change == "lost-grade":
+                    rows[0]["grade"] = ""
+                elif change == "recover":
+                    rows[0]["grade"] = "84"
+                    totals[0]["grade"] = "84"
+            return {"rows": rows, "totals": totals, "partial": first}
+
+    page = _ChangingPage()
+    if change == "recover":
+        result = grades_scraper.scrape_course_grades(page, _course(), Console(quiet=True))  # type: ignore[arg-type]
+        assert result.total and result.total.grade == result.items[0].grade == "84"
+        assert page.reads == 4
+    else:
+        with pytest.raises(NetworkError):
+            grades_scraper.scrape_course_grades(page, _course(), Console(quiet=True))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("field", "reduced"),
+    [
+        ("grade", "-"),
+        ("due_text", "Due: 03/01/26 23:59"),
+        ("due_text", "Due: 03/01/26"),
+        ("due_text", "Due: None"),
+    ],
+)
+def test_grades_write_rejects_reduced_fields(
+    cli, courses, monkeypatch: pytest.MonkeyPatch, field: str, reduced: str
+) -> None:
+    """首帧已读到真实得分和秒级截止，后续稳定的残缺帧也不能覆盖旧成绩。"""
+    from contextlib import nullcontext
+
+    from bb_sync.core import service
+    from conftest import file_snapshot
+
+    courses[:] = [Course("_1_1", "2026-27 Term 1 TST1001")]
+    row: dict[str, object] = {
+        "title": "Lab",
+        "status_text": "Upcoming",
+        "published": "false",
+        "grade": "87",
+        "due_text": "Due: 03/01/26 23:59:58",
+    }
+    page = _GradesPage(rows=[row])
+    monkeypatch.setattr(service.launcher, "open_page", lambda *a, **kw: nullcontext(page))
+    args = ["--json", "grades", "--write"]
+    first = cli(args)
+    assert first.exit_code == 0, first.stderr
+    path = Path(first.json()["courses"][0]["path"])
+    before = file_snapshot(path)
+    assert b"87" in before[0] and b"23:59:58" in before[0]
+
+    evaluate = page.evaluate
+
+    def redraw(script: str) -> object:
+        frame = evaluate(script)
+        if script == grades_scraper.gradebook.GRADES_VIEW:
+            page.rows = [{**row, field: reduced}]
+        return frame
+
+    monkeypatch.setattr(page, "evaluate", redraw)
+    result = cli(args)
+    assert file_snapshot(path) == before
+    assert result.exit_code == 5 and "读取成绩失败" in result.stderr
+
+
+@pytest.mark.parametrize("label", ["Due Date:", "截止日期：", "到期日 "])
+def test_uncertain_dates_cannot_hide_a_current_grade(label: str) -> None:
+    course = Course("_1_1", "2026-27 Term 1 TST1001")
+    dates = "03/01/26 - 12/21/26"
+    result = parse_gradebook(
+        [{"title": "Quiz", "due_text": label + dates, "status_text": "Upcoming"}], course=course
+    )
+    assert result.hidden_stale == 0 and result.items[0].due_text == dates

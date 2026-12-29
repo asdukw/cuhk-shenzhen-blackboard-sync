@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>离线课程 · To Do</title>
+<link rel="icon" href="data:,">
+<body data-scenario="__CASE__">
+<main>
+  <h2>Past Due</h2>
+  <ul id="pastDueView"><li class="noItems">No past due items</li></ul>
+  <h2>To Do</h2>
+  <section id="dueView"><ul class="blockGroups"></ul></section>
+</main>
+<dialog>模拟遮罩，不能代替用户确认</dialog>
+<script>
+  const scenario = document.body.dataset.scenario;
+  const view = document.querySelector("#dueView");
+  const groups = view.querySelector("ul");
+  const row = n => `<li><a href="#task-${n}">Homework ${n}</a>
+    <span class="due">Due 04/15/2098</span></li>`;
+
+  function group(id, title, total, contents, collapsed = false) {
+    const li = document.createElement("li");
+    li.className = "blockGroup";
+    li.innerHTML = `<h3><button type="button" aria-controls="${id}"
+      aria-expanded="${!collapsed}">${title} <span class="newItemCount">(${total})</span>
+      </button></h3><ul id="${id}" ${collapsed ? "hidden" : ""}>${contents}</ul>`;
+    const button = li.querySelector("button");
+    const list = li.querySelector("ul");
+    button.onclick = () => {
+      list.hidden = !list.hidden;
+      button.setAttribute("aria-expanded", String(!list.hidden));
+      if (!list.hidden && !list.children.length && id === "future") {
+        list.setAttribute("aria-busy", "true");
+        setTimeout(() => {
+          list.innerHTML = row(2);
+          list.removeAttribute("aria-busy");
+        }, 120);
+      }
+    };
+    groups.append(li);
+    return li;
+  }
+
+  // 复查可能重新导航，不能让第二次加载抹掉首读中发生的误点。
+  document.body.dataset.clicks = sessionStorage.getItem("clicks") || "0";
+  document.addEventListener("click", () => {
+    document.body.dataset.clicks++;
+    sessionStorage.setItem("clicks", document.body.dataset.clicks);
+  }, true);
+  const first = () => group("week", "This Week", 1, row(1));
+  const second = () => group("future", "Future", 1, row(2));
+  function later(render) {
+    setTimeout(() => {
+      render();
+      document.body.dataset.finished = "true";
+    }, 1900);
+  }
+
+  switch (scenario) {
+    case "visible":
+    case "zero-group":
+      first();
+      second();
+      if (scenario === "zero-group") group("today", "Today", 0, "", true);
+      break;
+    case "hidden":
+    case "covered":
+    case "uncounted-hidden":
+    case "lazy":
+    case "uncounted":
+    case "hover-change":
+    case "delayed-change":
+    case "closed-modal":
+    case "blocked": {
+      first();
+      const loaded = ["hidden", "covered", "uncounted-hidden"].includes(scenario);
+      const button = group("future", "Future", 1, loaded ? row(2) : "", true).querySelector("button");
+      if (scenario === "uncounted" || scenario === "uncounted-hidden") {
+        button.querySelector(".newItemCount").remove();
+        button.setAttribute("aria-label", "Future (1)");
+      }
+      if (scenario === "delayed-change") {
+        button.addEventListener("mouseenter", () => {
+          setTimeout(() => {
+            button.firstChild.textContent = "Other action ";
+            button.setAttribute("aria-label", "Other action");
+            button.onclick = () => {};
+          }, 50);
+        }, {once: true});
+      }
+      if (scenario === "hover-change") {
+        button.addEventListener("mouseenter", () => {
+          button.setAttribute("aria-label", "Other action");
+          button.setAttribute("aria-expanded", "true");
+        });
+      }
+      const dialog = document.querySelector("dialog");
+      if (scenario === "closed-modal") dialog.setAttribute("aria-modal", "true");
+      if (scenario === "blocked" || scenario === "covered") dialog.showModal();
+      break;
+    }
+    case "declared":
+    case "stuck":
+      group("week", "This Week", 2, row(1));
+      if (scenario === "declared") {
+        later(() => document.querySelector("#week").insertAdjacentHTML("beforeend", row(2)));
+      }
+      break;
+    case "late-group":
+    case "busy":
+      first();
+      if (scenario === "busy") view.setAttribute("aria-busy", "true");
+      later(() => {
+        second();
+        view.removeAttribute("aria-busy");
+      });
+      break;
+    case "late-count": {
+      const week = first();
+      later(() => {
+        week.querySelector(".newItemCount").textContent = "(2)";
+        week.querySelector("ul").insertAdjacentHTML("beforeend", row(2));
+      });
+      break;
+    }
+    case "empty":
+    case "first-empty":
+    case "early-empty":
+      groups.innerHTML = '<li class="noItems">No upcoming items</li>';
+      if (scenario !== "empty") {
+        later(() => {
+          groups.replaceChildren();
+          first();
+          second();
+        });
+      }
+      break;
+    case "missing":
+      first();
+      break;
+    default:
+      throw new Error("未定义的离线场景");
+  }
+</script>
+</body>
+</html>

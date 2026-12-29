@@ -15,7 +15,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -46,10 +46,14 @@ def course_match_key(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().casefold()
 
 
+def is_course_code(value: str) -> bool:
+    return bool(_COURSE_CODE_RE.fullmatch(value))
+
+
 def normalize_course_identifier(raw: str) -> str:
     """规范化用户输入的课程标识：标准课程代码统一大写，其余保留原大小写并去首尾空白。"""
     cleaned = re.sub(r"\s+", " ", raw or "").strip()
-    if _COURSE_CODE_RE.match(cleaned):
+    if is_course_code(cleaned):
         return cleaned.upper()
     return cleaned
 
@@ -59,7 +63,14 @@ def matches_course(course: Course, identifier: str) -> bool:
     needle = course_match_key(identifier)
     if not needle:
         return False
-    candidates = (course.code, course.title, course.bb_id, course.slug)
+    if re.fullmatch(r"_\d+_1", needle):
+        return course.bb_id == needle
+    candidates = (
+        course.code,
+        course.title,
+        course.bb_id,
+        course.slug if course.slug_matches else "",
+    )
     return any(course_match_key(value) == needle for value in candidates if value)
 
 
@@ -99,6 +110,7 @@ class CourseActivityRecord:
     last_seen_at: str  # ISO 日期（YYYY-MM-DD）
     announcement_digest: str | None = None
     due_digest: str | None = None
+    content_digest: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -110,6 +122,7 @@ class CourseActivityRecord:
             "last_seen_at": self.last_seen_at,
             "announcement_digest": self.announcement_digest,
             "due_digest": self.due_digest,
+            "content_digest": self.content_digest,
         }
 
     @classmethod
@@ -136,6 +149,7 @@ class CourseActivityRecord:
         )
         ann_digest = raw.get("announcement_digest")
         due_digest = raw.get("due_digest")
+        content_digest = raw.get("content_digest")
         return cls(
             course_id=course_id,
             code=code,
@@ -145,6 +159,7 @@ class CourseActivityRecord:
             last_seen_at=last_seen_at,
             announcement_digest=ann_digest if isinstance(ann_digest, str) else None,
             due_digest=due_digest if isinstance(due_digest, str) else None,
+            content_digest=content_digest if isinstance(content_digest, str) else None,
         )
 
 
@@ -158,6 +173,7 @@ class CourseActivitySignal:
     due_items: list[DueItem] = field(default_factory=list)
     due_complete: bool = True
     local_material_date: date | None = None
+    download_failed: bool = False
 
 
 def parse_iso_date(value: str | None) -> date | None:
@@ -245,18 +261,51 @@ def _announcements_digest(entries: Sequence[dict[str, str]]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _due_key(item: DueItem) -> tuple[str, ...]:
+    """普通单日任务沿用旧摘要；核对来源或顺序变化不算课程更新。"""
+    day = item.due_date.isoformat() if item.due_date else ""
+    key = (item.title.strip(), day, item.due_text.strip(), item.kind)
+    alternatives = {
+        (stamp.day.isoformat() if stamp.day else "", stamp.time)
+        for stamp in item.deadline_evidence
+        if stamp.day or stamp.time
+    }
+    alternatives.discard((day, ""))
+    alternatives.discard((day, item.due_time))
+    if not (item.due_window or item.due_time or alternatives):
+        return key
+    window = "/".join(d.isoformat() for d in item.due_window or ())
+    return (*key, window, item.due_time, *(f"{d}T{t}" for d, t in sorted(alternatives)))
+
+
 def _due_digest(items: Sequence[DueItem]) -> str:
     """计算课程待办 / 作业 / 测验条目的稳定摘要，用于识别任务变化。"""
-    normalized = sorted(
-        (
-            item.title.strip(),
-            item.due_date.isoformat() if item.due_date else "",
-            item.due_text.strip(),
-            item.kind,
-        )
-        for item in items
-    )
+    normalized = sorted(_due_key(item) for item in items)
     raw = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _content_digest(items: Sequence[DueItem]) -> str:
+    """独立记录交付与要求，旧版只存日期摘要，首次补齐基线不算变更。"""
+
+    def normalized(lines: tuple[str, ...]) -> list[str]:
+        return sorted({" ".join(line.split()) for line in lines if line.strip()})
+
+    details = []
+    for item in items:
+        steps = item.content_snapshot.steps if item.content_snapshot else ()
+        if not (steps or item.requirements or item.deliverables):
+            continue
+        dates = sorted({(s.channel, str(s.day), str(s.end or ""), s.time) for s in steps})
+        details.append(
+            (
+                item.content_id or item.title.strip(),
+                normalized(item.deliverables),
+                normalized(item.requirements),
+                dates,
+            )
+        )
+    raw = json.dumps(sorted(details), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -276,19 +325,31 @@ def _latest_announcement_date(
     return latest
 
 
+def _deadline_dates(items: Sequence[DueItem]) -> Iterator[date]:
+    """日期区间、冲突待核对的任务可能没有单一截止日，退役判断保留所有候选日期。"""
+    for item in items:
+        if item.due_date is not None:
+            yield item.due_date
+        if item.due_window:
+            yield from item.due_window
+        for stamp in item.deadline_evidence:
+            if stamp.day is not None:
+                yield stamp.day
+        # 多份副本各有自己的交付区间时，无唯一的顶层截止日。
+        if item.content_snapshot:
+            for step in item.content_snapshot.steps:
+                yield step.day
+                if step.end:
+                    yield step.end
+
+
 def _latest_past_due_date(items: Sequence[DueItem], *, today: date) -> date | None:
     """提取不晚于 ``today`` 的最晚截止/考试日期，作为近期课程活动的历史信号。"""
-    latest: date | None = None
-    for item in items:
-        if item.due_date is None or item.due_date > today:
-            continue
-        if latest is None or item.due_date > latest:
-            latest = item.due_date
-    return latest
+    return max((day for day in _deadline_dates(items) if day <= today), default=None)
 
 
 def latest_course_material_date(course_dir: Path) -> date | None:
-    """扫描课程本地目录已有资料（排除 ``announcements.md`` 与 ``.part``）的最近修改日期。
+    """扫描课程本地目录已有资料（排除自动生成的公告、成绩与临时文件）的最近修改日期。
 
     仅用于首次为旧课程建立活跃度基线时的防误报参考：若用户升级前刚下载过课件，
     即使课程很久没发公告，也不会在首日被误判为长期未更新。
@@ -299,7 +360,12 @@ def latest_course_material_date(course_dir: Path) -> date | None:
     for path in course_dir.rglob("*"):
         if not path.is_file():
             continue
-        if path.name == "announcements.md" or path.name.endswith(".part"):
+        if (
+            path.name == "announcements.md"
+            or path == course_dir / "grades.md"
+            or path == course_dir / ".bb-sync-course.json"
+            or path.name.endswith(".part")
+        ):
             continue
         if _IGNORED_DIRS.intersection(path.parts):
             continue
@@ -313,8 +379,8 @@ def latest_course_material_date(course_dir: Path) -> date | None:
 
 
 def has_future_deadline(due_items: Sequence[DueItem], *, today: date) -> bool:
-    """判断课程是否存在尚未到期（``due_date >= today``）的未来 deadline。"""
-    return any(item.due_date is not None and item.due_date >= today for item in due_items)
+    """任一候选截止日期在今日或之后，暂不建议退役。"""
+    return any(day >= today for day in _deadline_dates(due_items))
 
 
 def update_course_activity(
@@ -348,8 +414,15 @@ def update_course_activity(
         if signal.due_complete
         else (existing.due_digest if existing else None)
     )
+    content_digest = (
+        _content_digest(signal.due_items)
+        if signal.due_complete
+        else (existing.content_digest if existing else None)
+    )
     latest_ann = _latest_announcement_date(signal.announcements, today=today)
-    latest_past_due = _latest_past_due_date(signal.due_items, today=today)
+    latest_past_due = (
+        _latest_past_due_date(signal.due_items, today=today) if signal.due_complete else None
+    )
 
     if existing is None:
         if signal.downloaded > 0:
@@ -375,10 +448,9 @@ def update_course_activity(
             and ann_digest != existing.announcement_digest
         ):
             candidates.append(today)
-        if (
-            signal.due_complete
-            and existing.due_digest is not None
-            and due_digest != existing.due_digest
+        if signal.due_complete and (
+            (existing.due_digest is not None and due_digest != existing.due_digest)
+            or (existing.content_digest is not None and content_digest != existing.content_digest)
         ):
             candidates.append(today)
         if latest_ann is not None:
@@ -397,6 +469,7 @@ def update_course_activity(
         last_seen_at=today_iso,
         announcement_digest=ann_digest,
         due_digest=due_digest,
+        content_digest=content_digest,
     )
 
 
@@ -417,8 +490,10 @@ def evaluate_courses(
 
     1. ``stale_days > 0``，且课程未在 ``retired``（也未在 ``excluded``）中；
     2. 距 ``last_activity_at`` 已达到或超过 ``stale_days`` 天；
-    3. 本轮待办扫描完整且该课程不存在尚未到期的未来 deadline（``due_date >= today``）。
+    3. 附件下载没有失败，待办扫描完整且没有尚未到期或无法确认日期的交付。
     """
+    from bb_sync.core.content_tasks import has_pending_delivery
+
     day = today or date.today()
     updated = dict(store)
     stale: list[StaleCourse] = []
@@ -433,9 +508,16 @@ def evaluate_courses(
             continue
         if is_course_retired(course, retired) or is_course_retired(course, excluded):
             continue
-        if not signal.due_complete:
+        if not signal.due_complete or signal.download_failed:
             continue
         if has_future_deadline(signal.due_items, today=day):
+            continue
+
+        # 待核对条目没有任何候选日期时，不能断言交付早已过期。
+        if any(
+            (item.needs_review and not any(_deadline_dates([item]))) or has_pending_delivery(item)
+            for item in signal.due_items
+        ):
             continue
 
         last_date = parse_iso_date(record.last_activity_at)
@@ -467,11 +549,13 @@ def _quote_cli_arg(value: str) -> str:
 
 def format_stale_hint(stale_courses: Sequence[StaleCourse], stale_days: int) -> str:
     """生成 ``bb-sync run`` 末尾的低打扰退役提示文案（用于 stderr / ``Console.hint``）。"""
-    listed = "、".join(f"{item.course}（{item.inactive_days} 天）" for item in stale_courses)
-    cmd_args = " ".join(_quote_cli_arg(item.course) for item in stale_courses)
+    listed = "、".join(
+        f"{item.title or item.course}（{item.inactive_days} 天）" for item in stale_courses
+    )
+    cmd_args = " ".join(_quote_cli_arg(item.course_id or item.course) for item in stale_courses)
     return (
-        f"提示：以下课程已超过 {stale_days} 天无更新且无未到期任务：{listed}"
-        f" — 可运行 bb-sync course retire {cmd_args} 退役"
+        f"提示：以下课程已超过 {stale_days} 天无更新：{listed}。"
+        f"请先核对纸质版等交付要求，确认结课后再运行 bb-sync course retire {cmd_args}"
     )
 
 

@@ -102,9 +102,11 @@ def status(
     """查询作业提交状态。"""
     app_ctx: Context = ctx.obj
     console = app_ctx.console
-    settings, _config_path = app_ctx.load_settings()
+    settings, config_path = app_ctx.load_settings()
 
     options = service.StatusOptions(
+        root=settings.resolve_root(config_path),
+        course_dirs=dict(settings.course_dirs),
         console=console,
         courses=course or None,
         retired=list(settings.retired),

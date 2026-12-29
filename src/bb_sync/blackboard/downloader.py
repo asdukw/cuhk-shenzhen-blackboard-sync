@@ -12,12 +12,14 @@
 下载分两步走：
 
 - **探测**：``HEAD`` 拿文件名、大小与版本标识；名字缺扩展名时才补读文件头。
-- **下载**：需要新文件时用页面里的 ``<a download>`` 触发 Chrome 自身下载，
-  由浏览器把文件**直接流式写到磁盘**（不再把整个文件读进内存）。落盘统一先写
-  ``.part`` 再 ``os.replace`` 原子替换。
+- **下载**：有版本标识且小于 10 MiB 的附件优先使用完整 GET，其他附件优先由
+  Chrome 流式写盘。先校验临时文件，再独占创建新文件或原子更新已确认的旧版。
 
 版本记录保存在 ``~/.bb-sync/downloads/``，按课程目录与附件 URL 隔离，记下上次
-核验过的本地摘要与远端版本标识（ETag / Last-Modified）。同步时按下面的规则处理：
+下载正文的摘要与远端版本标识（ETag / Last-Modified）。只有同一次完整 GET 的标识
+可用于后续跳过下载。已有副本遇到 HEAD 与 GET 版本冲突时保留原件并报错。HEAD
+标识未变、正文不同且无法确认其版本时另存待核对副本，不改写原版本记录。
+不同来源共用一份文件时，内容发生分歧的来源改用独立路径。
 
 ======================  ==================  ======================================
 本地文件                远端文件            行为
@@ -37,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import gc
 import hashlib
 import inspect
@@ -47,6 +50,7 @@ import re
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -55,6 +59,7 @@ from bb_sync import paths
 from bb_sync.blackboard.models import FileItem
 from bb_sync.blackboard.scraper import sanitize_filename
 from bb_sync.browser.errors import is_target_closed
+from bb_sync.browser.leases import FileLock
 from bb_sync.core.errors import NetworkError
 from bb_sync.core.output import STYLE_MUTED, Console
 
@@ -102,8 +107,12 @@ DOWNLOAD_START_TIMEOUT_MS = 15_000
 #: 浏览器下载连续无字节增长的停滞超时（毫秒）；只要仍在传输增长就放行大文件
 DOWNLOAD_STALL_TIMEOUT_MS = 60_000
 
-#: 单个大文件下载的总超时上限（毫秒），防止极低速或半开连接无限拖死
+#: 整块 GET 的上限，也是浏览器下载总时限的基线（毫秒）
 DOWNLOAD_MAX_TIMEOUT_MS = 600_000
+
+#: 按 32 KiB/s 估算原生下载时间，仍为极慢滴流保留硬上限
+_BROWSER_MIN_BYTES_PER_SEC = 32 * 1024
+_BROWSER_MAX_TIMEOUT_MS = 1_800_000
 
 #: 浏览器下载完成后的本地落盘复制超时基线（毫秒）
 DOWNLOAD_SAVE_TIMEOUT_MS = 60_000
@@ -325,6 +334,13 @@ def _unlink_part(part: Path) -> None:
         pass
 
 
+_COURSE_FILES = frozenset({"grades.md", "announcements.md", ".bb-sync-course.json"})
+
+
+def _reserved(path: Path, course_dir: Path) -> bool:
+    return path.parent == course_dir and path.name.casefold() in _COURSE_FILES
+
+
 def build_index(course_dir: Path) -> dict[str, Path]:
     """索引课程目录下已有文件，用于增量去重。
 
@@ -340,6 +356,8 @@ def build_index(course_dir: Path) -> dict[str, Path]:
     if _INDEX_IGNORED_DIRS.intersection(course_dir.parts):
         return index
     for path in _iter_pruned_paths(course_dir):
+        if _reserved(path, course_dir) or path.is_symlink():
+            continue
         if not path.is_file() or path.name.endswith(PART_SUFFIX):
             continue
         index.setdefault(path.name.lower(), path)
@@ -419,11 +437,10 @@ def _read_version(path: Path) -> dict | None:
 
 
 def _write_version(
-    path: Path, local: Path, size: int, digest: str, headers: dict[str, str] | None
-) -> None:
-    """成功校验后原子保存版本；缓存写入失败时下轮重新验证即可。"""
+    path: Path, local: Path, size: int, digest: str, headers: dict[str, str], *, verified: bool
+) -> bool:
+    """原子保存本地摘要，同时区分 GET 已确认和仅供参考的 HEAD 标识。"""
     temporary: Path | None = None
-    headers = headers or {}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, filename = tempfile.mkstemp(dir=path.parent, suffix=PART_SUFFIX)
@@ -434,54 +451,141 @@ def _write_version(
                     "path": str(local.resolve()),
                     "size": size,
                     "sha256": digest,
+                    "verified": verified,
+                    "body_bound": verified,
                     "etag": str(headers.get("etag", "") or ""),
                     "last-modified": str(headers.get("last-modified", "") or ""),
                 },
                 stream,
             )
         os.replace(temporary, path)
+        return True
     except OSError:
-        pass
+        return False
     finally:
         if temporary is not None:
             with contextlib.suppress(OSError):
                 temporary.unlink()
 
 
-def _is_within(path: str, root: Path) -> bool:
-    """记录里的本地路径是否仍位于当前课程目录内（课程目录可能被移动）。"""
+def _attachment(path: Path, root: Path) -> bool:
+    """索引与旧版本记录均不允许接管课程根文件或经链接写到其他位置。"""
     try:
-        return Path(path).resolve().is_relative_to(root.resolve())
-    except (OSError, ValueError):
+        base = root.resolve()
+        resolved = path.resolve()
+        return (
+            resolved != base
+            and resolved.is_relative_to(base)
+            and not _reserved(resolved, base)
+            and not path.is_symlink()
+            and not path.name.endswith(PART_SUFFIX)
+        )
+    except (OSError, ValueError, RuntimeError):
         return False
+
+
+def _version_for(path: Path, root: Path) -> dict | None:
+    record = _read_version(path)
+    if record and _attachment(Path(record["path"]), root):
+        return record
+    return None
+
+
+def _validator_state(previous: dict, headers: dict) -> str:
+    """只比较双方都有的标识，ETag 不表示版本先后。"""
+    common = [key for key in _VERSION_KEYS if previous.get(key) and headers.get(key)]
+    if any(previous[key] != headers[key] for key in common):
+        return "changed"
+    if not common or bool(previous.get("etag")) != bool(headers.get("etag")):
+        return "unknown"
+    return "same"
 
 
 def _remote_state(record: dict | None, headers: dict, size: int | None) -> str:
     """远端相对上次核验的状态：``same`` / ``changed`` / ``unknown``。"""
-    if record is None:
+    # 旧版记录未标记来源，可能把 HEAD 的新版本与浏览器下载的旧正文配在了一起。
+    if not record or record.get("verified") is not True or record.get("body_bound") is not True:
         return "unknown"
     if size is not None and size != record["size"]:
         return "changed"
-    compared = False
-    for key in _VERSION_KEYS:
-        remote = str(headers.get(key, "") or "")
-        stored = str(record.get(key, "") or "")
-        if not remote or not stored:
-            continue
-        compared = True
-        if remote != stored:
-            return "changed"
-    return "same" if compared else "unknown"
+    return _validator_state(record, headers)
 
 
-def _local_matches_record(local: Path, record: dict, digest: str | None) -> bool:
-    """本地文件是否仍是上次核验过的内容（没有被用户改动）。"""
-    if digest is None:
-        return False
+@dataclass(frozen=True)
+class _LocalFile:
+    """文件身份与摘要都要核对，防止编辑器用同名新文件替换原件。"""
+
+    device: int
+    inode: int
+    size: int
+    modified: int
+    changed: int
+    digest: str
+
+    def matches(self, record: dict) -> bool:
+        return self.size == record["size"] and self.digest == record["sha256"]
+
+
+def _snapshot(path: Path) -> _LocalFile | None:
     try:
-        return local.stat().st_size == record["size"] and digest == record["sha256"]
-    except OSError:
-        return False
+        before = path.stat()
+    except FileNotFoundError:
+        return None
+    digest = _file_digest(path)
+    after = path.stat()
+    if not os.path.samestat(before, after) or (
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+        before.st_size,
+    ) != (after.st_mtime_ns, after.st_ctime_ns, after.st_size):
+        raise NetworkError(f"读取期间本地文件发生变化：{path.name}", "请稍后重新同步")
+    return _LocalFile(
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, digest
+    )
+
+
+@dataclass(frozen=True)
+class _DownloadTarget:
+    """传输开始时的目录、版本和文件快照。"""
+
+    root: Path
+    natural: Path
+    path: Path
+    key: Path
+    record: dict | None
+    before: _LocalFile | None
+
+
+def _other_versions(target: Path, version_path: Path) -> Iterator[dict]:
+    """复用或替换文件前检查其他来源，避免使用过期的会话索引。"""
+    actual = target.resolve()
+    for key in version_path.parent.glob("*.json"):
+        if key != version_path and (entry := _read_version(key)) and Path(entry["path"]) == actual:
+            yield entry
+
+
+def _also_owned(local: _LocalFile, target: Path, version_path: Path) -> bool:
+    """另一来源的原文占用了此路径，与单纯给自己的课件做批注区分开。"""
+    return any(local.matches(other) for other in _other_versions(target, version_path))
+
+
+def _can_adopt(target: Path, version_path: Path, digest: str) -> bool:
+    """已有其他来源登记时，新来源只能复用可确认为原文的文件。"""
+    originals = {entry["sha256"] for entry in _other_versions(target, version_path)}
+    return not originals or digest in originals
+
+
+@contextlib.contextmanager
+def _write_lock(root: Path) -> Iterator[None]:
+    """同课程的落盘和版本登记串行，网络传输不占锁。"""
+    key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
+    lock = FileLock(paths.BB_SYNC_HOME / "downloads" / f"{key}.lock")
+    if not lock.acquire(timeout=10):
+        raise NetworkError("无法取得课程附件写入锁", "请检查缓存目录权限或在其他同步结束后重试")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _partial_response_complete(headers: dict[str, str], length: int) -> bool:
@@ -525,7 +629,7 @@ def category_dir(course_dir: Path, item: FileItem, *, name: str | None = None) -
     """条目落盘目录；作业按 hwN 归档，对齐已有目录习惯。
 
     ``name`` 可传入探测后的真实文件名（页面显示名可能只是 "Download" 或不含编号）；
-    对外的唯一含义是「这个条目会写到哪里」，汇总明细与真实写入共用它。
+    用于确定新附件的首选位置。历史路径与冲突副本以下载后的 saved_path 为准。
     """
     cat_dir = course_dir / item.category
     target_name = name or item.name
@@ -562,6 +666,15 @@ def _format_size(num_bytes: int) -> str:
     if num_bytes < 1024 * 1024 * 1024:
         return f"{num_bytes / (1024 * 1024):.1f} MB"
     return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _browser_timeout_ms(size: int | None) -> int:
+    """原生下载按已知大小向上取整到毫秒，默认总时限在 10 到 30 分钟之间。"""
+    if size is None or size <= 0:
+        return DOWNLOAD_MAX_TIMEOUT_MS
+    rate = _BROWSER_MIN_BYTES_PER_SEC
+    estimated_ms = (size * 1000 + rate - 1) // rate
+    return min(_BROWSER_MAX_TIMEOUT_MS, max(DOWNLOAD_MAX_TIMEOUT_MS, estimated_ms))
 
 
 def _buffered_timeout_ms(size: int | None) -> int:
@@ -675,6 +788,21 @@ async def _abort_download_impl(
                 await failure_task
 
 
+class _BrowserDownloadLimit(TimeoutError):
+    """原生传输触及总时限，保留取消前的进度以判断整块重试是否可行。"""
+
+    def __init__(self, elapsed_s: float, received: int) -> None:
+        super().__init__(f"浏览器下载超时（已用 {elapsed_s:.1f}s，已接收 {received} 字节）")
+        self.elapsed_s = elapsed_s
+        self.received = received
+
+    def skip_buffered_retry(self, size: int | None) -> bool:
+        if size is None or not LARGE_FILE_NOTICE_BYTES <= self.received < size:
+            return False
+        # 整块 GET 必须从零重下。按本次平均速度估算其时限内可传输的字节数。
+        return self.received * _buffered_timeout_ms(size) < size * self.elapsed_s * 1000
+
+
 async def _wait_and_save_download_impl(
     impl: Any,
     part: Path,
@@ -723,12 +851,15 @@ async def _wait_and_save_download_impl(
                 await _abort_download_impl(impl, failure_task, control_timeout_s)
                 download_finished = True
                 should_delete = True
-                raise TimeoutError(f"浏览器下载停滞超时（{int(stall_timeout_s)}s 无进度）")
+                raise TimeoutError(
+                    f"浏览器下载停滞超时（{stall_timeout_s:g}s 无进度，"
+                    f"已用 {elapsed:.1f}s，已接收 {last_bytes} 字节）"
+                )
             if elapsed >= max_timeout_s:
                 await _abort_download_impl(impl, failure_task, control_timeout_s)
                 download_finished = True
                 should_delete = True
-                raise TimeoutError(f"浏览器下载超时（超过 {int(max_timeout_s)}s）")
+                raise _BrowserDownloadLimit(elapsed, last_bytes)
 
         await asyncio.wait_for(impl.save_as(str(part)), timeout=save_timeout_s)
     except Exception as exc:
@@ -766,7 +897,7 @@ class DownloadSession:
     """一次同步复用的下载器（浏览器原生流式通道 + 整块读取兜底）。
 
     - ``probe`` 用 HEAD 拿文件名/大小与版本标识；名字缺扩展名时才补读文件头
-    - 需要新下载时优先用浏览器原生下载，由 Chrome 直接流式写盘，并带停滞/总超时与进度显示
+    - 小附件有版本标识时优先用完整 GET 核验，其他附件优先经 Chrome 流式写盘
     - 浏览器下载启动失败或连续失败后熔断，本轮后续文件改走整块读取兜底
     """
 
@@ -777,7 +908,7 @@ class DownloadSession:
         console: Console | None = None,
         *,
         stall_timeout_ms: int = DOWNLOAD_STALL_TIMEOUT_MS,
-        max_timeout_ms: int = DOWNLOAD_MAX_TIMEOUT_MS,
+        max_timeout_ms: int | None = None,
         save_timeout_ms: int = DOWNLOAD_SAVE_TIMEOUT_MS,
         control_timeout_ms: int = DOWNLOAD_CONTROL_TIMEOUT_MS,
         poll_interval_s: float = _DOWNLOAD_POLL_INTERVAL_S,
@@ -802,11 +933,9 @@ class DownloadSession:
         self._progress_interval_s = progress_interval_s
         self._tty_progress_delay_s = tty_progress_delay_s
         self._probe_headers: dict[str, dict[str, str]] = {}
-        self._peek_headers: dict[str, dict[str, str]] = {}
-        self._peek_urls: dict[str, str] = {}
         self._body_headers: dict[str, str] | None = None
         self._body_url = ""
-        self._body_validators: dict[str, str] = {}
+        self.saved_path: Path | None = None
 
     def probe(self, item: FileItem) -> tuple[str, int | None]:
         """探测文件名与大小：HEAD 优先，名字缺扩展名时才补读文件头。"""
@@ -841,7 +970,7 @@ class DownloadSession:
         return name, _content_length(headers)
 
     def _peek_head(self, url: str) -> bytes:
-        """读取文件头用于嗅探；服务端支持 Range 时只取几 KB，并记下 GET 侧响应头。"""
+        """读取文件头用于嗅探；服务端支持 Range 时只取几 KB，不采信嗅探响应的版本标识。"""
         resp = None
         target_closed = False
         try:
@@ -850,8 +979,6 @@ class DownloadSession:
             )
             if not 200 <= resp.status < 300:
                 return b""
-            self._peek_headers[url] = _lower_headers(resp)
-            self._peek_urls[url] = str(getattr(resp, "url", "") or url)
             return resp.body()[:SNIFF_BYTES]
         except Exception as exc:
             if is_target_closed(exc):
@@ -872,25 +999,27 @@ class DownloadSession:
         """下载单个条目，返回 ``(状态, 名称)``。
 
         状态取值：``downloaded`` / ``exists`` / ``would-download`` / ``empty``。
+        仅 ``downloaded`` 设置本次实际写入的 ``saved_path``，每次调用前清空。
         """
+        self.saved_path = None
         name, size = self.probe(item)
         cat_dir = category_dir(course_dir, item, name=name)
         natural = cat_dir / name
         head_headers = self._probe_headers.get(item.url, {})
         version_path = _version_path(course_dir, item.url)
-        record = _read_version(version_path)
-        if record is not None and not _is_within(record["path"], course_dir):
-            record = None
-
-        target = Path(record["path"]) if record is not None else natural
-        target_exists = target.is_file()
-        local_digest = _file_digest(target) if target_exists else None
-        local_modified = False
-        if record is not None and target_exists:
-            local_modified = not _local_matches_record(target, record, local_digest)
-            if _remote_state(record, head_headers, size) == "same":
-                # 远端没变：本地没改就跳过，本地改过则保留本地修改
-                return ("exists", _display_name(target, natural, course_dir))
+        record = _version_for(version_path, course_dir)
+        target = Path(record["path"]) if record else natural
+        if not _attachment(natural, course_dir):
+            raise NetworkError(f"附件目标无效：{name}", "请检查课程目录和文件名")
+        before = _snapshot(target)
+        plan = _DownloadTarget(course_dir, natural, target, version_path, record, before)
+        if (
+            record
+            and before
+            and _remote_state(record, head_headers, size) == "same"
+            and (before.matches(record) or not _also_owned(before, target, version_path))
+        ):
+            return ("exists", _display_name(target, natural, course_dir))
 
         if dry_run:
             return ("would-download", name)
@@ -917,7 +1046,7 @@ class DownloadSession:
                 )
 
             written = part.stat().st_size
-            if written == 0:
+            if written == 0 and size is None:
                 return ("empty", name)
             if size is not None and written != size:
                 raise NetworkError(
@@ -928,64 +1057,157 @@ class DownloadSession:
                 raise NetworkError(f"下载返回了网页内容：{name}", "检查登录态后重试 bb-sync run")
 
             digest = _file_digest(part)
-            validators = self._body_validators
 
-            if record is not None and target_exists:
-                if local_modified:
-                    if digest == record["sha256"]:
-                        # 远端其实没变（例如服务器没给版本标识）：保留本地修改
-                        _write_version(version_path, target, written, digest, validators)
-                        return ("exists", _display_name(target, natural, course_dir))
-                    if digest == local_digest:
-                        # 本地修改后的内容恰好与远端一致：接管为已核验版本
-                        _write_version(version_path, target, written, digest, validators)
-                        return ("exists", _display_name(target, natural, course_dir))
-                    dest = self._save_conflict(part, natural, item.url, digest)
-                    _write_version(version_path, dest, written, digest, validators)
-                    _remember(index, dest.name, dest, written)
-                    self._warn_conflict(item, target, dest)
-                    return ("downloaded", dest.name)
-                if digest == record["sha256"]:
-                    # 内容与已核验版本一致：刷新版本记录即可
-                    _write_version(version_path, target, written, digest, validators)
-                    return ("exists", _display_name(target, natural, course_dir))
-                self._replace(part, target, name)
-                _write_version(version_path, target, written, digest, validators)
-                _remember(index, target.name, target, written)
-                return ("downloaded", target.name)
-
-            if target_exists:
-                # 没有版本记录的同名文件：内容一致才接管，不同则保留原文件另存远端版本
-                if local_digest == digest:
-                    _write_version(version_path, target, written, digest, validators)
-                    return ("exists", _display_name(target, natural, course_dir))
-                candidate = _index_match(index, name, written)
-                if (
-                    candidate is not None
-                    and candidate != target
-                    and candidate.is_file()
-                    and _file_digest(candidate) == digest
-                ):
-                    _write_version(version_path, candidate, written, digest, validators)
-                    _remember(index, name, candidate, written)
-                    return ("exists", relative_path(candidate, course_dir))
-                dest = self._save_conflict(part, natural, item.url, digest)
-                _write_version(version_path, dest, written, digest, validators)
-                _remember(index, dest.name, dest, written)
-                self._warn_conflict(item, target, dest)
-                return ("downloaded", dest.name)
-
-            candidate = _index_match(index, name, written)
-            if candidate is not None and candidate.is_file() and _file_digest(candidate) == digest:
-                _write_version(version_path, candidate, written, digest, validators)
-                _remember(index, name, candidate, written)
-                return ("exists", relative_path(candidate, course_dir))
-            self._replace(part, target, name)
-            _write_version(version_path, target, written, digest, validators)
-            _remember(index, target.name, target, written)
-            return ("downloaded", target.name)
+            with _write_lock(course_dir):
+                if not _attachment(target, course_dir) or not _attachment(natural, course_dir):
+                    raise NetworkError(f"附件目标已改变：{name}", "请检查课程目录后重试")
+                concurrent = _version_for(version_path, course_dir) != record
+                confirmed = self._body_headers
+                isolate = False
+                if not concurrent and record and before:
+                    response = _validator_state(head_headers, confirmed or {})
+                    if response == "changed":
+                        raise NetworkError(
+                            f"附件 HEAD 与 GET 版本标识冲突，保留原文件：{name}",
+                            "请稍后重新同步以核对附件版本",
+                        )
+                    # 未绑定的 HEAD 只能用于阻止可疑替换，不能据此确认正文或跳过下载。
+                    isolate = (
+                        response == "unknown"
+                        and digest != record["sha256"]
+                        and (size is None or size == record["size"])
+                        and _validator_state(record, head_headers) == "same"
+                    )
+                if isolate:
+                    destination, created = self._save_conflict(part, plan, item.url, digest)
+                    if self.console:
+                        self.console.warn(
+                            f"    {name} 版本标识未变，正文不同且无法核实，保留原文件，"
+                            f"请核对 {destination.name}，下次同步将重新验证"
+                        )
+                else:
+                    destination, created = self._publish(
+                        plan, item, part, digest, written, index, concurrent
+                    )
+                # 迟到的响应和待核对的副本都不能接管原版本记录。
+                if not concurrent and not isolate:
+                    saved = _write_version(
+                        version_path,
+                        destination,
+                        written,
+                        digest,
+                        confirmed if confirmed is not None else head_headers,
+                        verified=confirmed is not None
+                        and any(confirmed.get(k) for k in _VERSION_KEYS),
+                    )
+                    if not saved and self.console:
+                        self.console.warn(f"    {name} 的版本记录保存失败，下次将重新核对")
+                _remember(index, destination.name, destination, written)
+                if created:
+                    self.saved_path = destination
+                    return ("downloaded", destination.name)
+                return ("exists", _display_name(destination, natural, course_dir))
         finally:
             _unlink_part(part)
+
+    def _publish(
+        self,
+        plan: _DownloadTarget,
+        item: FileItem,
+        part: Path,
+        digest: str,
+        written: int,
+        index: dict[str, Path] | None,
+        concurrent: bool,
+    ) -> tuple[Path, bool]:
+        """文件已通过完整性检查。在写入锁内确定实际路径与是否新落盘。"""
+        target, natural, record = plan.path, plan.natural, plan.record
+        before = plan.before
+        # 遍历历史记录可能耗时，先查共用关系，再紧邻替换操作复核本地文件。
+        # 历史上共用路径、但摘要不同的记录仍需恢复，不占有当前版本。
+        shared = bool(
+            not concurrent
+            and record
+            and before
+            and before.digest != digest
+            and _also_owned(before, target, plan.key)
+        )
+        current = _snapshot(target)
+        if current and current.digest == digest:
+            if record or _can_adopt(target, plan.key, digest):
+                return target, False
+            # 新来源的首版恰好等于另一来源的本地改稿，后续更新只能替换独立副本。
+            return self._save_conflict(part, plan, item.url, digest)
+        changed = concurrent or current != before
+        if not changed and record and current:
+            if current.matches(record):
+                if not shared:
+                    self._replace(part, target, natural.name)
+                    return target, True
+                # 跨文件名去重后的附件发生分歧，优先使用本来源尚空闲的自然路径。
+                if natural != target and self._create(part, natural):
+                    return natural, True
+            elif digest == record["sha256"] and not shared:
+                # 远端仍是原版，磁盘上是用户的批注。
+                return target, False
+        elif not changed:
+            candidate = _index_match(index, natural.name, written)
+            if (
+                candidate is not None
+                and candidate != target
+                and _attachment(candidate, plan.root)
+                and candidate.is_file()
+                and _file_digest(candidate) == digest
+                and _can_adopt(candidate, plan.key, digest)
+            ):
+                return candidate, False
+            if current is None:
+                # 共用文件丢失时，不能让先返回的新版本占掉其他来源仍需恢复的路径。
+                reserved = record and any(
+                    other["sha256"] != digest for other in _other_versions(target, plan.key)
+                )
+                if not reserved and self._create(part, target):
+                    return target, True
+        dest, created = self._save_conflict(part, plan, item.url, digest)
+        self._warn_conflict(item, target, dest)
+        return dest, created
+
+    @staticmethod
+    def _create(part: Path, destination: Path) -> bool:
+        """新文件原子占位。其他进程先创建同名文件时绝不替换。"""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                # Windows 的 rename 在目标存在时直接失败。
+                os.rename(part, destination)
+            else:
+                os.link(part, destination)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+                raise
+            # exFAT 等不支持硬链接。独占创建空文件，复核身份后才替换。
+            try:
+                with destination.open("xb") as placeholder:
+                    original = os.fstat(placeholder.fileno())
+            except FileExistsError:
+                return False
+
+            def reserved() -> bool:
+                info = destination.lstat()
+                return info.st_size == 0 and os.path.samestat(info, original)
+
+            if not reserved():
+                return False
+            try:
+                os.replace(part, destination)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    if reserved():
+                        destination.unlink()
+                raise
+        return True
 
     def _replace(self, part: Path, destination: Path, name: str) -> None:
         """原子替换目标文件；被阅读器占用时给出可重试的错误。"""
@@ -998,21 +1220,24 @@ class DownloadSession:
                 "关闭占用文件的阅读器并确认目录写入权限后重试 bb-sync run",
             ) from exc
 
-    def _save_conflict(self, part: Path, target: Path, url: str, digest: str) -> Path:
-        """把远端版本另存为独立文件名，原文件保持不变。"""
-        base = _conflict_target(target, url)
+    def _save_conflict(
+        self, part: Path, plan: _DownloadTarget, url: str, digest: str
+    ) -> tuple[Path, bool]:
+        """独立文件名被占用时递增序号。已有可复用的相同副本不重复写入。"""
+        base = _conflict_target(plan.natural, url)
         candidate = base
         counter = 2
-        while candidate.exists():
-            try:
-                if candidate.is_file() and _file_digest(candidate) == digest:
-                    break
-            except OSError:
-                pass
+        while candidate == plan.path or not self._create(part, candidate):
+            if (
+                not candidate.is_symlink()
+                and candidate.is_file()
+                and _file_digest(candidate) == digest
+                and _can_adopt(candidate, plan.key, digest)
+            ):
+                return candidate, False
             candidate = base.with_name(f"{base.stem}-{counter}{base.suffix}")
             counter += 1
-        self._replace(part, candidate, target.name)
-        return candidate
+        return candidate, True
 
     def _warn_conflict(self, item: FileItem, target: Path, dest: Path) -> None:
         if self.console is None:
@@ -1073,18 +1298,27 @@ class DownloadSession:
         name: str = "",
         expected_size: int | None = None,
     ) -> bool:
-        """取回文件体：优先浏览器原生流式下载，失败后按策略熔断并回退整块读取。"""
+        """按体积和版本信息选择完整 GET 或原生下载，避免重复请求同一通道。"""
         self._body_headers = None
         self._body_url = ""
-        self._body_validators = {}
         self._last_fetch_error = None
+        # 小附件通过一次完整 GET 同时拿到正文和版本，不追加独立的 Range 请求。
+        head = self._probe_headers.get(url, {})
+        direct = (
+            expected_size is not None
+            and 0 < expected_size < LARGE_FILE_NOTICE_BYTES
+            and any(head.get(key) for key in _VERSION_KEYS)
+        )
+        if direct and self._try_buffered(
+            url, part, category=category, name=name, expected_size=expected_size
+        ):
+            return True
         if not self.browser_download_failed:
             if self._try_browser_download(
                 url, part, category=category, name=name, expected_size=expected_size
             ):
                 self._browser_download_succeeded = True
                 self._browser_consecutive_failures = 0
-                self._body_validators = self._resolve_browser_validators(url)
                 return True
             self._browser_consecutive_failures += 1
             if (
@@ -1093,55 +1327,15 @@ class DownloadSession:
                 or self._browser_consecutive_failures >= _BROWSER_CONSECUTIVE_FAIL_LIMIT
             ):
                 self.browser_download_failed = True
-        if self._try_buffered(url, part, category=category, name=name, expected_size=expected_size):
-            self._body_validators = dict(self._body_headers or {})
-            return True
-        return False
+        return not direct and self._try_buffered(
+            url, part, category=category, name=name, expected_size=expected_size
+        )
 
-    def _resolve_browser_validators(self, url: str) -> dict[str, str]:
-        """浏览器下载拿不到响应头：尽量用 GET 侧响应头，确认不了再退回 HEAD。"""
-        peek = self._peek_headers.get(url)
-        if peek is not None:
-            self._body_headers = peek
-            self._body_url = self._body_url or self._peek_urls.get(url, url)
-            return peek
-        head = self._probe_headers.get(url, {})
-        if not any(head.get(key) for key in _VERSION_KEYS):
-            self._body_headers = head
-            return {}
-        if str(head.get("accept-ranges", "")).strip().lower() == "none":
-            # 服务端声明不支持 Range，跳过探测 GET 以免把大文件重新下载一遍
-            self._body_headers = head
-            return head
-        confirmed = self._confirm_get_headers(url)
-        if confirmed is not None:
-            self._body_headers = confirmed
-            return confirmed
-        self._body_headers = head
-        return head
-
-    def _confirm_get_headers(self, url: str) -> dict[str, str] | None:
-        """用一次 Range GET 确认 GET 侧版本标识（浏览器通道拿不到响应头）。"""
-        resp = None
-        target_closed = False
-        try:
-            resp = self.request.get(
-                url,
-                headers={"Range": "bytes=0-0", "Cache-Control": "no-cache"},
-                timeout=PROBE_TIMEOUT_MS,
-            )
-            if not 200 <= resp.status < 300:
-                return None
-            self._body_url = str(getattr(resp, "url", "") or url)
-            return _lower_headers(resp)
-        except Exception as exc:
-            if is_target_closed(exc):
-                target_closed = True
-                raise
-            return None
-        finally:
-            if resp is not None and not target_closed:
-                _dispose_response(resp)
+    def _note_fetch_error(self, reason: str) -> None:
+        previous = self._last_fetch_error
+        self._last_fetch_error = f"{previous}、{reason}" if previous else reason
+        if self.console is not None:
+            self.console.debug(reason)
 
     def _try_browser_download(
         self,
@@ -1168,14 +1362,25 @@ class DownloadSession:
             )
             if not part.exists():
                 raise OSError("浏览器下载未完成")
+            if expected_size and not part.stat().st_size:
+                self._last_fetch_error = "浏览器未返回预期的非空附件"
+                return False
             self._body_url = str(getattr(download, "url", "") or url)
             return True
         except Exception as exc:
             _unlink_part(part)
             if is_target_closed(exc):
                 raise
-            if isinstance(exc, TimeoutError):
-                self._last_fetch_error = str(exc) or "浏览器下载超时"
+            if isinstance(exc, _BrowserDownloadLimit) and exc.skip_buffered_retry(expected_size):
+                # 单件慢传输不代表整个浏览器通道失效，保留下一件的原生下载机会。
+                raise NetworkError(
+                    f"下载失败：{name}（{exc}，按当前速度预计整块重下仍会超时，已跳过）",
+                    "请在网络稳定后重试 bb-sync run",
+                ) from exc
+            if self._last_browser_start_failed:
+                self._note_fetch_error("浏览器下载未启动")
+            elif isinstance(exc, TimeoutError):
+                self._note_fetch_error(str(exc) or "浏览器保存超时")
             return False
 
     def _save_browser_download(
@@ -1233,13 +1438,16 @@ class DownloadSession:
                     )
                     next_log_elapsed = elapsed + self._progress_interval_s
 
+            budget_ms = self._max_timeout_ms
+            if budget_ms is None:
+                budget_ms = _browser_timeout_ms(expected_size)
             download._sync(
                 _wait_and_save_download_impl(
                     download._impl_obj,
                     part,
                     artifact_path=_artifact_path(download),
                     stall_timeout_s=self._stall_timeout_ms / 1000.0,
-                    max_timeout_s=self._max_timeout_ms / 1000.0,
+                    max_timeout_s=budget_ms / 1000.0,
                     save_timeout_s=_save_timeout_s(self._save_timeout_ms, expected_size),
                     control_timeout_s=self._control_timeout_ms / 1000.0,
                     poll_interval_s=self._poll_interval_s,
@@ -1257,6 +1465,7 @@ class DownloadSession:
         expected_size: int | None = None,
     ) -> bool:
         """兜底：用请求上下文整块读取后写盘；206 必须覆盖整个文件才接受。"""
+        started = time.perf_counter()
         timeout_ms = _buffered_timeout_ms(expected_size)
         label = f"[{category}] {name}" if category and name else (name or "文件")
         is_large = expected_size is not None and expected_size >= LARGE_FILE_NOTICE_BYTES
@@ -1280,6 +1489,10 @@ class DownloadSession:
                     return False
                 headers = _lower_headers(resp)
                 body = resp.body()
+                # HEAD 已说明非空。先让备用通道再试，不能把空响应当作空附件。
+                if expected_size and not body:
+                    self._last_fetch_error = "GET 未返回预期的非空附件"
+                    return False
                 if resp.status == 206:
                     if not _partial_response_complete(headers, len(body)):
                         return False
@@ -1294,8 +1507,11 @@ class DownloadSession:
             if is_target_closed(exc):
                 target_closed = True
                 raise
-            if self._last_fetch_error is None and "timeout" in str(exc).lower():
-                self._last_fetch_error = f"整块下载超时（{timeout_ms // 1000}s）"
+            if isinstance(exc, TimeoutError) or "timeout" in str(exc).lower():
+                elapsed = time.perf_counter() - started
+                self._note_fetch_error(
+                    f"整块下载超时（已用 {elapsed:.1f}s，时限 {timeout_ms / 1000:g}s）"
+                )
             return False
         finally:
             if resp is not None and not target_closed:

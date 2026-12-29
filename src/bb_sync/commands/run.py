@@ -15,7 +15,7 @@ HELP = """执行一次课程同步并更新 due.md（下载目录取配置里的
 
 示例：
   bb-sync run                        增量同步全部课程并更新待办清单
-  bb-sync run --course CSC5010       只同步指定课程并更新对应待办（可重复）
+  bb-sync run --course CSC5010       只同步指定课程，范围缩小时保留原待办清单
   bb-sync run --include-retired      临时包含配置里已退役的课程（不取消退役状态）
   bb-sync run --dry-run              预览下载和待办，不写文件
   bb-sync run --headed               有头模式（首次登录 / 观察登录过程）
@@ -33,7 +33,7 @@ def run(
     headed: bool = typer.Option(False, "--headed", help="有头模式（首次登录 / 观察登录过程）"),
     dry_run: bool = typer.Option(False, "--dry-run", help="只列出文件，不下载"),
     course: list[str] = typer.Option(
-        None, "--course", help="只同步指定课程代码（可多次），如 --course CSC5010"
+        None, "--course", help="只同步指定课程代码（可多次，如 CSC5010），范围缩小时保留原待办清单"
     ),
     root: str = typer.Option(None, "--root", help="本次同步的下载目录（临时覆盖配置里的 root）"),
     include_retired: bool = typer.Option(
