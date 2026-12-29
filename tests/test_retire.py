@@ -975,7 +975,8 @@ def test_retiring_a_course_protects_previous_due_file(
     assert cli(args).json()["due_file_status"] == "written"
     path = tmp_path / "due.md"
     path.write_text(
-        path.read_text().replace("- [ ]", "- [x]") + "\n保留我的笔记。\n", encoding="utf-8"
+        path.read_text(encoding="utf-8").replace("- [ ]", "- [x]") + "\n保留我的笔记。\n",
+        encoding="utf-8",
     )
     before = path.read_bytes(), path.stat().st_mtime_ns
     config_file.write_text(
@@ -990,8 +991,8 @@ def test_retiring_a_course_protects_previous_due_file(
     assert before == (path.read_bytes(), path.stat().st_mtime_ns)
     full = cli([*args, "--include-retired"]).json()
     assert full["due_complete"] and len(full["due_coverage"]) == 2
-    assert path.read_text().count("\n- [x]") == 2
-    assert "保留我的笔记。" in path.read_text()
+    assert path.read_text(encoding="utf-8").count("\n- [x]") == 2
+    assert "保留我的笔记。" in path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("command", ["due", "run"])
@@ -1131,7 +1132,7 @@ def test_grades_and_sync_use_same_course_directories(courses, tmp_path, monkeypa
     results = service.collect_grades(options)
     assert {item.course_id: Path(item.path).parent.name for item in results.courses} == folders
     for item in results.courses:
-        assert item.course_title in Path(item.path).read_text()
+        assert item.course_title in Path(item.path).read_text(encoding="utf-8")
     options.retired = [courses[0].title]
     (active,) = service.collect_grades(options).courses
     assert Path(active.path).parent.name == folders["_2_1"]
@@ -1166,7 +1167,7 @@ def test_previous_grades_only_course_is_not_overwritten(courses, tmp_path, monke
     courses[:] = [Course("_2_1", "CSC5010: Writing 2")]
     second = Path(service.collect_grades(options).courses[0].path)
     assert first != second and old == first.read_bytes()
-    assert courses[0].title in second.read_text()
+    assert courses[0].title in second.read_text(encoding="utf-8")
 
 
 def test_status_all_active_courses_failed_after_retirement(courses, tmp_path, monkeypatch):
