@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from playwright.sync_api import Page
 
-from bb_sync.core.errors import (
-    NetworkError,
-)
+from bb_sync.core import scan_courses, scan_home, scan_notices
+from bb_sync.core.errors import NetworkError
 from browser_helpers import fake_target_closed as _fake_target_closed
 
 
@@ -79,7 +80,7 @@ def test_load_announcements_propagates_target_closed(monkeypatch) -> None:
         lambda page: (_ for _ in ()).throw(error),
     )
     with pytest.raises(Exception) as got:
-        service._load_announcements(object(), [], Console(quiet=True))
+        scan_notices.load_announcements(Mock(spec=Page), [], Console(quiet=True))
     assert got.value is error
 
     monkeypatch.setattr(
@@ -87,7 +88,7 @@ def test_load_announcements_propagates_target_closed(monkeypatch) -> None:
         "scrape_announcement_entries",
         lambda page: (_ for _ in ()).throw(NetworkError("announcements down")),
     )
-    assert service._load_announcements(object(), [], Console(quiet=True)) is None
+    assert scan_notices.load_announcements(Mock(spec=Page), [], Console(quiet=True)) is None
 
 
 def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
@@ -99,12 +100,14 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
 
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
     console = Console(quiet=True)
+    inputs = scan_courses.ScanInputs(scan_home.HomeTodos(console, {}))
+    page = Mock(spec=Page)
     error = _fake_target_closed()
     monkeypatch.setattr(
         service.scraper, "scrape_due_items", lambda *args: (_ for _ in ()).throw(error)
     )
     with pytest.raises(Exception) as got:
-        service._scan_due_items(object(), [course], console, content_scans={})
+        scan_courses.scan_due_items(page, [course], console, inputs, content_scans={})
     assert got.value is error
 
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda *args: [])
@@ -113,12 +116,13 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
         "parse_announcement_due_items",
         lambda *args: (_ for _ in ()).throw(error),
     )
+    inputs.announcements = {course.bb_id: []}
     with pytest.raises(Exception) as got_ann:
-        service._scan_due_items(
-            object(),
+        scan_courses.scan_due_items(
+            page,
             [course],
             console,
-            {course.bb_id: []},
+            inputs,
             content_scans={course.bb_id: service.ContentScan(pages=1)},
         )
     assert got_ann.value is error
@@ -130,11 +134,11 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
     )
     monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *args: [])
     monkeypatch.setattr(service.scraper, "parse_announcement_due_items", lambda *args: [])
-    scan = service._scan_due_items(
-        object(),
+    scan = scan_courses.scan_due_items(
+        page,
         [course],
         console,
-        {course.bb_id: []},
+        inputs,
         content_scans={course.bb_id: service.ContentScan(pages=1)},
     )
     assert scan.todo_failed == 1 and scan.announcement_failed == 0
@@ -189,3 +193,53 @@ def test_collect_status_propagates_target_closed_and_keeps_ordinary_degradation(
     monkeypatch.setattr(service.status_scraper, "scrape_course_status", fake_status)
     stats = service.collect_status(service.StatusOptions(console=Console(quiet=True)))
     assert stats.failed == 1 and len(calls) == 2
+
+
+@pytest.mark.parametrize("command", ["run", "due", "course", "submit", "status"])
+def test_login_failure_closes_tab_before_browser_session(
+    cli, courses, monkeypatch, tmp_path: Path, command: str
+) -> None:
+    """五个入口都必须透传选项，登录失败也按原顺序释放资源。"""
+    from bb_sync.core import service
+    from bb_sync.core.errors import AuthError
+
+    order: list[str] = []
+
+    @contextlib.contextmanager
+    def scope(name, value):
+        order.append(name)
+        try:
+            yield value
+        finally:
+            order.append(f"/{name}")
+
+    session, playwright, page = object(), object(), Mock(spec=Page)
+    context = Mock(browser=None)
+    browser = Mock(return_value=scope("session", session))
+    connect = Mock(return_value=scope("tab", (None, context, page)))
+    login = Mock(side_effect=AuthError("模拟登录失败"))
+    submit = Mock(side_effect=AssertionError("登录失败后不能提交"))
+    monkeypatch.setattr(service.launcher, "browser_session", browser)
+    monkeypatch.setattr(service, "sync_playwright", lambda: scope("playwright", playwright))
+    monkeypatch.setattr(service.launcher, "connect", connect)
+    monkeypatch.setattr(service, "ensure_login", login)
+    monkeypatch.setattr(service.submitter, "submit_assignment", submit)
+
+    args = ["--json", command]
+    if command == "course":
+        args.append("list")
+    else:
+        args.append("--headed")
+    if command == "submit":
+        path = tmp_path / "demo.txt"
+        path.write_text("模拟附件", encoding="utf-8")
+        args.extend(["--course", "_1_1", "--content", "_2_1", "--file", str(path), "--yes"])
+    result = cli([*args, "--keep-open"])
+    assert result.exit_code == 3 and result.stdout == "", result.stderr
+    assert order == ["session", "playwright", "tab", "/tab", "/playwright", "/session"]
+    assert browser.call_args.kwargs == {"headed": command != "course", "keep_open": True}
+    connect.assert_called_once_with(playwright, session)
+    assert login.call_args.args[0] is page and login.call_args.kwargs == {
+        "headed": command != "course"
+    }
+    submit.assert_not_called()

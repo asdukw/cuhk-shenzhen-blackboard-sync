@@ -25,12 +25,12 @@ def test_print_due_details_one_item_per_line() -> None:
     from typing import cast
 
     from bb_sync.blackboard.models import DueItem
-    from bb_sync.core import service
+    from bb_sync.core import sync_output
     from bb_sync.core.output import Console
 
     fake = _RecordingConsole()
     console = cast(Console, fake)
-    service._print_due_details(
+    sync_output.print_due_details(
         console,
         [
             DueItem("_1_1", "CSC5010", "AI", "Homework 1", date(2026, 10, 10)),
@@ -65,12 +65,12 @@ def test_print_saved_files_one_item_per_line() -> None:
     from typing import cast
 
     from bb_sync.blackboard.models import SavedFile
-    from bb_sync.core import service
+    from bb_sync.core import sync_output
     from bb_sync.core.output import Console
 
     fake = _RecordingConsole()
     console = cast(Console, fake)
-    service._print_saved_files(
+    sync_output.print_saved_files(
         console,
         [
             SavedFile(
@@ -95,12 +95,12 @@ def test_print_saved_files_one_item_per_line() -> None:
 def test_print_saved_files_skips_empty_section() -> None:
     from typing import cast
 
-    from bb_sync.core import service
+    from bb_sync.core import sync_output
     from bb_sync.core.output import Console
 
     fake = _RecordingConsole()
     console = cast(Console, fake)
-    service._print_saved_files(console, [])
+    sync_output.print_saved_files(console, [])
 
     # 没有新文件时不打标题，避免空区块
     assert fake.rules == []
@@ -125,12 +125,12 @@ def test_console_line_writes_to_stderr_without_ansi_when_not_tty(capsys) -> None
 def test_print_due_details_empty_writes_congratulations() -> None:
     from typing import cast
 
-    from bb_sync.core import service
+    from bb_sync.core import sync_output
     from bb_sync.core.output import Console
 
     fake = _RecordingConsole()
     console = cast(Console, fake)
-    service._print_due_details(console, [])
+    sync_output.print_due_details(console, [])
 
     # 没有待办时不打印空的明细标题
     assert fake.rules == []

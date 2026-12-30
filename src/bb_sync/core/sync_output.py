@@ -215,3 +215,23 @@ def print_due_item(console: Console, item: DueItem, day: date) -> None:
         (" · VeriGuide" if item.provider == "veriguide" else "", STYLE_MUTED),
     )
     _print_evidence(console, item)
+
+
+def print_due_details(
+    console: Console, items: list[DueItem], failed: int = 0, *, today: date | None = None
+) -> None:
+    """在 ``run`` 最后逐行打印待办明细（stderr）。
+
+    行格式 ``[due] 日期（状态）| 课程 | 标题``；只有**已经过去**的条目才带状态，
+    否则整屏都是「还有 N 天」，反而看不出哪条已经过期。
+    """
+    if not items:
+        if failed:
+            console.log("[due] 没有可显示的待办明细（部分课程抓取失败）")
+        else:
+            console.log("[due] Congratulations! 没有待办。")
+        return
+    day = today or date.today()
+    console.rule("待办明细")
+    for item in items:
+        print_due_item(console, item, day)

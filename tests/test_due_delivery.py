@@ -8,7 +8,7 @@ from datetime import date
 import pytest
 
 from bb_sync.blackboard.models import ContentEntry, ContentScan, DeadlineEvidence, DueFileStatus
-from bb_sync.core import due, service
+from bb_sync.core import due, scan_content, service
 from bb_sync.core.deadline_time import resolve_deadline
 from bb_sync.core.due import update_due_markdown, write_due_markdown
 from conftest import file_snapshot, paper_entry
@@ -150,8 +150,8 @@ def test_undated_joint_step_cannot_lose_one_copy(tmp_path, courses, deadline, re
     revised = _progress_task(courses[1], f"请提交{remaining}。" + deadline)
     reordered = _progress_task(courses[1], "请提交电子版和纸质版。" + deadline)
     assert len(old.deliverables) == len(revised.deliverables) == 1
-    assert service._content_reduced(old, revised)
-    assert not service._content_reduced(old, reordered)
+    assert scan_content.content_reduced(old, revised)
+    assert not scan_content.content_reduced(old, reordered)
     assert write_due_markdown(path, courses, [old])
     before = file_snapshot(path)
     assert update_due_markdown(path, courses, [revised]) == DueFileStatus.SKIPPED_INCOMPLETE

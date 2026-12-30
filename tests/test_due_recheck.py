@@ -300,3 +300,20 @@ def test_merged_announcement_conflict_cannot_lose_dates(recheck_scan, courses, m
     data, _ = invoke([last], [last])
     assert not data["due_complete"] and data["due_file_status"] == "skipped_incomplete"
     assert before == file_snapshot(path)
+
+
+def test_first_read_and_recheck_share_the_same_loader(recheck_scan, courses, monkeypatch):
+    """全局公告复查仍走首读的入口，复查自身不再重试。"""
+    from unittest.mock import Mock
+
+    from bb_sync.core import scan_notices
+
+    invoke, path, _ = recheck_scan
+    notice = _assignment_notice(courses[0])
+    assert invoke([notice])[0]["due_complete"]
+    before = file_snapshot(path)
+    load = Mock(wraps=scan_notices.load_announcements)
+    monkeypatch.setattr(scan_notices, "load_announcements", load)
+    data, _ = invoke([], [notice])
+    assert data["due_complete"] and file_snapshot(path) == before
+    assert [c.kwargs.get("recheck", False) for c in load.call_args_list] == [False, True]

@@ -1,15 +1,17 @@
-"""在下载前统一分配课程目录，按分类和 URL 去重，复查只下载新发现的条目。"""
+"""规划并检查根目录、分配课程目录，按分类和 URL 去重，复查只下载新条目。"""
 
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from bb_sync.blackboard import downloader, scraper
 from bb_sync.blackboard.models import Course, FileItem, SavedFile, SyncStats
 from bb_sync.browser.errors import is_target_closed
+from bb_sync.core.config import Settings
 from bb_sync.core.errors import ConfigError
 from bb_sync.core.output import (
     STYLE_HEADING,
@@ -19,6 +21,65 @@ from bb_sync.core.output import (
     STYLE_WARN,
     Console,
 )
+
+
+def plan_root(settings: Settings, config_path: Path, cli_root: str | None) -> Path:
+    """计算下载根目录：CLI ``--root`` > 配置 ``root``。
+
+    相对路径基准：CLI 传的相对路径以 CWD 为基准，配置里的相对路径以配置文件目录为基准。
+    """
+    if cli_root:
+        raw = Path(cli_root).expanduser()
+        return raw if raw.is_absolute() else (Path.cwd() / raw).resolve()
+    return settings.resolve_root(config_path)
+
+
+def _macos_volume_root(root: Path) -> Path | None:
+    """返回根目录所属的 macOS ``/Volumes/<名称>``，不在该位置则返回 None。"""
+    if sys.platform != "darwin":
+        return None
+    posix = PurePosixPath(str(root).replace("\\", "/"))
+    if len(posix.parts) < 3 or posix.parts[:2] != ("/", "Volumes"):
+        return None
+    return Path(posix.parts[0]) / posix.parts[1] / posix.parts[2]
+
+
+def drive_available(root: Path) -> bool:
+    """检查盘符或 macOS 外接卷的根位置当前是否存在。"""
+    location = Path(root.anchor) if root.drive else _macos_volume_root(root)
+    if location is None:
+        return True
+    try:
+        return location.exists()
+    except OSError:
+        return False
+
+
+def _drive_label(root: Path) -> str:
+    """磁盘不可用时，用于错误信息的盘符或挂载点。"""
+    if root.drive:
+        return root.drive
+    volume = _macos_volume_root(root)
+    return str(volume) if volume is not None else str(root)
+
+
+def ensure_root_directory(root: Path) -> bool:
+    """确保下载根目录可用，返回调用前该目录是否尚不存在。"""
+    first_run = not root.exists()
+    if not drive_available(root):
+        raise ConfigError(
+            f"下载根目录所在磁盘不可用：{_drive_label(root)}（当前配置：{root}）",
+            "请确认该磁盘已连接/挂载，或用 --root <可用目录> 临时指定；"
+            "也可运行 bb-sync config set root <可用目录> 永久修改",
+        )
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigError(
+            f"无法创建下载根目录：{root}",
+            f"{exc}；请检查路径权限，或运行 bb-sync config set root <可用目录> 修改配置",
+        ) from exc
+    return first_run
 
 
 def folder_name(course: Course, explicit_dirs: dict[str, str]) -> str:

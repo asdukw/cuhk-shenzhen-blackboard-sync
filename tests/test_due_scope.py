@@ -9,7 +9,7 @@ import pytest
 
 from bb_sync.blackboard import scraper
 from bb_sync.blackboard.models import ContentScan, Course
-from bb_sync.core import due, service
+from bb_sync.core import due, scan_notices, service
 from bb_sync.core.errors import BbSyncError, NetworkError
 from conftest import file_snapshot, raise_timeout, sample_task
 
@@ -36,7 +36,7 @@ def test_partial_scan_preserves_file(cli, monkeypatch, command, failure, courses
         parse = Mock(side_effect=NetworkError("公告内容不完整"))
         monkeypatch.setattr(service.scraper, "parse_announcement_due_items", parse)
     if failure == "missing_key":
-        monkeypatch.setattr(service, "_load_announcements", lambda *a: {"_1_1": []})
+        monkeypatch.setattr(scan_notices, "load_announcements", lambda *a, **kw: {"_1_1": []})
 
     result = cli(["--json", command, "--root", str(previous.parent)])
     assert result.exit_code == 0, result.stderr

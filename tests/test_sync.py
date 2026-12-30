@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from playwright.sync_api import Page
 
-from bb_sync.core.errors import (
-    NetworkError,
-)
+from bb_sync.core import scan_courses, scan_home, scan_notices
+from bb_sync.core.errors import NetworkError
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -171,11 +172,13 @@ def test_scan_due_items_merges_quiz_and_tracks_failures(monkeypatch) -> None:
     monkeypatch.setattr(service.scraper, "scrape_due_items", fake_due)
     monkeypatch.setattr(service.scraper, "parse_announcement_due_items", fake_parse)
 
-    scan = service._scan_due_items(
-        None,
+    console = Console(quiet=True)
+    inputs = scan_courses.ScanInputs(scan_home.HomeTodos(console, {}), announcements)
+    scan = scan_courses.scan_due_items(
+        Mock(spec=Page),
         [course_a, course_b, course_c],
-        Console(quiet=True),
-        announcements,
+        console,
+        inputs,
         content_scans={c.bb_id: service.ContentScan(pages=1) for c in (course_a, course_b)},
     )
 
@@ -199,11 +202,12 @@ def test_scan_due_items_global_announcement_failure_marks_all_courses(monkeypatc
     monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *a: [])
     monkeypatch.setattr(service.scraper, "scrape_due_items", lambda page, course, console: [])
 
-    scan = service._scan_due_items(
-        None,
+    console = Console(quiet=True)
+    scan = scan_courses.scan_due_items(
+        Mock(spec=Page),
         courses,
-        Console(quiet=True),
-        None,
+        console,
+        scan_courses.ScanInputs(scan_home.HomeTodos(console, {})),
         content_scans={c.bb_id: service.ContentScan(pages=1) for c in courses},
     )
 
@@ -228,7 +232,9 @@ def test_load_announcements_groups_entries_once(monkeypatch) -> None:
     course_a = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
     course_b = Course(bb_id="_2_1", title="MDS5020:Data Mining_L01")
 
-    groups = service._load_announcements(object(), [course_a, course_b], Console(quiet=True))
+    groups = scan_notices.load_announcements(
+        Mock(spec=Page), [course_a, course_b], Console(quiet=True)
+    )
 
     assert len(calls) == 1
     assert groups is not None
@@ -247,7 +253,7 @@ def test_load_announcements_failure_returns_none(monkeypatch) -> None:
     monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
 
-    assert service._load_announcements(None, [course], Console(quiet=True)) is None
+    assert scan_notices.load_announcements(Mock(spec=Page), [course], Console(quiet=True)) is None
 
 
 def test_sync_course_records_new_files_with_course_and_category(

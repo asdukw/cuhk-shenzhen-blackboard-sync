@@ -169,10 +169,10 @@ def test_ensure_root_directory_creates_nested_path(tmp_path: Path) -> None:
 
 
 def test_ensure_root_directory_reports_unavailable_drive(tmp_path: Path, monkeypatch) -> None:
-    from bb_sync.core import service
+    from bb_sync.core import service, sync_files
 
     target = tmp_path / "courses"
-    monkeypatch.setattr(service, "_drive_available", lambda root: False)
+    monkeypatch.setattr(sync_files, "drive_available", lambda root: False)
 
     with pytest.raises(ConfigError, match="磁盘不可用"):
         service.ensure_root_directory(target)
@@ -181,9 +181,11 @@ def test_ensure_root_directory_reports_unavailable_drive(tmp_path: Path, monkeyp
 
 def test_macos_unmounted_volume_is_unavailable(monkeypatch) -> None:
     """macOS 的 /Volumes/<名称> 未挂载时，不应在 /Volumes 下误建普通目录。"""
-    from bb_sync.core import service
+    import sys
 
-    monkeypatch.setattr(service.sys, "platform", "darwin")
+    from bb_sync.core import sync_files
+
+    monkeypatch.setattr(sys, "platform", "darwin")
     root = Path("/Volumes/bb-sync-never-mounted/courses")
 
-    assert service._drive_available(root) is False
+    assert sync_files.drive_available(root) is False

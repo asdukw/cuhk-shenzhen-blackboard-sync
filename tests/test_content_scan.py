@@ -30,7 +30,7 @@ from bb_sync.blackboard.models import (
 )
 from bb_sync.blackboard.retry import PageReader, TransientReadError, is_transient, read_coverage
 from bb_sync.blackboard.scraper import scrape_announcement_entries, scrape_due_items
-from bb_sync.core import due, service
+from bb_sync.core import due, scan_home, service
 from bb_sync.core.config import DEFAULT_KEYWORDS
 from bb_sync.core.errors import AuthError, NetworkError
 from bb_sync.core.output import Console
@@ -420,7 +420,7 @@ def test_shared_menu_cannot_leave_the_directory_while_waiting():
 
     page.goto.side_effect = redirect
     page.evaluate.side_effect = moved
-    home = service._HomeTodos(Console(quiet=True), {})
+    home = scan_home.HomeTodos(Console(quiet=True), {})
     result = scan_content_tree(
         page, _COURSE, max_depth=3, keywords={}, collect_files=True, on_home=home.read
     )
@@ -459,7 +459,7 @@ def test_shared_home_accepts_only_a_valid_same_course_directory(target):
 
     page.goto.side_effect = redirect
     page.evaluate.side_effect = read
-    home = service._HomeTodos(Console(quiet=True), {})
+    home = scan_home.HomeTodos(Console(quiet=True), {})
     result = scan_content_tree(
         page, _COURSE, max_depth=3, keywords={}, collect_files=True, on_home=home.read
     )
@@ -1132,7 +1132,7 @@ def test_rechecking_pending_todo_keeps_expanded_group(tmp_path):
     due.write_due_markdown(path, [_COURSE], old)
     expected = due.pending_todos(path)[_COURSE.bb_id]
     reader = PageReader(page)
-    rows, error = service._read_todos(reader, _COURSE, Console(quiet=True), expected)
+    rows, error = scan_home.read_todos(reader, _COURSE, Console(quiet=True), expected)
     assert not error and {i.title for i in rows} == {"HW 1", "HW 2", "HW 3"}
     assert reader.retries == 1 and page.goto.call_count == 1
     button.hover.assert_called_once_with(timeout=500)
@@ -2067,7 +2067,7 @@ def test_shared_menu_retry_revalidates_todo(change):
 
     page.evaluate.side_effect = menu
     page.eval_on_selector_all.side_effect = poll
-    home = service._HomeTodos(Console(quiet=True), {})
+    home = scan_home.HomeTodos(Console(quiet=True), {})
     result = scan_content_tree(
         page, _COURSE, max_depth=3, keywords={}, collect_files=False, on_home=home.read
     )
@@ -2117,7 +2117,7 @@ def test_shared_home_checks_late_todo_without_reopening(case):
     page.wait_for_timeout.side_effect = lambda ms: waits.append(ms) if page.url == _HOME else None
     page.eval_on_selector_all.side_effect = poll
     page.evaluate.side_effect = menu
-    home = service._HomeTodos(Console(quiet=True), {})
+    home = scan_home.HomeTodos(Console(quiet=True), {})
     result = scan_content_tree(
         page, _COURSE, max_depth=3, keywords={}, collect_files=False, on_home=home.read
     )

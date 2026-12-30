@@ -22,7 +22,7 @@ from bb_sync.blackboard.models import (
 from bb_sync.blackboard.scraper import (
     parse_announcement_due_items,
 )
-from bb_sync.core import due, service
+from bb_sync.core import due, scan_content, service
 from bb_sync.core.content_tasks import (
     parse_content_tasks,
     saved_content_deadlines,
@@ -1285,7 +1285,7 @@ def test_content_recheck_preserves_step_and_constraint_types(before, after, redu
     def task(body):
         return parse_content_tasks([replace(paper_entry(_COURSE), body_text=body)], _COURSE)[0]
 
-    assert service._content_reduced(task(before), task(after)) is reduced
+    assert scan_content.content_reduced(task(before), task(after)) is reduced
 
 
 @pytest.mark.parametrize(
@@ -1307,7 +1307,7 @@ def test_recheck_keeps_first_clock_precision(after, reduced):
         return item
 
     first = parse("请于2026年12月27日17:00:36前上传电子版。")
-    assert service._content_reduced(first, parse(after)) is reduced
+    assert scan_content.content_reduced(first, parse(after)) is reduced
 
 
 @pytest.mark.parametrize("day", [27, 28])
@@ -1319,20 +1319,20 @@ def test_recheck_compares_distinct_deadlines_per_entry(day):
         for suffix in (second, second.replace("18:00", ""), "请提交纸质版。")
     ]
     assert items[0].date_conflict and items[0].due_time == ""
-    assert all(service._content_reduced(items[0], revised) for revised in items[1:])
-    assert not service._content_reduced(items[1], items[0])
+    assert all(scan_content.content_reduced(items[0], revised) for revised in items[1:])
+    assert not scan_content.content_reduced(items[1], items[0])
     if day == 27:
         moved = replace(paper_entry(_COURSE), body_text=first + second.replace("27日", "28日"))
         [rescheduled] = parse_content_tasks([moved], _COURSE)
-        assert not service._content_reduced(items[0], rescheduled)
+        assert not scan_content.content_reduced(items[0], rescheduled)
 
 
 def test_recheck_retains_provider_and_explicit_window_year():
     paper = paper_entry(_COURSE)
     [task] = parse_content_tasks([paper], _COURSE)
-    assert service._content_reduced(task, replace(task, provider="content"))
-    assert service._content_reduced(task, replace(task, window_year_inferred=True))
-    assert not service._content_reduced(replace(task, provider="content"), task)
+    assert scan_content.content_reduced(task, replace(task, provider="content"))
+    assert scan_content.content_reduced(task, replace(task, window_year_inferred=True))
+    assert not scan_content.content_reduced(replace(task, provider="content"), task)
 
 
 @pytest.mark.parametrize("command", ["due", "run"])

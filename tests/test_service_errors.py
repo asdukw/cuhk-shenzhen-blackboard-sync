@@ -12,7 +12,7 @@ from playwright.sync_api import Error as PWError
 from bb_sync import cli as entry
 from bb_sync.blackboard import columns, content, deadlines, downloader, scraper, status
 from bb_sync.blackboard.models import ContentScan, FileItem
-from bb_sync.core import service
+from bb_sync.core import content_tasks
 from bb_sync.core.errors import AuthError, NetworkError
 from conftest import file_snapshot
 
@@ -36,7 +36,7 @@ def _failure(monkeypatch, capsys, command: str, root: Path, code: int) -> str:
         (content, "scan_content_tree", TypeError),
         (scraper, "scrape_announcement_entries", KeyError),
         (scraper, "parse_announcement_due_items", AttributeError),
-        (service, "parse_content_tasks", ValueError),
+        (content_tasks, "parse_content_tasks", ValueError),
         (scraper, "scrape_due_items", RuntimeError),
         (deadlines, "read_grade_deadlines", KeyError),
         (columns, "read_columns", TypeError),
