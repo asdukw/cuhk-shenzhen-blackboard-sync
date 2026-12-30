@@ -13,11 +13,12 @@ from bb_sync.blackboard.models import (
     DueItem,
     EventChange,
 )
-from bb_sync.blackboard.retry import PageReader
+from bb_sync.blackboard.retry import PAGE_READ_ERRORS, PageReader
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import due
 from bb_sync.core.column_plan import ColumnPlan, plan_columns
 from bb_sync.core.deadline_time import SOURCE_NAMES, resolve_deadline
+from bb_sync.core.errors import AuthError, UsageError
 from bb_sync.core.output import Console
 
 
@@ -112,7 +113,7 @@ def read_columns(
         return None, ColumnPlan()
     try:
         return columns.read_columns(reader.page, sources.course), ColumnPlan()
-    except Exception as exc:
+    except (*PAGE_READ_ERRORS, UsageError) as exc:
         if is_target_closed(exc):
             raise
         reason = f"评分列不可用（{type(exc).__name__}），逐项读详情"
@@ -143,7 +144,7 @@ def _read_details(
             # 都没有得到日期时，不能把成绩页的同名日期借给这个入口。
             if "grades" in item.sources and cid not in plan.matched and not (detail and detail.day):
                 details.unverified.add(cid)
-        except Exception as exc:
+        except (*PAGE_READ_ERRORS, AuthError, UsageError) as exc:
             if is_target_closed(exc):
                 raise
             reason = f"{item.title}（{cid}）详情读取失败（{type(exc).__name__}）"

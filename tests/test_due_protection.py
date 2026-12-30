@@ -28,7 +28,7 @@ from bb_sync.core.due import (
     update_due_markdown,
     write_due_markdown,
 )
-from bb_sync.core.errors import BbSyncError
+from bb_sync.core.errors import BbSyncError, NetworkError
 from conftest import file_snapshot, native_assignment, paper_entry, raise_timeout, sample_task
 
 # 全量、筛选与失败预览
@@ -50,7 +50,9 @@ def test_partial_scan_preserves_file(cli, monkeypatch, command, failure, courses
     if failure == "announcements":
         monkeypatch.setattr(service.scraper, "scrape_announcement_entries", raise_timeout)
     if failure == "parse":
-        monkeypatch.setattr(service.scraper, "parse_announcement_due_items", raise_timeout)
+        # 实际调用会传 changes 参数，必须保证触发的是来源异常。
+        parse = Mock(side_effect=NetworkError("公告内容不完整"))
+        monkeypatch.setattr(service.scraper, "parse_announcement_due_items", parse)
     if failure == "missing_key":
         monkeypatch.setattr(service, "_load_announcements", lambda *a: {"_1_1": []})
 
@@ -60,6 +62,11 @@ def test_partial_scan_preserves_file(cli, monkeypatch, command, failure, courses
     assert "未写入" in result.stderr and "新作业" in result.stderr
     assert "内容未变" not in result.stderr and "Congratulations" not in result.stderr
     payload = result.json()
+    if failure == "parse":
+        assert all(
+            row["announcement_error"] == "公告解析失败（NetworkError）"
+            for row in payload["due_coverage"]
+        )
     assert payload["due_complete"] is False
     assert payload["due_file_status"] == "skipped_incomplete"
     assert payload["failed"] == int(command == "due" and failure == "todo")

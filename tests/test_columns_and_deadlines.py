@@ -182,6 +182,13 @@ def test_parse_error_is_sanitized_and_browser_close_propagates():
         read_columns(page, _COURSE)
 
 
+def test_column_request_value_error_is_not_json_failure():
+    page = _columns_page()
+    page.context.request.get.side_effect = ValueError("内部参数错误")
+    with pytest.raises(ValueError, match="内部参数错误"):
+        read_columns(page, _COURSE)
+
+
 # 评分列匹配与加速条件
 
 _TIME = datetime(2027, 3, 17, 23, 59, tzinfo=timezone(timedelta(hours=8)))
@@ -349,6 +356,23 @@ def _deadline_page(data, *, address="", status=200):
     page.goto.side_effect = goto
     page.evaluate.return_value = data
     return page
+
+
+@pytest.mark.parametrize("rows", [{"bad": []}, {"partial": [None]}, [["private"]], [[1, None]]])
+def test_malformed_grades_are_not_treated_as_empty(rows):
+    page = _deadline_page(rows)
+    with pytest.raises(NetworkError, match="格式异常") as exc:
+        read_grade_deadlines(page, _COURSE)
+    assert "private" not in str(exc.value)
+
+
+@pytest.mark.parametrize("values", [{"bad": []}, {"partial": [None]}, ["private", 0]])
+def test_malformed_detail_always_removes_guard(values):
+    page = _deadline_page(values)
+    with pytest.raises(NetworkError, match="格式异常") as exc:
+        read_detail_deadline(page, _COURSE, "_2_1")
+    assert "private" not in str(exc.value)
+    page.unroute.assert_called_once()
 
 
 def test_grades_wait_for_stable_rows_and_retain_identical_titles():

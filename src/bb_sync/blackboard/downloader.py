@@ -30,10 +30,15 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote
 
+from playwright.sync_api import Error as PWError
+
 from bb_sync.blackboard.content_text import sanitize_filename
 from bb_sync.blackboard.models import FileItem
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import NetworkError
+
+# 探测和通道只对外部故障降级。Playwright 的断线错误还需原样交回 CLI。
+DOWNLOAD_ERRORS = (OSError, PWError, NetworkError)
 
 #: 作业编号，用于归入 ``assignments/hwN/``。
 #: 英文前缀要求左侧不是字母，避免 ``dataset1`` / ``reset2`` / ``subset3`` 里的
@@ -300,7 +305,7 @@ class DownloadSession:
             resp = self.request.fetch(item.url, method="HEAD", timeout=PROBE_TIMEOUT_MS)
             if resp.status < 400:
                 headers = dict(resp.headers)
-        except Exception as exc:
+        except DOWNLOAD_ERRORS as exc:
             if is_target_closed(exc):
                 raise
             headers = {}
@@ -320,7 +325,7 @@ class DownloadSession:
                 url, headers={"Range": f"bytes=0-{SNIFF_BYTES - 1}"}, timeout=PROBE_TIMEOUT_MS
             )
             return resp.body()[:SNIFF_BYTES]
-        except Exception as exc:
+        except DOWNLOAD_ERRORS as exc:
             if is_target_closed(exc):
                 raise
             return b""
@@ -367,23 +372,28 @@ class DownloadSession:
         with contextlib.suppress(OSError):
             part.unlink()
 
-        if not self._fetch_body(item.url, part):
-            raise NetworkError(f"下载失败：{name}", "检查网络或登录态后重试 bb-sync run")
+        published = False
+        try:
+            if not self._fetch_body(item.url, part):
+                raise NetworkError(f"下载失败：{name}", "检查网络或登录态后重试 bb-sync run")
 
-        written = part.stat().st_size
-        if written == 0:
-            with contextlib.suppress(OSError):
-                part.unlink()
-            return ("empty", name)
-        if size is not None and written != size:
-            with contextlib.suppress(OSError):
-                part.unlink()
-            raise NetworkError(
-                f"下载不完整：{name}（预期 {size} 字节，实际 {written} 字节）",
-                "文件未落盘，重试 bb-sync run 即可",
-            )
+            written = part.stat().st_size
+            if written == 0:
+                return ("empty", name)
+            if size is not None and written != size:
+                raise NetworkError(
+                    f"下载不完整：{name}（预期 {size} 字节，实际 {written} 字节）",
+                    "文件未落盘，重试 bb-sync run 即可",
+                )
 
-        os.replace(part, target)
+            os.replace(part, target)
+            published = True
+        finally:
+            # 两条通道都可能在写入部分内容后出错。清理失败不能掩盖原始异常。
+            if not published:
+                with contextlib.suppress(OSError):
+                    part.unlink()
+
         _remember(index, name, target, written)
         return ("downloaded", name)
 
@@ -405,7 +415,7 @@ class DownloadSession:
             if download.failure() or not part.exists():
                 raise OSError("浏览器下载未完成")
             return True
-        except Exception as exc:
+        except DOWNLOAD_ERRORS as exc:
             with contextlib.suppress(OSError):
                 part.unlink()
             if is_target_closed(exc):
@@ -417,7 +427,7 @@ class DownloadSession:
         try:
             resp = self.request.get(url, timeout=BUFFERED_TIMEOUT_MS)
             part.write_bytes(resp.body())
-        except Exception as exc:
+        except DOWNLOAD_ERRORS as exc:
             if is_target_closed(exc):
                 raise
             return False
@@ -426,6 +436,7 @@ class DownloadSession:
 
 __all__ = [
     "BUFFERED_TIMEOUT_MS",
+    "DOWNLOAD_ERRORS",
     "DOWNLOAD_START_TIMEOUT_MS",
     "DownloadSession",
     "HW_NUM",

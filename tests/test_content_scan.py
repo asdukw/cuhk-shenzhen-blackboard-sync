@@ -365,12 +365,44 @@ def test_body_failure_does_not_discard_attachment_traversal():
 
     def unreadable(expression, *args):
         if page.url == _ROOT:
-            raise RuntimeError("页面异常")
+            raise PWError("页面异常")
         return evaluate(expression, *args)
 
     page.evaluate.side_effect = unreadable
     result = _scan(page, files=True)
     assert result.errors and [f.url for f in result.files] == [_FILE]
+
+
+@pytest.mark.parametrize("source", ["home", "observer", "body"])
+def test_content_scan_propagates_internal_errors(source):
+    page = _page()
+    evaluate = page.evaluate.side_effect
+    error = TypeError("内部逻辑故障")
+
+    def on_home(p, course, observe):
+        if source == "home":
+            raise error
+        observe()
+        return True, None
+
+    def read(script, *args):
+        if page.url == (_ROOT if source == "body" else _HOME):
+            raise error
+        return evaluate(script, *args)
+
+    page.evaluate.side_effect = read
+    with pytest.raises(TypeError) as caught:
+        scan_content_tree(
+            page, _COURSE, max_depth=2, keywords={}, collect_files=False, on_home=on_home
+        )
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("malformed", [{"entries": [None]}, {"folders": [[_CHILD]]}])
+def test_content_scan_rejects_malformed_snapshot(malformed):
+    snapshot = {"busy": False, "empty": False, "entries": [_PAPER], **malformed}
+    result = _scan(_page(snapshot))
+    assert not result.entries and "格式异常" in result.errors[0]
 
 
 def test_shared_menu_cannot_leave_the_directory_while_waiting():

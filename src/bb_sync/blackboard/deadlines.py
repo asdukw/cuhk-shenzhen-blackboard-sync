@@ -13,7 +13,7 @@ from playwright.sync_api import Page, Route
 from bb_sync.blackboard import status, submitter
 from bb_sync.blackboard.content_text import parse_due_date
 from bb_sync.blackboard.models import BASE, Course, DeadlineEvidence
-from bb_sync.blackboard.page_state import wait_for_content
+from bb_sync.blackboard.page_state import checked_text_pairs, wait_for_content
 from bb_sync.blackboard.retry import http_error, read_coverage, stable_view
 from bb_sync.core.deadline_time import extract_time, extract_times
 from bb_sync.core.due_identity import grade_title_keys
@@ -81,7 +81,11 @@ def _check_location(page: Page, url: str) -> None:
     """导航及异步渲染期间都要核对课程、作业与只读模式。"""
     if "adfs" in page.url.lower() or "/webapps/login" in page.url.lower():
         raise AuthError("读取截止时间时登录已失效")
-    expected, actual = urlsplit(url), urlsplit(page.url)
+    expected = urlsplit(url)
+    try:
+        actual = urlsplit(page.url)
+    except ValueError:
+        raise NetworkError("截止时间页面地址格式异常") from None
     # 经典版 My Grades 的旧入口会转至同站点的课程成绩流。
     query = parse_qs(expected.query, keep_blank_values=True)
     if (
@@ -143,7 +147,8 @@ def read_grade_deadlines(page: Page, course: Course) -> list[tuple[str, Deadline
             return None
         ready = not isinstance(rows, dict)
         if not ready:
-            rows = rows["partial"]
+            rows = rows.get("partial")
+        rows = checked_text_pairs(rows, "My Grades 截止栏")
         # 未设 Due 的同名行也会影响归属。刷新时新行不能顶替消失的同名候选。
         names = [grade_title_keys(course, title) for title, _ in rows]
         counts = Counter(name for aliases in names for name in aliases)
@@ -201,7 +206,9 @@ def read_detail_deadline(page: Page, course: Course, content_id: str) -> Deadlin
             return None
         partial = isinstance(values, dict)
         if partial:
-            values = values["partial"]
+            values = values.get("partial")
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise NetworkError("作业详情截止栏格式异常")
         # 详情只对应一个入口。重复字段不增加计数，互相矛盾的值不能直接采用。
         if not coverage.covers({key for text in values for key in _deadline_keys(text)}):
             return None

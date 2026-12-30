@@ -97,7 +97,11 @@ def parse_grade_rows(raw_rows: Iterable[dict[str, str]], course: Course) -> list
 
 def _file_name_from_href(href: str) -> str | None:
     """从 Blackboard 下载链接的 ``fileName`` 参数里取文件名。"""
-    parsed = urlparse(href)
+    try:
+        parsed = urlparse(href)
+    except ValueError:
+        # 回执页可能含损坏的无关链接，继续检查其他附件。
+        return None
     if "/webapps/assignment/download" not in parsed.path:
         return None
     names = parse_qs(parsed.query).get("fileName") or []

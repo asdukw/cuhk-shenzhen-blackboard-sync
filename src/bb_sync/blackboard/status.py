@@ -22,9 +22,10 @@ from playwright.sync_api import TimeoutError as PWTimeout
 from bb_sync.blackboard import content, submitter
 from bb_sync.blackboard.models import BASE, AssignmentLink, Course, SubmissionItem
 from bb_sync.blackboard.page_state import CONTENT_SETTLE_MS
+from bb_sync.blackboard.retry import PAGE_READ_ERRORS
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import status as status_core
-from bb_sync.core.errors import AuthError
+from bb_sync.core.errors import AuthError, NetworkError
 from bb_sync.core.output import Console
 from bb_sync.core.timeouts import NAVIGATION_MS, NAVIGATION_SLOW_MS, POLL_INTERVAL_MS
 
@@ -80,13 +81,24 @@ def _check_login(page: Page) -> None:
         )
 
 
+def _read_rows(page: Page, selector: str, script: str) -> list[dict[str, str]]:
+    """成绩行及链接脚本均返回文本字段。损坏的响应不能充当已确认的空列表。"""
+    rows = page.eval_on_selector_all(selector, script)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or not all(isinstance(v, str) for v in row.values())
+        for row in rows
+    ):
+        raise NetworkError("提交状态页面返回格式异常")
+    return rows
+
+
 def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[SubmissionItem]:
     """读取一门课的 My Grades 表格。"""
     url = f"{BASE}{GRADEBOOK_PATH}?course_id={course.bb_id}"
     resp = page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_SLOW_MS)
     _check_login(page)
     if resp and resp.status >= 400:
-        raise RuntimeError(f"My Grades 返回 HTTP {resp.status}")
+        raise NetworkError(f"My Grades 返回 HTTP {resp.status}")
 
     with contextlib.suppress(PWTimeout):
         page.wait_for_selector(".sortable_item_row, .gradeTableNew", timeout=_GRADE_ROWS_TIMEOUT_MS)
@@ -95,7 +107,7 @@ def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[Subm
         page.evaluate(
             "() => { if (window.mygrades && mygrades.filter) mygrades.filter('A', true); }"
         )
-    except Exception as exc:
+    except PAGE_READ_ERRORS as exc:
         if is_target_closed(exc):
             raise
     page.wait_for_timeout(_FILTER_SETTLE_MS)
@@ -108,7 +120,7 @@ def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[Subm
         if count and stable >= 2:
             break
         page.wait_for_timeout(POLL_INTERVAL_MS)
-    raw = page.eval_on_selector_all(".sortable_item_row", _GRADE_ROW_JS)
+    raw = _read_rows(page, ".sortable_item_row", _GRADE_ROW_JS)
     items = status_core.parse_grade_rows(raw, course)
     console.debug(f"[status] {course.code or course.title}: {len(items)} 行")
     return items
@@ -135,16 +147,12 @@ def _collect_area_links(
         if resp and resp.status >= 400:
             return
         page.wait_for_timeout(CONTENT_SETTLE_MS)
-    except AuthError:
-        raise
-    except PWTimeout:
-        return
-    except Exception as exc:
+    except PAGE_READ_ERRORS as exc:
         if is_target_closed(exc):
             raise
         return
 
-    anchors = page.eval_on_selector_all("a[href*='uploadAssignment']", _ANCHOR_JS)
+    anchors = _read_rows(page, "a[href*='uploadAssignment']", _ANCHOR_JS)
     for anchor in anchors:
         href = str(anchor.get("href") or "")
         match = _ID_RE.search(href)
@@ -163,7 +171,7 @@ def _collect_area_links(
 
     if depth >= max_depth:
         return
-    subs = page.eval_on_selector_all("a[href*='listContent.jsp']", _ANCHOR_JS)
+    subs = _read_rows(page, "a[href*='listContent.jsp']", _ANCHOR_JS)
     for sub in subs:
         sub_url = str(sub.get("href") or "")
         if not sub_url:
@@ -189,9 +197,7 @@ def scrape_assignment_links(
     """收集课程内容区里的全部作业提交入口。"""
     try:
         menu = content.collect_menu_links(page, course)
-    except AuthError:
-        raise
-    except Exception as exc:  # 内容区结构变化不应该让整条 status 失败
+    except PAGE_READ_ERRORS as exc:  # 内容区结构变化不应该让整条 status 失败
         if is_target_closed(exc):
             raise
         console.debug(f"[status] {course.code or course.title}: 读取内容区失败: {exc}")
@@ -236,7 +242,7 @@ def enrich_receipt(
     if when is None:
         return replace(item, content_id=link.content_id)
 
-    anchors = page.eval_on_selector_all("a", _ANCHOR_JS)
+    anchors = _read_rows(page, "a", _ANCHOR_JS)
     files = status_core.parse_submission_files(anchors)
     console.debug(
         f"[status] {course.code or course.title} / {item.title}: 回执 {when}，{len(files)} 个文件"
@@ -268,9 +274,7 @@ def scrape_course_status(page: Page, course: Course, console: Console) -> list[S
         if status_core.needs_receipt(item):
             try:
                 enriched.append(enrich_receipt(page, course, item, link, console))
-            except AuthError:
-                raise
-            except Exception as exc:
+            except PAGE_READ_ERRORS as exc:
                 if is_target_closed(exc):
                     raise
                 console.debug(

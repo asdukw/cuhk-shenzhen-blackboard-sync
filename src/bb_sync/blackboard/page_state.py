@@ -69,6 +69,22 @@ def snapshot_script(name: Literal["todo_snapshot.js", "announcement_entries.js"]
     return list_snapshot(resource.read_text(encoding="utf-8"))
 
 
+def checked_text_pairs(rows: object, label: str) -> list[tuple[str, str]]:
+    """在脚本返回时校验两列字符串，如链接与标题、作业名与成绩栏。"""
+    if not isinstance(rows, list):
+        raise NetworkError(f"{label}列表格式异常")
+    result = []
+    for pair in rows:
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(v, str) for v in pair)
+        ):
+            raise NetworkError(f"{label}格式异常")
+        result.append((pair[0], pair[1]))
+    return result
+
+
 def check_module_location(page: Page, course: Course | None = None) -> None:
     """课程主页允许从 launcher 跳到本课模块页。公告只接受「我的公告」全局页。"""
     actual = urlsplit(page.url)

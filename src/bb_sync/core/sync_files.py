@@ -108,7 +108,7 @@ def download_files(
     for item in uniq.values():
         try:
             status, name = downloads.download_item(item, course_dir, dry_run, index)
-        except Exception as exc:  # 单个文件失败不中断整门课
+        except downloader.DOWNLOAD_ERRORS as exc:  # 单个文件失败不中断整门课
             if is_target_closed(exc):
                 raise
             stats.bump("failed")

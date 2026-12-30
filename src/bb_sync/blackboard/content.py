@@ -18,9 +18,15 @@ from bb_sync.blackboard.content_text import (
     sanitize_filename,
 )
 from bb_sync.blackboard.models import BASE, ContentEntry, ContentScan, Course, FileItem
-from bb_sync.blackboard.page_state import check_module_location, list_snapshot, wait_for_content
+from bb_sync.blackboard.page_state import (
+    check_module_location,
+    checked_text_pairs,
+    list_snapshot,
+    wait_for_content,
+)
 from bb_sync.blackboard.retry import (
     LIST_SNAPSHOT_ATTEMPTS,
+    PAGE_READ_ERRORS,
     PageReader,
     http_error,
     is_transient,
@@ -28,7 +34,7 @@ from bb_sync.blackboard.retry import (
     stable_view,
 )
 from bb_sync.browser.errors import is_target_closed
-from bb_sync.core.errors import AuthError, BbSyncError, NetworkError
+from bb_sync.core.errors import BbSyncError, NetworkError
 from bb_sync.core.timeouts import NAVIGATION_MS
 
 _DIRECTORY_READY_MS = 3_000
@@ -168,9 +174,19 @@ def _read_entries(
 
     def read() -> tuple[list[dict[str, str]], list[tuple[str, str]]] | None:
         snapshot = page.evaluate(_SNAPSHOT)
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("entries"), list):
+            raise NetworkError("课程内容列表格式异常")
+        if not all(isinstance(snapshot.get(k), bool) for k in ("busy", "empty")):
+            raise NetworkError("课程内容加载状态异常")
+        folders = checked_text_pairs(snapshot.get("folders"), "目录链接")
         # 加载中已经能辨认的条目也不能在后续帧丢失。正文允许补全或改写。
-        keys = _folder_keys(snapshot["folders"], course_id)
+        keys = _folder_keys(folders, course_id)
         for row in snapshot["entries"]:
+            if not isinstance(row, dict) or not all(
+                isinstance(row.get(k), str)
+                for k in ("id", "href", "icon_alt", "title", "body_text")
+            ):
+                raise NetworkError("课程内容条目格式异常")
             if _ENTRY_ID.fullmatch(row["id"]):
                 keys.append(("entry", row["id"]))
                 # 入口路径忽略查询参数。普通资料也可用 contentWrapper，须有 VeriGuide 迹象。
@@ -192,7 +208,7 @@ def _read_entries(
         # 只有明确空态和非空列表两者恰有一个出现时，才接受这一帧。
         if snapshot["busy"] or bool(snapshot["entries"]) == bool(snapshot["empty"]):
             return None
-        return snapshot["entries"], snapshot["folders"]
+        return snapshot["entries"], folders
 
     settled = wait_for_content(page, _READY, _DIRECTORY_READY_MS, settle_ms=0)
     rows, folders = stable_view(page, read, settled, attempts=LIST_SNAPSHOT_ATTEMPTS)
@@ -241,18 +257,20 @@ def _read_folder(
         # 正文提取失败使待办不完整，仍应继续查找附件和下级目录。
         try:
             subs = _read_entries(page, scan, course_id, url, folder)
-        except Exception as exc:
+        except PAGE_READ_ERRORS as exc:
             if is_transient(exc):
                 if not retry:
                     raise
-            elif isinstance(exc, (AuthError, NetworkError)):
+            elif isinstance(exc, NetworkError):
                 raise
             scan.errors.append(f"{folder} 正文{_problem(exc)}")
         _check_location(page, url, course_id)
     else:
         wait_for_content(page, "a[href*='bbcswebdav']", _FILE_LINK_READY_MS)
     if collect_files:
-        files = page.eval_on_selector_all("a[href*='bbcswebdav']", _LINKS)
+        files = checked_text_pairs(
+            page.eval_on_selector_all("a[href*='bbcswebdav']", _LINKS), "课程链接"
+        )
         for href, name in files:
             if course_id and "bbcswebdav" not in _local_path(href).split("/"):
                 continue
@@ -271,7 +289,9 @@ def _read_folder(
     # 只有正文失败或旧附件接口没有快照时才单查子目录。稳定的空链接列表也要保留。
     if subs is None:
         scope = "#content_listContainer " if course_id else ""
-        subs = page.eval_on_selector_all(scope + "a[href*='listContent.jsp']", _LINKS)
+        subs = checked_text_pairs(
+            page.eval_on_selector_all(scope + "a[href*='listContent.jsp']", _LINKS), "子目录链接"
+        )
     if course_id:
         _check_location(page, url, course_id)
     return scan, subs
@@ -320,7 +340,7 @@ def _walk(
                 label = name or cid
                 child_folder = folder if label == folder else f"{folder} / {label}"
                 pending.append((child, child_folder, level + 1))
-        except Exception as exc:
+        except PAGE_READ_ERRORS as exc:
             scan.errors.append(f"{folder} {_problem(exc)}")
     scan.retries = reader.retries
     if skipped := len(limited - visited):
@@ -368,7 +388,9 @@ def collect_menu_links(page: Page, course: Course) -> list[tuple[str, str]]:
         timeout=NAVIGATION_MS,
     )
     wait_for_content(page, "a[href*='listContent.jsp']", _MENU_READY_MS)
-    pairs = page.eval_on_selector_all("a[href*='listContent.jsp']", _LINKS)
+    pairs = checked_text_pairs(
+        page.eval_on_selector_all("a[href*='listContent.jsp']", _LINKS), "课程链接"
+    )
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
     for href, name in pairs:
@@ -403,8 +425,14 @@ def _read_menu(
 
     def read() -> list[tuple[str, str]] | None:
         snapshot = page.evaluate(_MENU_SNAPSHOT, _MENU)
-        menu = snapshot["folders"] if isinstance(snapshot, dict) else snapshot
-        if not coverage.covers(_folder_keys(menu or [], course.bb_id)):
+        if snapshot is None:
+            return None
+        if isinstance(snapshot, dict) and not isinstance(snapshot.get("busy"), bool):
+            raise NetworkError("课程菜单加载状态异常")
+        menu = checked_text_pairs(
+            snapshot.get("folders") if isinstance(snapshot, dict) else snapshot, "课程菜单"
+        )
+        if not coverage.covers(_folder_keys(menu, course.bb_id)):
             return None
         if isinstance(snapshot, dict) and snapshot["busy"]:
             return None
@@ -417,7 +445,7 @@ def _read_menu(
             # 只记已出现过的目录，最终结果仍须独立稳定。菜单暂时不可读不能打断 To Do。
             try:
                 read()
-            except Exception as exc:
+            except PAGE_READ_ERRORS as exc:
                 if is_target_closed(exc):
                     raise
 
@@ -461,7 +489,7 @@ def scan_content_tree(
         ]
         if not roots:
             raise NetworkError("未找到本课程内容区入口")
-    except Exception as exc:
+    except PAGE_READ_ERRORS as exc:
         return ContentScan(errors=[f"课程菜单 {_problem(exc)}"], retries=reader.retries)
     folders = _walk(
         page,

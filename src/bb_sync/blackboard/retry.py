@@ -20,6 +20,9 @@ from bb_sync.core.deadline_time import clock_coverage
 from bb_sync.core.errors import NetworkError
 from bb_sync.core.timeouts import POLL_INTERVAL_MS
 
+# 允许按来源降级的外部故障。捕获后须优先透传断线，是否重读仍由 is_transient 判断。
+PAGE_READ_ERRORS = (PWError, TimeoutError, ConnectionError, NetworkError)
+
 _READ_RETRY_DELAY_MS = 500
 _DEFAULT_SNAPSHOT_ATTEMPTS = 6
 # 门户、课程菜单、目录和公告使用相同的列表取样上限。
@@ -111,7 +114,7 @@ class PageReader:
         try:
             try:
                 return fn(self.page, False, *args, **kwargs)
-            except Exception as exc:
+            except PAGE_READ_ERRORS as exc:
                 if not self.allow_retry or not is_transient(exc):
                     raise
             self.page.wait_for_timeout(_READ_RETRY_DELAY_MS)

@@ -98,13 +98,14 @@ def read_columns(page: Page, course: Course) -> list[GradeColumn]:
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if response.status != 200 or mime != "application/json":
                 raise NetworkError("评分列接口不可用")
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                raise NetworkError("评分列返回无效 JSON") from None
         finally:
             response.dispose()
     except PlaywrightError as exc:
         if is_target_closed(exc):
             raise
         raise NetworkError("评分列请求失败") from None
-    except ValueError:
-        raise NetworkError("评分列返回无效 JSON") from None
     return _parse(data, course.bb_id)

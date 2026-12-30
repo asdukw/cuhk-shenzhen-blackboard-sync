@@ -2555,12 +2555,12 @@ def test_scan_due_items_merges_quiz_and_tracks_failures(monkeypatch) -> None:
 
     def fake_due(page, course, console):
         if course is not course_a:
-            raise RuntimeError("主页超时")
+            raise NetworkError("主页超时")
         return [homework]
 
     def fake_parse(entries, course):
         if course is course_c:
-            raise RuntimeError("公告解析失败")
+            raise NetworkError("公告解析失败")
         return [quiz] if course is course_b else []
 
     announcements = {
@@ -2643,7 +2643,7 @@ def test_load_announcements_failure_returns_none(monkeypatch) -> None:
     from bb_sync.core.output import Console
 
     def fake_entries(page):
-        raise RuntimeError("公告超时")
+        raise NetworkError("公告超时")
 
     monkeypatch.setattr(service.scraper, "scrape_announcement_entries", fake_entries)
     course = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
@@ -3308,7 +3308,7 @@ class _FakeRequestContext:
         if isinstance(self._head, Exception):
             raise self._head
         if self._head is None:
-            raise RuntimeError("HEAD 不可用")
+            raise OSError("HEAD 不可用")
         return self._head
 
     def get(self, url: str, timeout=None, headers=None, **kwargs):
@@ -3316,7 +3316,7 @@ class _FakeRequestContext:
         if isinstance(self._get, Exception):
             raise self._get
         if self._get is None:
-            raise RuntimeError("GET 不可用")
+            raise OSError("GET 不可用")
         return self._get
 
 
@@ -3498,11 +3498,13 @@ def test_download_uses_browser_channel_and_atomic_write(tmp_path: Path) -> None:
 
 
 def test_download_falls_back_to_buffered_when_browser_fails(tmp_path: Path) -> None:
+    from playwright.sync_api import Error as PWError
+
     from bb_sync.blackboard.downloader import DownloadSession
 
     body = b"%PDF-1.7 buffered"
     request = _FakeRequestContext(head=_head_response(len(body)), get=_FakeAPIResponse(body=body))
-    page = _FakePage(error=RuntimeError("浏览器下载不可用"))
+    page = _FakePage(error=PWError("浏览器下载不可用"))
     session = DownloadSession(page, request)
 
     status, _ = session.download_item(_file_item("doc.pdf"), tmp_path, dry_run=False)
@@ -3517,7 +3519,7 @@ def test_download_stops_trying_browser_after_first_failure(tmp_path: Path) -> No
 
     body = b"%PDF-1.7 data"
     request = _FakeRequestContext(head=_head_response(len(body)), get=_FakeAPIResponse(body=body))
-    page = _FakePage(error=RuntimeError("浏览器下载不可用"))
+    page = _FakePage(error=TimeoutError("浏览器下载不可用"))
     session = DownloadSession(page, request)
 
     session.download_item(_file_item("a.pdf"), tmp_path, dry_run=False)
@@ -3590,6 +3592,63 @@ def test_download_rejects_incomplete_file(tmp_path: Path) -> None:
 
     assert not (tmp_path / "lectures" / "doc.pdf").exists()
     assert not (tmp_path / "lectures" / "doc.pdf.part").exists()
+
+
+@pytest.mark.parametrize(
+    "error_type", [TypeError, KeyError, AttributeError, RuntimeError, ValueError]
+)
+def test_downloader_propagates_internal_errors(tmp_path: Path, error_type: type[Exception]) -> None:
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    error = error_type("内部错误")
+    item = _file_item("doc.pdf")
+    part = tmp_path / "unused.part"
+    request = _FakeRequestContext(head=error, get=error)
+    session = DownloadSession(_FakePage(error=error), request)
+    for action in (
+        lambda: session.probe(item),
+        lambda: session._peek_head(item.url),
+        lambda: session._try_browser_download(item.url, part),
+        lambda: session._try_buffered(item.url, part),
+    ):
+        with pytest.raises(error_type) as got:
+            action()
+        assert got.value is error
+
+
+def test_download_does_not_retry_after_internal_save_error(tmp_path: Path) -> None:
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    class BrokenDownload(_FakeDownload):
+        def save_as(self, path: str) -> None:
+            super().save_as(path)
+            raise RuntimeError("写入后出错")
+
+    request = _FakeRequestContext(head=_head_response(8))
+    session = DownloadSession(_FakePage(download=BrokenDownload(b"partial")), request)
+    with pytest.raises(RuntimeError, match="写入后出错"):
+        session.download_item(_file_item("doc.pdf"), tmp_path, dry_run=False)
+    assert request.calls == [("fetch", "HEAD")]
+    assert session.browser_download_failed is False
+    assert not list((tmp_path / "lectures").iterdir())
+
+
+def test_download_discards_partial_buffered_file(tmp_path: Path, monkeypatch) -> None:
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    write = Path.write_bytes
+
+    def fail_write(path: Path, data: bytes) -> None:
+        write(path, data[:1])
+        raise OSError("磁盘已满")
+
+    request = _FakeRequestContext(head=_head_response(8), get=_FakeAPIResponse(body=b"buffered"))
+    session = DownloadSession(_FakePage(error=TimeoutError()), request)
+    monkeypatch.setattr(Path, "write_bytes", fail_write)
+    with pytest.raises(NetworkError, match="下载失败"):
+        session.download_item(_file_item("doc.pdf"), tmp_path, dry_run=False)
+    assert request.calls == [("fetch", "HEAD"), ("get", None)]
+    assert not list((tmp_path / "lectures").iterdir())
 
 
 def test_download_updates_index_for_same_run(tmp_path: Path) -> None:
@@ -3891,6 +3950,8 @@ def test_do_login_propagates_target_closed_without_auth_error_or_debug(
 
 
 def test_downloader_propagates_target_closed_at_all_boundaries() -> None:
+    from playwright._impl._errors import TargetClosedError
+
     from bb_sync.blackboard.downloader import DownloadSession
     from bb_sync.blackboard.models import FileItem
 
@@ -3906,7 +3967,8 @@ def test_downloader_propagates_target_closed_at_all_boundaries() -> None:
         def get(self, *args, **kwargs):
             raise self.exc
 
-    error = _fake_target_closed()
+    # 真实断线是 Playwright Error 的子类，不能被普通的下载异常处理分支吞掉。
+    error = TargetClosedError("closed")
     session = DownloadSession(object(), _BoomRequest(error))
     with pytest.raises(Exception) as got:
         session.probe(item)
@@ -3929,8 +3991,8 @@ def test_downloader_propagates_target_closed_at_all_boundaries() -> None:
     assert got_browser.value is error
     assert not part.exists()
 
-    # 普通局部异常继续按原有降级逻辑处理。
-    ordinary = DownloadSession(object(), _BoomRequest(RuntimeError("network")))
+    # 断线以外的网络错误仍允许降级。
+    ordinary = DownloadSession(object(), _BoomRequest(NetworkError("network")))
     name, size = ordinary.probe(item)
     assert name == "Tutorial 1" and size is None
     assert ordinary._peek_head(item.url) == b""
@@ -3989,7 +4051,7 @@ def test_sync_course_propagates_target_closed_and_keeps_ordinary_failure(
         tmp_path / "c2",
         options,
         stats,
-        _FakeDownloads(RuntimeError("network")),  # type: ignore[arg-type]
+        _FakeDownloads(OSError("network")),  # type: ignore[arg-type]
         None,
     )
     assert stats.failed == 1 and stats.downloaded == 0
@@ -4012,7 +4074,7 @@ def test_load_announcements_propagates_target_closed(monkeypatch) -> None:
     monkeypatch.setattr(
         service.scraper,
         "scrape_announcement_entries",
-        lambda page: (_ for _ in ()).throw(RuntimeError("announcements down")),
+        lambda page: (_ for _ in ()).throw(NetworkError("announcements down")),
     )
     assert service._load_announcements(object(), [], Console(quiet=True)) is None
 
@@ -4053,8 +4115,9 @@ def test_scan_due_items_propagates_target_closed_from_todo_and_announcement(
     monkeypatch.setattr(
         service.scraper,
         "scrape_due_items",
-        lambda *args: (_ for _ in ()).throw(RuntimeError("todo down")),
+        lambda *args: (_ for _ in ()).throw(NetworkError("todo down")),
     )
+    monkeypatch.setattr(service.deadlines, "read_grade_deadlines", lambda *args: [])
     monkeypatch.setattr(service.scraper, "parse_announcement_due_items", lambda *args: [])
     scan = service._scan_due_items(
         object(),
@@ -4109,7 +4172,7 @@ def test_collect_status_propagates_target_closed_and_keeps_ordinary_degradation(
     def fake_status(page, course, console):
         calls.append(course.bb_id)
         if course.bb_id == course_a.bb_id:
-            raise RuntimeError("ordinary page error")
+            raise NetworkError("ordinary page error")
         return []
 
     monkeypatch.setattr(service.status_scraper, "scrape_course_status", fake_status)

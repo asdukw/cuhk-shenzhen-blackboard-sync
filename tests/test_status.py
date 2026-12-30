@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import pytest
+from playwright.sync_api import Error as PWError
 
 from bb_sync.blackboard.models import AssignmentLink, Course, StatusStats, SubmissionItem
 from bb_sync.core import status as status_core
+from bb_sync.core.errors import AuthError, NetworkError
 
 
 def _course() -> Course:
@@ -315,13 +318,46 @@ def test_scrape_grade_rows_propagates_target_closed_from_suppressed_evaluate(
         )
     assert got.value is error
 
-    # 普通异常仍按原逻辑忽略，不影响后续表格读取。
+    # 筛选脚本执行失败不影响后续表格读取。
     items = status_scraper.scrape_grade_rows(
-        _GradePage(evaluate_error=RuntimeError("filter failed")),  # type: ignore[arg-type]
+        _GradePage(evaluate_error=PWError("filter failed")),  # type: ignore[arg-type]
         _course(),
         Console(quiet=True),
     )
     assert items == []
+
+
+def test_grade_http_failure_and_expired_login() -> None:
+    from bb_sync.blackboard.status import scrape_grade_rows
+    from bb_sync.core.output import Console
+
+    page = Mock(url="https://bb.cuhk.edu.cn/webapps/gradebook/do/student/viewGrades")
+    page.goto.return_value.status = 503
+    with pytest.raises(NetworkError, match="HTTP 503"):
+        scrape_grade_rows(page, _course(), Console(quiet=True))
+    page.url = "https://bb.cuhk.edu.cn/webapps/login/"
+    with pytest.raises(AuthError):
+        scrape_grade_rows(page, _course(), Console(quiet=True))
+
+
+def test_status_filter_propagates_internal_error() -> None:
+    from bb_sync.blackboard.status import scrape_grade_rows
+    from bb_sync.core.output import Console
+
+    with pytest.raises(RuntimeError, match="内部故障"):
+        scrape_grade_rows(
+            _GradePage(evaluate_error=RuntimeError("内部故障")),  # type: ignore[arg-type]
+            _course(),
+            Console(quiet=True),
+        )
+
+
+def test_bad_receipt_url_does_not_hide_other_files() -> None:
+    anchors = [
+        {"href": "http://[bad"},
+        {"href": "/webapps/assignment/download?fileName=report.pdf"},
+    ]
+    assert status_core.parse_submission_files(anchors) == ("report.pdf",)
 
 
 def test_collect_area_links_propagates_target_closed_and_swallows_ordinary() -> None:
@@ -349,7 +385,7 @@ def test_collect_area_links_propagates_target_closed_and_swallows_ordinary() -> 
     assert got.value is error
 
     _collect_area_links(
-        _Page(RuntimeError("ordinary")),  # type: ignore[arg-type]
+        _Page(PWError("ordinary")),  # type: ignore[arg-type]
         "https://bb/area",
         1,
         2,
@@ -380,7 +416,7 @@ def test_scrape_assignment_links_propagates_target_closed(monkeypatch) -> None:
     monkeypatch.setattr(
         status_scraper.content,
         "collect_menu_links",
-        lambda page, course: (_ for _ in ()).throw(RuntimeError("structure changed")),
+        lambda page, course: (_ for _ in ()).throw(NetworkError("structure changed")),
     )
     assert (
         status_scraper.scrape_assignment_links(

@@ -34,14 +34,20 @@ from bb_sync.blackboard.models import (
     StatusStats,
     SyncStats,
 )
-from bb_sync.blackboard.retry import PageReader, ReadCoverage, TransientReadError, read_coverage
+from bb_sync.blackboard.retry import (
+    PAGE_READ_ERRORS,
+    PageReader,
+    ReadCoverage,
+    TransientReadError,
+    read_coverage,
+)
 from bb_sync.browser import launcher
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import due, due_scan, sync_files, sync_output
 from bb_sync.core.config import Settings
 from bb_sync.core.content_tasks import content_step_loss, missing_delivery, parse_content_tasks
 from bb_sync.core.due_scan import DueScan
-from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError
+from bb_sync.core.errors import AuthError, ConfigError, NetworkError, NotFoundError, UsageError
 from bb_sync.core.output import (
     STYLE_ACCENT,
     STYLE_MUTED,
@@ -186,7 +192,7 @@ def _read_content(
             collect_files=collect_files,
             on_home=on_home,
         )
-    except Exception as exc:
+    except PAGE_READ_ERRORS as exc:
         if is_target_closed(exc):
             raise
         result = ContentScan(errors=[f"读取课程内容失败（{type(exc).__name__}）"])
@@ -244,7 +250,7 @@ def _load_announcements(
             if reader.retries:
                 console.log("[due] 公告页重试成功")
         return scraper.group_announcement_entries(entries, courses, ambiguous=ambiguous)
-    except Exception as exc:  # 公告失败不阻塞主流程
+    except PAGE_READ_ERRORS as exc:  # 公告失败不阻塞主流程
         if is_target_closed(exc):
             raise
         console.warn(f"公告抓取失败（全部课程）: {exc}")
@@ -285,9 +291,7 @@ def _check_announcements(
             check.items = scraper.parse_announcement_due_items(
                 groups[cid], course, changes=check.changes
             )
-        except Exception as exc:
-            if is_target_closed(exc):
-                raise
+        except NetworkError as exc:
             check.changes.clear()
             check.error = f"公告解析失败（{type(exc).__name__}）"
             continue
@@ -333,9 +337,7 @@ def _check_announcements(
             revised = scraper.parse_announcement_due_items(
                 fresh[cid], course, changes=revised_changes
             )
-        except Exception as exc:
-            if is_target_closed(exc):
-                raise
+        except NetworkError as exc:
             check.error = f"复查公告解析失败（{type(exc).__name__}）"
             continue
         reduced = Counter(scraper.announcement_keys(groups[cid])) - Counter(
@@ -358,9 +360,7 @@ def _check_announcements(
 def _content_tasks(result: ContentScan, course: Course) -> list[DueItem]:
     try:
         return parse_content_tasks(result.entries, course)
-    except Exception as exc:
-        if is_target_closed(exc):
-            raise
+    except NetworkError as exc:
         result.errors.append(f"作业要求解析失败（{type(exc).__name__}）")
         return []
 
@@ -502,7 +502,7 @@ def _read_todos(
 
     try:
         return reader.read_attempt(read), ""
-    except Exception as exc:
+    except PAGE_READ_ERRORS as exc:
         if is_target_closed(exc):
             raise
         console.warn(f"[due] {course.code or course.title} To Do 抓取失败: {exc}")
@@ -580,7 +580,7 @@ def _read_grades(
 
     try:
         return reader.read_attempt(read), ""
-    except Exception as exc:
+    except (*PAGE_READ_ERRORS, AuthError, UsageError) as exc:
         if is_target_closed(exc):
             raise
         return preview, f"My Grades 未读全（{type(exc).__name__}）"
@@ -601,14 +601,13 @@ def _course_notices(
         return check.items, not check.error and not uncertain
     if announcements is None:
         return [], False
+    if course.bb_id not in announcements:
+        console.warn(f"[due] {label} 公告解析失败: 缺少本课程的公告分组")
+        return [], False
+    entries = announcements[course.bb_id]
     try:
-        if course.bb_id not in announcements:
-            raise ValueError("缺少本课程的公告分组")
-        entries = announcements[course.bb_id]
         return scraper.parse_announcement_due_items(entries, course), not uncertain
-    except Exception as exc:
-        if is_target_closed(exc):
-            raise
+    except NetworkError as exc:
         console.warn(f"[due] {label} 公告解析失败: {exc}")
         return [], False
 
@@ -1076,9 +1075,7 @@ def collect_status(options: StatusOptions) -> StatusStats:
             console.step(f"[status] {label} 读取 My Grades")
             try:
                 stats.items.extend(status_scraper.scrape_course_status(page, course, console))
-            except AuthError:
-                raise
-            except Exception as exc:
+            except PAGE_READ_ERRORS as exc:
                 if is_target_closed(exc):
                     raise
                 stats.failed += 1
