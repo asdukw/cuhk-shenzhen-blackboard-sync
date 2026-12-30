@@ -1841,3 +1841,23 @@ def test_download_item_part_unlink_retries_after_gc_on_permission_error(
 
     assert events[:3] == ["unlink_perm_error", "gc_collect", "unlink_ok"]
     assert not list(tmp_path.rglob("*.part"))
+
+
+def test_download_sanitizes_encoded_nul_and_reserved_names_and_continues(tmp_path: Path) -> None:
+    """畸形响应头文件名（%00、控制字符、Windows 保留名）应被清理且不中断后续文件下载。"""
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7 data"
+    cases = [
+        ("Download", "attachment; filename*=UTF-8''bad%00name.pdf", "bad_name.pdf"),
+        ("Download", "attachment; filename*=UTF-8''CON.pdf", "CON_.pdf"),
+        ("Download", "attachment; filename*=UTF-8''ctrl%09char%0A.pdf", "ctrl_char_.pdf"),
+        ("next.pdf", None, "next.pdf"),
+    ]
+    for idx, (label, disposition, expected) in enumerate(cases):
+        request = _FakeRequestContext(head=_head_response(len(body), disposition=disposition))
+        session = DownloadSession(_FakePage(download=_FakeDownload(body)), request)
+        item = _file_item(label, url=f"https://bb.cuhk.edu.cn/bbcswebdav/file-{idx}")
+        result = session.download_item(item, tmp_path, dry_run=False)
+        assert result == ("downloaded", expected)
+        assert (tmp_path / "lectures" / expected).read_bytes() == body

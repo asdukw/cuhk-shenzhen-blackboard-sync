@@ -237,13 +237,23 @@ def collect_menu_links(page: Page, course: Course) -> list[tuple[str, str]]:
     return out
 
 
+#: Windows NTFS 保留设备名（忽略大小写与扩展名，主干尾部空格同样受限）。
+_WINDOWS_RESERVED_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+
+
 def sanitize_filename(name: str) -> str:
-    """把标题转成合法文件名（去非法字符、截断到 150 字符）。"""
+    """把标题转成合法文件名（去空字符与控制字符、截断到 150 字符并避开 Windows NTFS 限制）。"""
     import unicodedata
 
     name = unicodedata.normalize("NFKC", name).strip()
-    name = re.sub(r'[\\/:*?"<>|]+', "_", name)
-    return name[:150] or "untitled"
+    name = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", name)
+    name = name[:150].rstrip(" .")
+    if not name:
+        return "untitled"
+    stem, dot, ext = name.partition(".")
+    if _WINDOWS_RESERVED_RE.match(stem.rstrip(" ")):
+        name = f"{stem}_{dot}{ext}"[:150].rstrip(" .")
+    return name or "untitled"
 
 
 def parse_due_entries(entries: list[dict[str, str]], course: Course) -> list[DueItem]:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 # ---------------------------------------------------------------- 抓取辅助函数
 
 
@@ -275,6 +277,49 @@ def test_sanitize_filename_normalizes_unicode() -> None:
 
     # 全角字符 NFKC 归一为半角
     assert sanitize_filename("ＡＢＣ") == "ABC"
+
+
+def test_sanitize_filename_cleans_nul_and_ascii_control_chars() -> None:
+    from bb_sync.blackboard.scraper import sanitize_filename
+
+    assert sanitize_filename("bad\x00name.pdf") == "bad_name.pdf"
+    assert sanitize_filename("lec\t1\npart\r2\x01\x1f.pdf") == "lec_1_part_2_.pdf"
+
+
+def test_sanitize_filename_strips_trailing_spaces_and_dots_after_truncation() -> None:
+    from bb_sync.blackboard.scraper import sanitize_filename
+
+    assert sanitize_filename("report. ") == "report"
+    assert sanitize_filename("...") == "untitled"
+    # 截断到 150 字符后若末位恰好是句点或空格，也必须一并剥离
+    truncated = sanitize_filename("a" * 149 + ".pdf")
+    assert truncated == "a" * 149
+    assert not truncated.endswith((".", " "))
+    truncated_space = sanitize_filename("a" * 149 + " b.pdf")
+    assert truncated_space == "a" * 149
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("CON", "CON_"),
+        ("con.txt", "con_.txt"),
+        ("NUL.tar.gz", "NUL_.tar.gz"),
+        ("PRN", "PRN_"),
+        ("aux.pdf", "aux_.pdf"),
+        ("COM1", "COM1_"),
+        ("com9.zip", "com9_.zip"),
+        ("LPT1.docx", "LPT1_.docx"),
+        ("lpt9", "lpt9_"),
+        ("CON .txt", "CON _.txt"),
+        ("COM0.txt", "COM0.txt"),
+        ("CONSOLE.pdf", "CONSOLE.pdf"),
+    ],
+)
+def test_sanitize_filename_handles_windows_reserved_device_names(raw: str, expected: str) -> None:
+    from bb_sync.blackboard.scraper import sanitize_filename
+
+    assert sanitize_filename(raw) == expected
 
 
 # ---------------------------------------------------------------- 等待策略
