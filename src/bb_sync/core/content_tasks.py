@@ -16,18 +16,18 @@ from bb_sync.blackboard.models import (
     DeadlineEvidence,
     DueItem,
 )
-from bb_sync.blackboard.scraper import (
-    _CHANGE_PREFIX_RE,
-    _CLOCK_LINE,
-    _DATE_CHANGE_RE,
-    _OPENING_RE,
-    _deadline_clauses,
-    _deadline_fragments,
-    _deadline_groups,
-    _deadline_stamps,
-    _excluded_notice,
-    _find_dated_parts,
-    _month_number,
+from bb_sync.core.deadline_text import (
+    CHANGE_PREFIX_RE,
+    CLOCK_LINE,
+    DATE_CHANGE_RE,
+    OPENING_RE,
+    deadline_clauses,
+    deadline_fragments,
+    deadline_groups,
+    deadline_stamps,
+    excluded_notice,
+    find_dated_parts,
+    month_number,
 )
 from bb_sync.core.deadline_time import (
     MISSING_DATE,
@@ -37,7 +37,7 @@ from bb_sync.core.deadline_time import (
     extract_times,
     resolve_deadline,
 )
-from bb_sync.core.due import content_task_title
+from bb_sync.core.due_identity import content_task_title
 from bb_sync.core.submission import (
     ACTION,
     EXTENSION,
@@ -151,7 +151,7 @@ def _lines(entry: ContentEntry, reference: date) -> list[str]:
     for index in range(0, len(chunks), 2):
         line = " ".join(chunks[index].split())
         # 单独成行的时刻可补全上行，但不能跨过前句结尾的句号或分号。
-        if index and re.search(r"[。；;]", chunks[index - 1]) and _CLOCK_LINE.fullmatch(line):
+        if index and re.search(r"[。；;]", chunks[index - 1]) and CLOCK_LINE.fullmatch(line):
             result.append("。")
         heading = _SECTION_NUMBER.sub("", line)
         if _REFERENCE_HEADING.fullmatch(heading):
@@ -169,7 +169,7 @@ def _lines(entry: ContentEntry, reference: date) -> list[str]:
         if not line or line == entry.title:
             continue
         for sentence in re.split(r"(?<=\.)(?<!e\.g\.)(?<!i\.e\.)\s+(?=[A-Z])", line):
-            for part in _deadline_clauses(sentence, reference):
+            for part in deadline_clauses(sentence, reference):
                 if result and withdraws_copy(result[-1], part):
                     result.pop()
                 result.append(part)
@@ -180,7 +180,7 @@ def _is_action(line: str) -> bool:
     # “Submission template available on …” 只说明模板何时发布。
     if _TEMPLATE.search(line) and not (is_student_request(line) or _DEADLINE.search(line)):
         return False
-    return bool(ACTION.search(line) and not _excluded_notice(line))
+    return bool(ACTION.search(line) and not excluded_notice(line))
 
 
 _CORRECTED_DUE = re.compile(r"(?:is|are|will be) (?:now )?due\b", re.I)
@@ -201,7 +201,7 @@ def _effective_clauses(parts: list[str]) -> list[str]:
     excluded = required = False
     for index, part in enumerate(parts):
         if not _is_action(part):
-            if ACTION.search(part) and _excluded_notice(part):
+            if ACTION.search(part) and excluded_notice(part):
                 excluded = True
             continue
         previous = parts[index - 1] if index else ""
@@ -246,8 +246,8 @@ def _content_window(line: str, reference: date, course_title: str) -> _Window | 
     else:
         for match in _EN_RANGE.finditer(line):
             m, d, y, m2, d2, y2 = match.groups()
-            month = _month_number(m)
-            end_month = _month_number(m2 or m)
+            month = month_number(m)
+            end_month = month_number(m2 or m)
             if month and end_month:
                 break
         else:
@@ -283,8 +283,8 @@ def _paired_dates(
     """「电子版和纸质版分别于 A 和 B 提交」的日期都在两种副本的同一侧。"""
     if not _COPY_PAIR.fullmatch(line[copies[0].end() : copies[1].start()]) or not _is_action(line):
         return None
-    dates = _find_dated_parts(line, reference)
-    if len(dates) != 2 or _OPENING_RE.search(line):
+    dates = find_dated_parts(line, reference)
+    if len(dates) != 2 or OPENING_RE.search(line):
         return None
     first, second = dates[0][0], dates[1][0]
     if not (second < copies[0].start() or first >= copies[1].end()):
@@ -311,9 +311,9 @@ _BOTH_COPIES = re.compile(
 
 def _revised_pair(pair: tuple[str, ...], text: str, reference: date) -> tuple[str, ...] | None:
     """只替换明确指向的副本。未指明范围的改期单列为证据，由多日期冲突提示核对。"""
-    for _, part in _deadline_fragments(text, reference):
-        change = _DATE_CHANGE_RE.search(part)
-        if not change or not _find_dated_parts(part[change.end() :], reference):
+    for _, part in deadline_fragments(text, reference):
+        change = DATE_CHANGE_RE.search(part)
+        if not change or not find_dated_parts(part[change.end() :], reference):
             return None
         subject = re.sub(r"^the ", "", part[: change.start()].strip(), flags=re.I)
         targets = ()
@@ -325,7 +325,7 @@ def _revised_pair(pair: tuple[str, ...], text: str, reference: date) -> tuple[st
             subject = subject[copies[-1].end() :].strip()
         if _BOTH_COPIES.fullmatch(subject):
             targets = targets or ("纸质版", "电子版")
-        elif not _CHANGE_PREFIX_RE.fullmatch(subject):
+        elif not CHANGE_PREFIX_RE.fullmatch(subject):
             return None
         if len(targets) == 2:
             pair = ()
@@ -340,7 +340,7 @@ def _copy_groups(parts: list[str], reference: date, course_title: str) -> Iterat
 
     def dated(text: str) -> bool:
         return bool(
-            _find_dated_parts(text, reference) or _content_window(text, reference, course_title)
+            find_dated_parts(text, reference) or _content_window(text, reference, course_title)
         )
 
     pending = []
@@ -349,12 +349,12 @@ def _copy_groups(parts: list[str], reference: date, course_title: str) -> Iterat
         # 同一句里的改期也可紧跟在成对日期后。只在确认前半句确有两份独立期限时拆开，
         # 保留原行作为证据，避免把英文日期的年份或共用一个期限的两份副本切开。
         head, revision = line, ""
-        if change := _DATE_CHANGE_RE.search(line):
+        if change := DATE_CHANGE_RE.search(line):
             comma = max(line.rfind(mark, 0, change.start()) for mark in "，,")
             if comma >= 0:
                 head, revision = line[:comma].strip(), line[comma + 1 :].strip()
         copies = list(_DELIVERY.finditer(head))
-        if len(copies) != 2 or _DATE_CHANGE_RE.search(head):
+        if len(copies) != 2 or DATE_CHANGE_RE.search(head):
             pending.append(line)
             continue
         # 同一种副本重复出现时，不能凭“均”补出另一种交付要求。
@@ -382,7 +382,7 @@ def _copy_groups(parts: list[str], reference: date, course_title: str) -> Iterat
                 pending.append(line)
                 continue
             clauses = updated
-        for group in _deadline_groups(pending, reference):
+        for group in deadline_groups(pending, reference):
             yield group, ""
         pending.clear()
         while distinct and index + 1 < len(parts):
@@ -394,7 +394,7 @@ def _copy_groups(parts: list[str], reference: date, course_title: str) -> Iterat
             line += " / " + revision
         for clause in clauses:
             yield clause, line
-    for group in _deadline_groups(pending, reference):
+    for group in deadline_groups(pending, reference):
         yield group, ""
 
 
@@ -437,7 +437,7 @@ def _timing(
     windows: dict[tuple[date, date], _Window] = {}
     fallback = ""
     # 免交和示例句不能参与改期推断，也不能让两边的句子相互承接。
-    parts = ["。" if _excluded_notice(s) else s for s in lines]
+    parts = ["。" if excluded_notice(s) else s for s in lines]
     for line, original in _copy_groups(parts, reference, course_title):
         # 回读时子步骤可能被截短，时间原文也可能把同一句拆成两段。只补缺少的分句，
         # 避免把改期前的半句、尚未写出时刻的日期再算作独立交付。
@@ -449,7 +449,7 @@ def _timing(
             continue
         if _RELATIVE.search(line):
             fallback = line[:160]
-        if not _DATE_CHANGE_RE.search(line) and (
+        if not DATE_CHANGE_RE.search(line) and (
             span := _content_window(line, reference, course_title)
         ):
             if original:
@@ -461,7 +461,7 @@ def _timing(
                 windows[span.days] = span
             fallback = span.text
             continue
-        for stamp in _deadline_stamps(line, reference, source="content", source_url=source_url):
+        for stamp in deadline_stamps(line, reference, source="content", source_url=source_url):
             if original:
                 stamp = replace(stamp, text=original[:320])
             if stamp.year_inferred and stamp.day:
@@ -476,7 +476,7 @@ def _timing(
                             stamp.time,
                             stamp.year_inferred,
                             pending_revision=bool(
-                                original and not channel and _DATE_CHANGE_RE.search(line)
+                                original and not channel and DATE_CHANGE_RE.search(line)
                             ),
                         )
                     )
@@ -588,7 +588,7 @@ def _details(lines: list[str]) -> tuple[tuple[str, ...], tuple[str, ...], frozen
     rules = []
     limits: set[str] = set()
     for line in lines:
-        if _excluded_notice(line):
+        if excluded_notice(line):
             continue
         if _is_action(line) and _DELIVERY.search(line):
             delivery.append(line[:160])
@@ -614,7 +614,7 @@ def parse_content_tasks(
         if entry.course_id != course.bb_id or entry.content_id in seen:
             continue
         provider = _provider(entry)
-        headings = list(_deadline_clauses(entry.title, reference))
+        headings = list(deadline_clauses(entry.title, reference))
         candidates = _effective_clauses([*headings, *_lines(entry, reference)])
         lines = candidates[len(headings) :]
         actions = [s for s in candidates if _is_action(s)]

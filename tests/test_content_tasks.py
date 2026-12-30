@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -37,6 +39,20 @@ _LIST = f"{BASE}/webapps/blackboard/content/listContent.jsp?course_id=_11_1&cont
 _WRAPPER = f"{BASE}/webapps/blackboard/content/contentWrapper.jsp"
 _NATIVE = f"{BASE}/webapps/assignment/uploadAssignment"
 _TODAY = date(2026, 12, 25)
+
+
+def test_content_tasks_import_without_browser() -> None:
+    """全新进程中导入正文解析器，避免已加载的抓取器干扰判断。"""
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from bb_sync.core import content_tasks, deadline_text
+assert 'bb_sync.core.due' not in sys.modules
+assert 'bb_sync.blackboard.scraper' not in sys.modules
+assert not any(name == 'playwright' or name.startswith('playwright.') for name in sys.modules)
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", code, str(src)], check=True, timeout=30)
 
 
 def _entry(title: str, text: str, href: str = "") -> ContentEntry:

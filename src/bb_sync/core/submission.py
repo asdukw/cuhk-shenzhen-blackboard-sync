@@ -1,6 +1,10 @@
 """公告和课程正文共用的交付动作及免交表达。"""
 
+from __future__ import annotations
+
 import re
+
+from bb_sync.core.project import PROJECT_STAGE
 
 SUBMIT = re.compile(
     r"提交|上交|交稿|交至|交到|上传|须交|需交|前交(?=电子|纸质|作业|论文|报告)|"
@@ -63,6 +67,103 @@ def is_student_request(text: str) -> bool:
     return bool(
         not NEGATED.search(text) and not EXAMPLE.search(text) and _STUDENT_REQUEST.search(text)
     )
+
+
+# tutorial 可以是交作业的场合，只有报名、预约等事务本身才需要排除。
+ADMIN_DEADLINE = re.compile(
+    r"\b(?:bookings?|to book|workstations?|equipment|reserve|reservations?|tentative|"
+    r"tutorial (?:attendance|slots?|requests?)|"
+    r"registration|register|team formation|sign[- ]?up|CTE|teaching evaluation)\b"
+    r"|预约|报名|暂定|评教|设备申请|申请设备",
+    re.I,
+)
+
+#: 公告里的作业 / 项目名（带编号）：HW4、Assignment 2、Problem Set 3。
+ASSIGNMENT_NUMBERED_RE = re.compile(
+    r"\b(?:homework|hw|assignment|project|lab|problem\s+set|pset)"
+    r"\s*(?:assignment\s*)?#?\s*\d{1,2}(?:[ \t]*[-–—][ \t]*\d{1,2})?\b",
+    re.IGNORECASE,
+)
+
+# 仅在明确的编号边界处截断，“作业一般……”中的“一”不是编号。
+TASK_NUMBER = re.compile(
+    rf"{PROJECT_STAGE.pattern}|{ASSIGNMENT_NUMBERED_RE.pattern}"
+    + r"|作业[ \t]*(?:[一二三四五六七八九十]{1,3}|\d{1,2})(?=$|[\s,，、。:：和与及截须需])",
+    re.I,
+)
+WORK_OBJECT_RE = re.compile(
+    r"\b(?:assignment|homework|hw|lab|problem set|project|pset|report|paper|slides?|code|zip|"
+    r"submission deadline|files?|deliverables?)\d*\b"
+    r"|作业|论文|报告|代码",
+    re.I,
+)
+# 独立的论文或报告标题可以充当作业名。仅有通用提交要求时另列候选。
+PAPER_RE = re.compile(
+    r"\b(?:final|term|midterm|research|course|project|lab|group|individual)\s+"
+    r"(?:project\s+)?(?:paper|essay|report)\b"
+    r"|(?:期末|期中|课程|学期|小组|个人|研究|实验|项目)(?:课程)?(?:论文|报告)",
+    re.I,
+)
+PROJECT_VIDEO = re.compile(
+    r"\b(?:(?:introduct(?:ion|ory)|demo|presentation|project) )?video(?: demo)?\b|(?:项目)?视频",
+    re.I,
+)
+PROJECT_REPORT = re.compile(PAPER_RE.pattern + r"|\breport\b|报告", re.I)
+# 并列的不同作业或交付物有各自的日期时，后半句可省略前半句的提交动作。
+SHARED_TASK = re.compile(
+    rf"\s*and\s+(?:(?:the|your)\s+)?(?:{TASK_NUMBER.pattern}|{PROJECT_VIDEO.pattern}|"
+    rf"{PROJECT_REPORT.pattern})\s+(?:by|on|before)\s+",
+    re.I,
+)
+
+REFERENCE_NOTICE = re.compile(
+    r"^(?:the )?(?:sample|reference) (?:answers?|solutions?)\b"
+    r"|\b(?:for example|how to (?:upload|submit)|solutions? (?:to|for)|"
+    r"(?:assignment|homework|hw|lab)\s*\d+ solutions?)\b"
+    r"|^(?:答案发布|习题解答|参考解答|参考答案)|(?:例如|示例|样例)\s*[:：]",
+    re.I,
+)
+TEACHER_UPLOAD = re.compile(
+    r"\b(?:I|we|instructors?|teachers?|TAs?)\s+(?:(?:will|shall|can|may|plan to)\s+)?"
+    r"(?:upload|(?:post|share|release|publish|send)\b.{0,45}\b(?:link|portal|solutions?|answers?|templates?))\b"
+    r"|\b(?:submission|upload) (?:link|portal|template)\s+(?:(?:that|which)\s+)?(?:(?:is|was|will be|has been)\s+)?"
+    r"(?:posted|shared|released|available|published|uploaded)\b"
+    r"|\bdownload\s+(?:the |a )?(?:submission |upload )?templates?\b|下载(?:提交)?模板"
+    r"|(?:教师|老师|助教|我们).{0,32}(?:上传|发布|提供|发送).{0,12}(?:讲义|课件|资料|答案|解答|链接|入口|模板)"
+    r"|(?:上传|提交)(?:链接|入口).{0,18}(?:发布|提供|发送)",
+    re.I,
+)
+# 申请延期的期限不代表教师已给出新的交付日期。
+NON_DELIVERY = re.compile(
+    TEACHER_UPLOAD.pattern
+    + r"|\b(?:requests?(?: for)?|apply for|application for|registration|denied)\s+"
+    r"(?:an? |the )?(?:submission )?deadline extensions?\b"
+    r"|\b(?:submission )?deadline extensions?\s+(?:requests?|applications?)\b",
+    re.I,
+)
+OWN_SOLUTION = re.compile(
+    r"\b(?:submit|upload|hand in|turn in)\s+(?:your|their)\s+(?:own\s+)?"
+    r"(?:(?:assignment|homework|hw|lab)\s*\d+\s+)?(?:solutions?|answers?)\b"
+    r"|(?:提交|上传)(?:自己|个人)的?(?:答案|解答)",
+    re.I,
+)
+
+# 学生经已发布的入口提交时，发布说明只是修饰语。它本身的日期不能成为交付时间。
+_CHANNEL_NOTE = re.compile(
+    r"\b(?:via|using|through|at|to)\s+(?:the\s+)?(?:submission|upload) (?:link|portal)\s+"
+    r"(?:(?:that|which)\s+(?:is|was|has been)\s+)?(?:posted|shared|released|published|uploaded|available)\b"
+    r".*?(?=\b(?:by|before|until|due|deadline|no later than)\b|[;；。]|(?<=\.)\s+(?!\d)|$)"
+    r"|(?:通过|使用)(?:(?:老师|教师|助教|我们)(?:已)?(?:发布|提供|发送)的(?:提交|上传)(?:链接|入口)"
+    r"|(?:已)?(?:发布|提供)的(?:提交|上传)(?:链接|入口))",
+    re.I,
+)
+
+
+def without_channel(text: str) -> str:
+    """留下原文位置，便于后续从原句提取依据。"""
+    if not TEACHER_UPLOAD.search(text) or not is_student_request(text):
+        return text
+    return _CHANNEL_NOTE.sub(lambda m: " " * len(m[0]), text)
 
 
 _PRINTED_COPY = re.compile(r"\b(?:hard|printed|paper) cop(?:y|ies)\b|纸质版", re.I)

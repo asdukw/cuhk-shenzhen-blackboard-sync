@@ -9,6 +9,7 @@ from datetime import date
 from itertools import pairwise
 
 from bb_sync.blackboard.models import EventChange
+from bb_sync.core.submission import ADMIN_DEADLINE
 
 #: 公告里的课堂测验关键词；\b 防止把 coding_quiz-1.zip 这类内部下划线文件名当测验。
 _QUIZ_RE = re.compile(r"\bquiz\w*|小测验?|随堂测验?|测验", re.IGNORECASE)
@@ -181,14 +182,6 @@ _SCHEDULE_DETAIL = re.compile(
 _WITHDRAWN = re.compile(
     r"^(?:please\s+)?(?:disregard|ignore)\s+(?:the\s+)?(?:previous|earlier|old|prior)\b"
     r"|^请?(?:忽略|撤回)(?:先前|上次|之前|此前|原先|旧|原)",
-    re.I,
-)
-# tutorial 可以是交作业的场合，只有报名、预约等事务本身才需要排除。
-ADMIN_DEADLINE = re.compile(
-    r"\b(?:bookings?|to book|workstations?|equipment|reserve|reservations?|tentative|"
-    r"tutorial (?:attendance|slots?|requests?)|"
-    r"registration|register|team formation|sign[- ]?up|CTE|teaching evaluation)\b"
-    r"|预约|报名|暂定|评教|设备申请|申请设备",
     re.I,
 )
 _NON_EVENT = re.compile(

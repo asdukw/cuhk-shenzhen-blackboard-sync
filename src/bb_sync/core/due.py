@@ -19,6 +19,7 @@ from bb_sync.blackboard.models import (
     DueItem,
     EventChange,
 )
+from bb_sync.core.content_tasks import delivery_time_loss, missing_delivery, saved_content_steps
 from bb_sync.core.deadline_time import (
     SOURCE_NAMES,
     clock_coverage,
@@ -26,7 +27,21 @@ from bb_sync.core.deadline_time import (
     extract_time,
     extract_times,
     has_unparsed_clock,
-    resolve_deadline,
+)
+from bb_sync.core.due_identity import (
+    EVENT_KINDS,
+    KIND_LABELS,
+    content_task_title,
+    grade_title_key,
+    grade_title_keys,
+    kind_label,
+    task_title,
+)
+from bb_sync.core.due_merge import (
+    conflict_count,
+    conflict_note,
+    merge_due_items,
+    merge_grade_deadlines,
 )
 from bb_sync.core.errors import BbSyncError
 from bb_sync.core.project import project_stage
@@ -58,19 +73,6 @@ _BUCKET_LABELS = {
     "past_events": "已过期事件",
 }
 
-#: 非普通任务的待办类型标签；顺序即汇总文案里的出现顺序。
-#: ``assignment`` 包括公告与内容区提取的作业，和 To Do 模块的普通任务区分开。
-_KIND_LABELS = {"quiz": "测验", "exam": "考试", "assignment": "作业"}
-
-#: 一次性事件：测验 / 考试日期过了只能回看。作业不同——逾期可能只是还没交，
-#: 仍然要留在「已逾期」里提醒。
-_EVENT_KINDS = frozenset({"quiz", "exam"})
-
-
-def kind_label(kind: str) -> str:
-    """返回待办类型的中文标签；普通任务返回空串。"""
-    return _KIND_LABELS.get(kind, "")
-
 
 def _is_past_event(item: DueItem, today: date) -> bool:
     """公告里的一次性事件（测验 / 考试）日期已过：它只能回看，没法再「做」。
@@ -78,7 +80,7 @@ def _is_past_event(item: DueItem, today: date) -> bool:
     与 ``overdue`` 的区别：To Do 模块的逾期任务意味着「还没交」，仍然要行动；
     考完的测验 / 考试已是历史，混进待办里只会淹没真正要做的事。
     """
-    return item.kind in _EVENT_KINDS and item.due_date is not None and item.due_date < today
+    return item.kind in EVENT_KINDS and item.due_date is not None and item.due_date < today
 
 
 def display_date(item: DueItem) -> str:
@@ -132,7 +134,7 @@ def relative_due(item: DueItem, today: date) -> str:
         return item.due_text or "日期未知"
     delta = (item.due_date - today).days
     if delta < 0:
-        if item.kind in _EVENT_KINDS or any(
+        if item.kind in EVENT_KINDS or any(
             s in item.sources for s in ("grades", "content", "announcement")
         ):
             return f"已过 {-delta} 天"
@@ -159,28 +161,13 @@ def sort_due_items(items: list[DueItem]) -> list[DueItem]:
     return sorted(items, key=_sort_key)
 
 
-# 只接受整行都是一种作业名称和一个编号的写法。编号之间的符号、空格不能删除。
-_HOMEWORK_TITLE = re.compile(r"(homework(?: assignment)?|hw|assignment) *(?:[#:-] *)?0*([0-9]+)")
-
-
-def _task_title(title: str) -> str:
-    """各来源和勾选迁移共用同一规则。保留文字、分词边界、编号范围和 C++ 等符号。"""
-    title = " ".join(title.split()).lower()
-    if match := _HOMEWORK_TITLE.fullmatch(title):
-        return f"hw{match[2]}"
-    scope, sep, deliverable = title.partition(" · ")
-    if stage := project_stage(scope, full=True):
-        return stage.lower() + sep + deliverable
-    return title
-
-
 def _former_notice_titles(item: DueItem) -> set[str]:
     """只用于比对旧清单，不参与当前任务的去重和勾选转移。"""
-    title = _task_title(_escape_markdown(item.title))
+    title = task_title(_escape_markdown(item.title))
     # 旧版将中文编号作业当成未命名提交。只在原句明确出现该编号时允许升级。
     if title.startswith("作业"):
         return {
-            _task_title(_escape_markdown("未命名提交 · " + e.text))
+            task_title(_escape_markdown("未命名提交 · " + e.text))
             for e in item.deadline_evidence
             if e.source == "announcement" and title in e.text
         }
@@ -195,284 +182,6 @@ def _former_notice_titles(item: DueItem) -> set[str]:
         if re.fullmatch(r"project\s*#?\s*\d+", project):
             older.add(project)
     return older
-
-
-def _legacy_label(item: DueItem) -> str:
-    """仅旧式无来源、无证据的记录兼容两种编号体系，真实扫描不能按同日绑定。"""
-    if item.sources or item.deadline_evidence or item.content_id or item.evidence or item.due_text:
-        return ""
-    match = _HOMEWORK_TITLE.fullmatch(" ".join(item.title.split()).lower())
-    return match[1] if match else ""
-
-
-def _same_event(left: DueItem, right: DueItem) -> bool:
-    """仅在同课程内比较。作业阶段、考试与作业不能仅因日期相同而合并。"""
-    if not left.course_id or left.course_id != right.course_id:
-        return False
-    if left.kind in _EVENT_KINDS or right.kind in _EVENT_KINDS:
-        # To Do 即使同名同日也不能替代考试公告，后续评分行只允许补交付日期。
-        return bool(
-            left.kind == right.kind
-            and left.due_date
-            and left.due_date == right.due_date
-            and left.title.strip()
-            and left.title.strip().casefold() == right.title.strip().casefold()
-        )
-    if left.content_id and right.content_id:
-        return left.content_id == right.content_id
-    title = _task_title(left.title)
-    return bool(title) and title == _task_title(right.title)
-
-
-def _join(primary: DueItem, extra: DueItem, *, content: bool = False) -> DueItem:
-    """先保存两条原始依据，再选择展示名称和日期。课程内容入口提供稳定标识。"""
-    title = extra.title if content and "todo" not in primary.sources else primary.title
-    aliases = primary.aliases
-    reasons = (*primary.review_reasons, *extra.review_reasons)
-    if not content and _task_title(primary.title) != _task_title(extra.title):
-        aliases = tuple(dict.fromkeys((*aliases, extra.title)))
-        reasons += ("To Do 和公告名称不一致，请核对是否为同一份作业",)
-    return resolve_deadline(
-        replace(
-            extra if content else primary,
-            title=title,
-            aliases=aliases,
-            kind=primary.kind,
-            due_date=primary.due_date or extra.due_date,
-            due_text=primary.due_text if primary.due_date else extra.due_text or primary.due_text,
-            sources=tuple(dict.fromkeys((*primary.sources, *extra.sources))),
-            deadline_evidence=tuple(dict.fromkeys((*dates_for(primary), *dates_for(extra)))),
-            review_reasons=tuple(dict.fromkeys(reasons)),
-            evidence=tuple(dict.fromkeys((*primary.evidence, *extra.evidence))),
-        )
-    )
-
-
-def _merge_content(merged: list[DueItem], entries: Collection[DueItem]) -> list[DueItem]:
-    """同课同 ID 的入口只收一次。跨来源没有共有 ID 时，只允许双方唯一的标题匹配。"""
-    content: list[DueItem] = []
-    seen: set[tuple[str, str]] = set()
-    for entry in entries:
-        key = entry.course_id, entry.content_id
-        if entry.content_id and key in seen:
-            continue
-        seen.add(key)
-        content.append(entry if entry.sources else replace(entry, sources=("content",)))
-
-    titles = Counter((c.course_id, _task_title(c.title)) for c in content)
-    for entry in content:
-        title = _task_title(entry.title)
-        candidates = []
-        for index, item in enumerate(merged):
-            if item.course_id != entry.course_id or item.kind in _EVENT_KINDS:
-                continue
-            if item.content_id:
-                if item.content_id == entry.content_id:
-                    candidates = [index]
-                    break
-            elif title and title == _task_title(item.title):
-                candidates.append(index)
-        if not candidates:
-            merged.append(entry)
-            continue
-        index = candidates[0]
-        primary = merged[index]
-        ambiguous = titles[entry.course_id, title] > 1 and not primary.content_id
-        if ambiguous or len(candidates) != 1:
-            merged.append(
-                replace(entry, review_reasons=(*entry.review_reasons, "存在同名作业，请核对来源"))
-            )
-        else:
-            merged[index] = _join(primary, entry, content=True)
-    return merged
-
-
-def _notice_key(item: DueItem) -> tuple[str, str]:
-    return item.course_id, _task_title(item.title)
-
-
-def merge_due_items(
-    todo_items: list[DueItem],
-    announcement_items: list[DueItem],
-    content_items: Collection[DueItem] = (),
-) -> list[DueItem]:
-    """汇总三类任务。同一作业在多份公告中改期时保留每份日期证据。"""
-    merged = [
-        replace(x, sources=("todo",)) if content_items and not x.sources else x for x in todo_items
-    ]
-    notices: list[DueItem] = []
-    seen: dict[tuple[str, str], int] = {}
-    for raw in announcement_items:
-        notice = (
-            replace(raw, sources=("announcement",)) if content_items and not raw.sources else raw
-        )
-        # 多批公告可能重复包含同一条记录。标题不同的考试即使同日也分别保留。
-        if notice.kind in _EVENT_KINDS and notice in notices:
-            continue
-        key = _notice_key(notice)
-        if notice.kind == "assignment" and key[1] and notice.deadline_evidence:
-            if key in seen:
-                index = seen[key]
-                notices[index] = _join(notices[index], notice)
-                continue
-            seen[key] = len(notices)
-        notices.append(notice)
-
-    unmatched = []
-    for notice in notices:
-        indices = [i for i, t in enumerate(merged) if _same_event(notice, t)]
-        # 早期无来源的作业容器和公告有两套编号。只兼容当日一对一的旧数据。
-        if (
-            not indices
-            and notice.kind == "assignment"
-            and notice.course_id
-            and notice.due_date
-            and _legacy_label(notice) == "homework assignment"
-        ):
-            day = (notice.course_id, notice.due_date)
-            same_notices = [
-                a for a in notices if (a.course_id, a.due_date) == day and a.kind == "assignment"
-            ]
-            same_tasks = [
-                i
-                for i, t in enumerate(merged)
-                if (t.course_id, t.due_date) == day and t.kind == "task"
-            ]
-            if (
-                len(same_notices) == len(same_tasks) == 1
-                and _legacy_label(merged[same_tasks[0]]) == "assignment"
-            ):
-                indices = same_tasks
-        if len(indices) == 1:
-            i = indices[0]
-            merged[i] = _join(merged[i], notice)
-        else:
-            unmatched.append(notice)
-    merged.extend(unmatched)
-    return _merge_content(merged, content_items) if content_items else merged
-
-
-def content_task_title(course: Course, raw: str) -> str:
-    """Content 显示名可能省去紧贴中文的课程号或末尾的「提交入口」。"""
-    title = raw.strip()
-    if course.code:
-        title = re.sub(rf"^{re.escape(course.code)}(?![a-z0-9])[\s:：_-]*", "", title, flags=re.I)
-    return re.sub(r"(?:\s+[-_]\s*|[：:]\s*)?提交入口$", "", title).strip() or raw or "未命名作业"
-
-
-def grade_title_key(course: Course, title: str) -> str:
-    """跨来源补日期时仅剥离带明确分隔符的课程号。"""
-    if course.code:
-        title = re.sub(
-            rf"^{re.escape(course.code)}(?:\s*[:：_-]\s*|\s+)", "", title.strip(), flags=re.I
-        )
-    return _task_title(title)
-
-
-def grade_title_keys(course: Course, title: str) -> frozenset[str]:
-    """宽松的显示名仅用于判重，不能单凭它补日期。"""
-    display = _task_title(content_task_title(course, title))
-    return frozenset(filter(None, (grade_title_key(course, title), display)))
-
-
-def merge_grade_deadlines(
-    course: Course,
-    items: list[DueItem],
-    rows: list[tuple[str, DeadlineEvidence]],
-    *,
-    unverified_native: Collection[str] = (),
-) -> list[DueItem]:
-    """只在本课程内按唯一名称补日期。遇到重名保留候选，禁止按行序号猜测。"""
-    merged = list(items)
-
-    names = [grade_title_keys(course, title) for title, _ in rows]
-    counts = Counter(k for keys in names for k in keys)
-    tasks = {}
-    for i, task in enumerate(items):
-        if task.course_id != course.bb_id or task.kind in _EVENT_KINDS:
-            continue
-        tasks[i] = grade_title_keys(course, task.title)
-        if task.content_snapshot and task.content_snapshot.original_title:
-            tasks[i] |= grade_title_keys(course, task.content_snapshot.original_title)
-    for (title, record), keys in zip(rows, names, strict=True):
-        label = grade_title_key(course, title)
-        unique = not record.grade_title_ambiguous and all(counts[k] == 1 for k in keys)
-        indices = [i for i, aliases in tasks.items() if aliases & keys]
-        notes = []
-        for i, original in enumerate(items):
-            if original.course_id != course.bb_id or original.kind not in _EVENT_KINDS:
-                continue
-            event = merged[i]
-            if not label or grade_title_key(course, event.title) != label:
-                continue
-            if not event.due_date or event.due_date == record.day:
-                continue
-            note = (
-                f"同名{kind_label(event.kind)}举行日 {event.due_date}，"
-                f"My Grades 截止日 {record.day or '未知'}，请分别核对"
-            )
-            notes.append(note)
-            merged[i] = replace(
-                event, review_reasons=tuple(dict.fromkeys((*event.review_reasons, note)))
-            )
-        if len(indices) == 1 and unique and label:
-            i = indices[0]
-            task = items[i]
-            exact_native = (
-                task.provider == "blackboard"
-                and task.content_id
-                and task.content_snapshot
-                and task.content_snapshot.original_title == title
-            )
-            # 同一入口的原名和显示名也不能分别接收两行不同的成绩日期。
-            other_rows = any(counts[k] for k in tasks[i] - keys)
-            if (
-                not other_rows
-                and task.content_id not in unverified_native
-                and (exact_native or grade_title_key(course, task.title) == label)
-            ):
-                merged[i] = resolve_deadline(
-                    replace(
-                        task,
-                        grade_title=title,
-                        review_reasons=tuple(dict.fromkeys((*task.review_reasons, *notes))),
-                    ),
-                    record,
-                )
-                continue
-        reason = (
-            "My Grades 存在同名候选，请核对归属"
-            if indices or not unique
-            else "仅在 My Grades 找到，请核对作业入口"
-        )
-        merged.append(
-            resolve_deadline(
-                DueItem(
-                    course.bb_id,
-                    course.code,
-                    course.title,
-                    title,
-                    None,
-                    source_url=record.url,
-                    review_reasons=tuple(dict.fromkeys(notes)) or (reason,),
-                ),
-                record,
-            )
-        )
-    return merged
-
-
-def conflict_count(items: Collection[DueItem]) -> int:
-    """带来源分歧标注的待办数量。"""
-    return sum(1 for item in items if item.aliases)
-
-
-def conflict_note(items: Collection[DueItem]) -> str | None:
-    """汇总行里的一句分歧提示；没有分歧时返回 None。"""
-    count = conflict_count(items)
-    if not count:
-        return None
-    return f"发现 {count} 处来源分歧（已在 due.md 括号中标注）"
 
 
 def display_title(item: DueItem) -> str:
@@ -521,11 +230,6 @@ class PendingContent:
     conflict_clocks: dict[tuple[str, date], int] = field(default_factory=dict)
 
     def reduced(self, item: DueItem, *, merged: bool = False) -> bool:
-        from bb_sync.core.content_tasks import (
-            delivery_time_loss,
-            missing_delivery,
-            saved_content_steps,
-        )
 
         if (
             (self.excerpt and not item.content_due_text)
@@ -731,7 +435,7 @@ _COURSE_ROW = re.compile(
 )
 # 同课的同名事件可能有多场。保留重数，允许改期，但不能用同日的其他任务顶替。
 NoticeKeys = Counter[tuple[str, str]]
-_NOTICE_KINDS = {f"【{label}】": kind for kind, label in _KIND_LABELS.items()}
+_NOTICE_KINDS = {f"【{label}】": kind for kind, label in KIND_LABELS.items()}
 
 
 @dataclass(frozen=True)
@@ -748,7 +452,7 @@ class _PendingNotice:
 
 def _notice_title(kind: str, title: str) -> str:
     """测验与考试须按完整标题比对，不能套用作业编号或项目阶段别名。"""
-    return title.strip().casefold() if kind in _EVENT_KINDS else _task_title(title)
+    return title.strip().casefold() if kind in EVENT_KINDS else task_title(title)
 
 
 def _missing_events(
@@ -806,7 +510,7 @@ def _lost_notice_times(
         return set()
     lost = set()
     for item in items:
-        if item.course_id != course_id or item.kind in _EVENT_KINDS:
+        if item.course_id != course_id or item.kind in EVENT_KINDS:
             continue
         title = _notice_title("assignment", _escape_markdown(item.title))
         days = [e for e in dates_for(item) if e.source == "announcement" and e.day]
@@ -832,7 +536,7 @@ def _multiple_notice_dates(
     """旧版把不同截止日写成多行。新版允许合成一行，但每个日期仍需独立的公告依据。"""
     available: dict[date, list[str]] = defaultdict(list)
     for item in items:
-        if item.course_id != course_id or item.kind in _EVENT_KINDS:
+        if item.course_id != course_id or item.kind in EVENT_KINDS:
             continue
         if _notice_title("assignment", _escape_markdown(item.title)) != title:
             continue
@@ -870,7 +574,7 @@ def missing_announcements(
     for key in required:
         kind, title = key
         prior = [r for r in expected if (r.kind, r.title) == key]
-        if kind not in _EVENT_KINDS:
+        if kind not in EVENT_KINDS:
             # 原始公告与最终归并后的清单共用这一判断。重复的相同摘录不能补足另一日期。
             if len(prior) > 1 and all(r.day for r in prior):
                 if _multiple_notice_dates(course_id, title, prior, items):
@@ -901,9 +605,9 @@ def missing_announcements(
         item
         for item in items
         if item.course_id == course_id
-        and item.kind not in _EVENT_KINDS
+        and item.kind not in EVENT_KINDS
         and "announcement" in item.sources
-        and ("assignment", _task_title(_escape_markdown(item.title))) not in required
+        and ("assignment", task_title(_escape_markdown(item.title))) not in required
     ]
     for row in expected:
         key = row.kind, row.title
@@ -1129,7 +833,7 @@ class PendingTodos:
                 and e.day
                 and (e.day != prior.day or clock_coverage([e.time]) >= prior.clocks)
                 for item in items
-                if _task_title(_escape_markdown(item.title)) == prior.title
+                if task_title(_escape_markdown(item.title)) == prior.title
                 for e in dates_for(item)
             ):
                 return True
@@ -1139,7 +843,7 @@ class PendingTodos:
             matching = [
                 t
                 for t in items
-                if t.kind not in _EVENT_KINDS and _task_title(_escape_markdown(t.title)) == title
+                if t.kind not in EVENT_KINDS and task_title(_escape_markdown(t.title)) == title
             ]
             if not matching or old.lost_evidence(
                 source, [e for t in matching for e in dates_for(t)]
@@ -1203,8 +907,8 @@ class PendingTodos:
                 t
                 for t in items
                 if t.course_id == course_id
-                and t.kind not in _EVENT_KINDS
-                and _task_title(_escape_markdown(t.title)) == title
+                and t.kind not in EVENT_KINDS
+                and task_title(_escape_markdown(t.title)) == title
                 and t.content_id not in self.content_ids
                 and (t.content_id or "todo" in t.sources or "announcement" in t.sources)
             ]
@@ -1217,10 +921,10 @@ class PendingTodos:
         active: dict[str, list[_TodoRow]] = defaultdict(list)
         migrated: dict[str, list[_TodoRow]] = defaultdict(list)
         for item in items:
-            if item.course_id != course_id or item.kind in _EVENT_KINDS:
+            if item.course_id != course_id or item.kind in EVENT_KINDS:
                 continue
             row = _TodoRow.from_item(item)
-            title = _task_title(row.title)
+            title = task_title(row.title)
             if title not in self.required:
                 continue
             if "todo" in item.sources or (not item.sources and item.kind == "task"):
@@ -1263,10 +967,10 @@ def _pending_todos(markdown: str, today: date) -> dict[str, PendingTodos]:
         group = groups[row["id"]]
         if tag:
             group.content_ids.add(tag[2])
-        if _NOTICE_KINDS.get(row["badge"]) in _EVENT_KINDS:
+        if _NOTICE_KINDS.get(row["badge"]) in EVENT_KINDS:
             continue
         name = _ALIAS_NOTE_RE.sub("", row["title"])
-        title = _task_title(name)
+        title = task_title(name)
         try:
             day = date.fromisoformat(row["day"])
         except ValueError:
@@ -1402,7 +1106,7 @@ def _pending_announcements(markdown: str, today: date) -> dict[str, list[_Pendin
             day = date.fromisoformat(row["day"])
         except ValueError:
             day = None
-        if kind in _EVENT_KINDS and day and day < oldest:
+        if kind in EVENT_KINDS and day and day < oldest:
             continue
         relative = _RELATIVE_TIME_RE.search(body)
         clock = re.search(r"(\d\d:\d\d(?::\d\d)?) · ", relative[0]) if day and relative else None
@@ -1435,9 +1139,9 @@ def announcement_keys(items: Collection[DueItem]) -> dict[str, NoticeKeys]:
     """按公告来源验收。汇入 To Do 或 Content 后，仍须有公告依据。"""
     result: dict[str, NoticeKeys] = {}
     for item in items:
-        if "announcement" not in item.sources and (item.sources or item.kind not in _KIND_LABELS):
+        if "announcement" not in item.sources and (item.sources or item.kind not in KIND_LABELS):
             continue
-        kind = item.kind if item.kind in _EVENT_KINDS else "assignment"
+        kind = item.kind if item.kind in EVENT_KINDS else "assignment"
         key = kind, _notice_title(kind, _escape_markdown(item.title))
         result.setdefault(item.course_id, Counter())[key] += 1
     return result
@@ -1473,7 +1177,7 @@ def _manual_task(body: str) -> _SavedTask | None:
     if not title:
         return None
     return _SavedTask(
-        "", "", codes[0], _task_title(title), dates[0] if len(dates) == 1 else "", True
+        "", "", codes[0], task_title(title), dates[0] if len(dates) == 1 else "", True
     )
 
 
@@ -1526,7 +1230,7 @@ def _saved_checks(markdown: str) -> tuple[list[_SavedTask], set[str], set[str]]:
                 active,
                 row["id"],
                 row["course"],
-                _task_title(row["title"]),
+                task_title(row["title"]),
                 row["day"],
                 match["mark"].lower() == "x",
                 row["badge"] in ("【测验】", "【考试】"),
@@ -1580,7 +1284,7 @@ def _restore_checks(courses: list[Course], items: list[DueItem], previous: str) 
         courses_by_code[course.code].add(course.bb_id)
     candidates: dict[tuple[str, str], list[DueItem]] = defaultdict(list)
     for item in items:
-        candidates[item.course_code, _task_title(_escape_markdown(item.title))].append(item)
+        candidates[item.course_code, task_title(_escape_markdown(item.title))].append(item)
     old_titles = Counter(
         (r.course_id, r.code, r.title) for r in rows if not r.event and not r.grade_only
     )
@@ -1607,7 +1311,7 @@ def _restore_checks(courses: list[Course], items: list[DueItem], previous: str) 
                 if (
                     task.course_id == row.course_id
                     and "announcement" in task.sources
-                    and task.kind not in _EVENT_KINDS
+                    and task.kind not in EVENT_KINDS
                     and row.title in _former_notice_titles(task)
                     and _check_key(task) not in old_keys
                 ):
@@ -1617,7 +1321,7 @@ def _restore_checks(courses: list[Course], items: list[DueItem], previous: str) 
         tasks = [t for t in same if t.sources != ("grades",)]
         for item in tasks or same or matches:
             key = _check_key(item)
-            if key in old_keys or item.kind in _EVENT_KINDS:
+            if key in old_keys or item.kind in EVENT_KINDS:
                 # 用户明确取消的勾选优先于手写区和其他历史条目。
                 continue
             if (
@@ -1658,10 +1362,10 @@ def build_due_markdown(
     不足以确定学期，保留未勾选并提示核对。
     """
     if completed:
-        names = {(code, _task_title(title)) for code, title in completed}
+        names = {(code, task_title(title)) for code, title in completed}
         items = [
             replace(t, review_reasons=(*t.review_reasons, _CHECK_REVIEW))
-            if (t.course_code, _task_title(t.title)) in names and _check_key(t) not in done
+            if (t.course_code, task_title(t.title)) in names and _check_key(t) not in done
             else t
             for t in items
         ]
@@ -1680,10 +1384,10 @@ def build_due_markdown(
         for item in items
         if not _is_past_event(item, day) and ("announcement" in item.sources or not item.sources)
     )
-    # 只统计公告整理出的待办，按 _KIND_LABELS 的固定顺序列出（测验 → 考试）。
+    # 只统计公告整理出的待办，按 KIND_LABELS 的固定顺序列出（测验 → 考试）。
     announcement_parts = [
         f"{label} {kind_counts[kind]} 项"
-        for kind, label in _KIND_LABELS.items()
+        for kind, label in KIND_LABELS.items()
         if kind_counts[kind]
     ]
     lines = [
@@ -1959,6 +1663,9 @@ def update_due_markdown(
 
 
 __all__ = [
+    "conflict_note",
+    "conflict_count",
+    "display_title",
     "build_due_markdown",
     "display_date",
     "content_task_title",
