@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -311,27 +310,25 @@ def _click_submit(page: Page) -> None:
         )
 
     page.on("dialog", lambda dialog: dialog.accept())
-    with (
-        contextlib.suppress(PWTimeout),
-        page.expect_navigation(wait_until="domcontentloaded", timeout=60000),
-    ):
-        page.click(selector)
-        return
-    # 没有触发整页跳转时（AJAX 提交），退化为普通点击并等待页面稳定
-    page.click(selector)
-    page.wait_for_load_state("domcontentloaded", timeout=30000)
+    click_attempted = False
+    try:
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+            # 点击本身也可能在请求发出后才超时。之后只能核对回执，不能再点。
+            click_attempted = True
+            page.click(selector)
+    except PWTimeout as exc:
+        if not click_attempted:
+            raise BbSyncError(
+                "准备监听页面跳转时超时，本次未点击提交",
+                "请检查浏览器和网络状态",
+            ) from exc
 
 
-def _wait_confirmation(page: Page, console: Console) -> str:
-    """等待并返回提交成功的页面证据；等不到就报错。"""
-    for attempt in range(12):
-        if attempt == 6:
-            try:
-                page.reload(wait_until="domcontentloaded", timeout=30000)
-            except Exception as exc:
-                if is_target_closed(exc):
-                    raise
-
+def _wait_confirmation(page: Page, console: Console, before: str) -> str:
+    """只认点击后新增的回执，不能把原表单里的说明当作提交成功。"""
+    previous = before.lower()
+    # 当前页可能由表单 POST 返回，刷新可能再次提交。只读取当前页面的回执。
+    for _ in range(12):
         text = _body_text(page)
         lowered = text.lower()
         for marker in _FAILURE_MARKERS:
@@ -342,7 +339,7 @@ def _wait_confirmation(page: Page, console: Console) -> str:
                     "用 --headed 重新运行，在浏览器里看清具体提示（文件大小 / 类型 / 权限）",
                 )
         for marker in _SUCCESS_MARKERS:
-            if marker in lowered:
+            if lowered.count(marker) > previous.count(marker):
                 console.success("站点已返回提交回执")
                 return " ".join(text.split())[:400]
 
@@ -350,8 +347,7 @@ def _wait_confirmation(page: Page, console: Console) -> str:
 
     raise BbSyncError(
         "点击提交后没有等到回执页",
-        "提交结果未知，请到 Blackboard 作业页确认，避免重复提交；"
-        "若页面停在确认框，可加 --headed 观察",
+        "提交结果未知，请到 Blackboard 作业页核对提交历史和附件，避免重复提交",
     )
 
 
@@ -391,8 +387,14 @@ def submit_assignment(
     page.wait_for_timeout(500)
 
     console.step("[submit] 点击提交")
+    before = _body_text(page)
+    if not before.strip():
+        raise BbSyncError(
+            "无法读取提交前的页面，本次未点击提交",
+            "请检查页面是否加载完整",
+        )
     _click_submit(page)
-    message = _wait_confirmation(page, console)
+    message = _wait_confirmation(page, console, before)
 
     return SubmitResult(
         target=target,

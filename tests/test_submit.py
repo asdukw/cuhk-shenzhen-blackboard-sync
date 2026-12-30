@@ -1,18 +1,23 @@
 """``bb-sync submit`` 的离线测试：URL 解析、默认预览、参数校验。
 
-全部离线：不启动浏览器、不访问站点；真正的提交动作在 ``--yes`` 分支里被
-monkeypatch 替换掉，只验证命令层把参数正确交给 service。
+全部离线，命令层测试替换提交服务，回执测试用模拟页面驱动真实的提交逻辑。
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
+from playwright.sync_api import Page
+from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync.blackboard import submitter
 from bb_sync.core.errors import BbSyncError, UsageError
+from conftest import CliResult
 
 UPLOAD_URL = (
     "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment"
@@ -203,6 +208,9 @@ class _FlowPage:
 
     def goto(self, url: str, **kwargs: object) -> None:
         self.events.append(("goto", url, kwargs.get("wait_until")))
+
+    def inner_text(self, selector: str) -> str:
+        return "Attach Files"
 
     def wait_for_timeout(self, milliseconds: int) -> None:
         self.events.append(("wait", milliseconds))
@@ -546,34 +554,124 @@ def test_submitter_helpers_propagate_target_closed() -> None:
     assert submitter.existing_submission(quiet) is None  # type: ignore[arg-type]
 
 
-def test_wait_confirmation_reload_propagates_target_closed() -> None:
+@pytest.fixture
+def submit_page(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """只提供模拟页面，保留从命令行到上传、点击和回执判断的实际调用链。"""
+    from bb_sync.core import service
+
+    page = MagicMock(spec=Page)
+    page.url = UPLOAD_URL
+
+    def locator(selector: str) -> Mock:
+        control = Mock()
+        present = selector in ("input[type='file']", "#bottom_Submit")
+        control.count.return_value = control.first.count.return_value = int(present)
+        control.first.is_visible.return_value = present
+        return control
+
+    page.locator.side_effect = locator
+    monkeypatch.setattr(service.launcher, "browser_session", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(service.launcher, "connect", lambda *a: nullcontext((None, None, page)))
+    monkeypatch.setattr(service, "sync_playwright", nullcontext)
+    monkeypatch.setattr(service, "ensure_login", lambda *a, **kw: None)
+    return page
+
+
+def _submit_once(cli: Callable[[list[str]], CliResult], tmp_path: Path) -> CliResult:
+    upload = tmp_path / "paper.pdf"
+    upload.write_bytes(b"%PDF")
+    return cli(["--json", "submit", "--url", UPLOAD_URL, "--file", str(upload), "--yes"])
+
+
+def _simulate_timeout(submit_page: MagicMock, timeout_at: str) -> None:
+    if timeout_at == "navigation":
+        # 已经点击成功，退出导航上下文时才发现没有整页跳转。
+        submit_page.expect_navigation.return_value.__exit__.side_effect = PWTimeout("未跳转")
+    elif timeout_at == "click":
+        submit_page.click.side_effect = PWTimeout("点击超时")
+
+
+@pytest.mark.parametrize("timeout_at", ["none", "navigation", "click"])
+def test_submit_waits_for_receipt_without_repeating_click(
+    cli, tmp_path: Path, submit_page: MagicMock, timeout_at: str
+) -> None:
+    _simulate_timeout(submit_page, timeout_at)
+    # 第一次读上传表单，点击后遇到短暂读取故障，第七轮才收到回执。
+    submit_page.inner_text.side_effect = [
+        "Attach Files",
+        "Read the instructions and submit",
+        RuntimeError("页面切换中"),
+        *([""] * 5),
+        "Submission receipt",
+    ]
+    result = _submit_once(cli, tmp_path)
+    assert result.exit_code == 0, result.stderr
+    assert result.json()["submitted"] is True
+    assert result.json()["message"] == "Submission receipt"
+    submit_page.click.assert_called_once_with("#bottom_Submit")
+    submit_page.reload.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout_at", ["none", "navigation", "click"])
+def test_submit_unknown_result_never_replays_request(
+    cli, tmp_path: Path, submit_page: MagicMock, timeout_at: str
+) -> None:
+    _simulate_timeout(submit_page, timeout_at)
+    submit_page.inner_text.return_value = (
+        "Attach Files. After submitting, save the submission receipt."
+    )
+    result = _submit_once(cli, tmp_path)
+    assert result.exit_code == BbSyncError.exit_code and result.stdout == ""
+    assert "提交结果未知" in result.stderr and "避免重复提交" in result.stderr
+    submit_page.click.assert_called_once_with("#bottom_Submit")
+    submit_page.goto.assert_called_once()
+    submit_page.reload.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["empty", "navigation"])
+def test_submit_does_not_click_if_setup_fails(
+    cli, tmp_path: Path, submit_page: MagicMock, failure: str
+) -> None:
+    if failure == "navigation":
+        submit_page.expect_navigation.return_value.__enter__.side_effect = PWTimeout("监听超时")
+    submit_page.inner_text.return_value = "" if failure == "empty" else "Attach Files"
+    result = _submit_once(cli, tmp_path)
+    assert isinstance(result.exception, BbSyncError) and result.stdout == ""
+    assert "未点击提交" in result.stderr
+    submit_page.click.assert_not_called()
+    submit_page.reload.assert_not_called()
+
+
+def test_submit_rejection_takes_priority_over_receipt(
+    cli, tmp_path: Path, submit_page: MagicMock
+) -> None:
+    submit_page.inner_text.side_effect = [
+        "Attach Files",
+        "Attach Files",
+        "Submission receipt: File is too large",
+    ]
+    result = _submit_once(cli, tmp_path)
+    assert result.exit_code == BbSyncError.exit_code and result.stdout == ""
+    assert "站点拒绝" in result.stderr
+    submit_page.click.assert_called_once_with("#bottom_Submit")
+
+
+@pytest.mark.parametrize("closed_at", ["click", "navigation", "receipt"])
+def test_submit_propagates_disconnect_without_retry(submit_page: MagicMock, closed_at: str) -> None:
     from bb_sync.core.output import Console
 
     error = _fake_target_closed()
+    submit_page.inner_text.return_value = "Attach Files"
+    if closed_at == "click":
+        submit_page.click.side_effect = error
+    elif closed_at == "navigation":
+        submit_page.expect_navigation.return_value.__exit__.side_effect = error
+    else:
+        submit_page.inner_text.side_effect = [*([""] * 6), error]
 
-    class _Page:
-        def __init__(self, reload_error: Exception) -> None:
-            self.reload_error = reload_error
-            self.reloads = 0
-
-        def inner_text(self, selector: str) -> str:
-            return ""
-
-        def wait_for_timeout(self, *args: object, **kwargs: object) -> None:
-            return None
-
-        def reload(self, **kwargs: object) -> None:
-            self.reloads += 1
-            raise self.reload_error
-
-    page = _Page(error)
     with pytest.raises(Exception) as got:
-        submitter._wait_confirmation(page, Console(quiet=True))  # type: ignore[arg-type]
+        submitter._click_submit(submit_page)
+        submitter._wait_confirmation(submit_page, Console(quiet=True), "Attach Files")
     assert got.value is error
-    assert page.reloads == 1
-
-    # 普通刷新失败继续等待，最终仍按原有语义报找不到回执。
-    ordinary = _Page(RuntimeError("reload failed"))
-    with pytest.raises(BbSyncError, match="没有等到回执页"):
-        submitter._wait_confirmation(ordinary, Console(quiet=True))  # type: ignore[arg-type]
-    assert ordinary.reloads == 1
+    submit_page.click.assert_called_once_with("#bottom_Submit")
+    submit_page.reload.assert_not_called()
