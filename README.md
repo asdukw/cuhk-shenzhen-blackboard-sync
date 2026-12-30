@@ -142,6 +142,7 @@ courses/
 | --- | --- |
 | 无法登录，或需要手动验证 | `bb-sync auth status` 检查凭据，再运行 `bb-sync run --headed --dry-run`。 |
 | 下载到了意料之外的目录 | 运行 `bb-sync config path` 和 `bb-sync config get root`，检查当前目录是否有配置文件。 |
+| 课程筛选取消后提示 `include` 校验失败 | 若旧配置留有 `include: {}`，用 `bb-sync config unset include` [恢复默认范围](docs/config.md#恢复默认值)，再用 `bb-sync config get include` 核对。 |
 | 终端有待办，文件却没更新 | 先看扫描警告，恢复原课程范围或修复读取失败后重跑。详见[写入保护](docs/due.md#为什么没有更新文件)。 |
 | 浏览器异常或网络不通 | 先运行 `bb-sync doctor` 和 `bb-sync browser status`。`bb-sync doctor --skip-network` 可跳过 Blackboard 连通性检查。 |
 | 不清楚某个参数 | `bb-sync --help` 查看命令列表，`bb-sync sis course --help` 查看具体用法。 |

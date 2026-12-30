@@ -463,6 +463,17 @@ def test_config_set_relative_root_syncs_absolute_home_value(
     assert f"root: {expected}" in config_file.read_text(encoding="utf-8")
 
 
+def test_relative_root_with_hash_roundtrips_to_home(cli, config_file: Path) -> None:
+    from bb_sync.core.config import load_settings
+
+    project = Path.cwd() / "config.yaml"
+    project.write_text("root: old\n", encoding="utf-8")
+    result = cli(["config", "set", "root", '"Study #1"'])
+    assert result.exit_code == 0
+    for path in (project, config_file):
+        assert load_settings(path)[0].resolve_root(path) == (project.parent / "Study #1").resolve()
+
+
 def test_config_set_root_can_disable_home_sync(cli, config_file: Path) -> None:
     """显式的 --no-sync-home 只改当前生效文件。"""
     project = Path.cwd() / "config.yaml"
@@ -522,6 +533,86 @@ def test_config_set_nested_key(cli) -> None:
     got = cli(["--json", "config", "get", "course_dirs.CSC5010"])
     assert got.exit_code == 0
     assert json.loads(got.stdout) == "CSC5010_AI"
+
+
+def test_config_unset_include_restores_all_after_setting_list(cli, config_file: Path) -> None:
+    """多课筛选取消后，单项查询和完整配置都能重新加载。"""
+    project = Path.cwd() / "config.yaml"
+    project.write_text("max_depth: 5\n", encoding="utf-8")
+    assert cli(["config", "set", "include", "[CSC5010, DDA5002]"]).exit_code == 0
+    assert cli(["--json", "config", "get", "include"]).json() == ["CSC5010", "DDA5002"]
+
+    result = cli(["--json", "config", "unset", "include"])
+
+    assert result.exit_code == 0
+    payload = result.json()
+    assert payload["key"] == "include"
+    assert "synced_path" not in payload
+    assert not config_file.exists()
+    got = cli(["--json", "config", "get", "include"])
+    assert got.exit_code == 0
+    assert got.json() == "all"
+    shown = cli(["--json", "config", "show"])
+    assert shown.exit_code == 0
+    settings = shown.json()
+    assert settings["include"] == "all"
+    assert settings["max_depth"] == 5
+
+
+def test_config_unset_repairs_legacy_include(cli, config_file: Path, monkeypatch) -> None:
+    """旧版误写的空映射可以直接移除，环境变量覆盖不会写回文件。"""
+    config_file.write_text("include: {}\n", encoding="utf-8")
+    assert cli(["config", "get", "include"]).exit_code == 4
+    assert cli(["config", "unset", "include"]).exit_code == 0
+    monkeypatch.setenv("BB_SYNC_INCLUDE", "MDS5122")
+    assert cli(["--json", "config", "get", "include"]).json() == ["MDS5122"]
+    monkeypatch.delenv("BB_SYNC_INCLUDE")
+    got = cli(["--json", "config", "get", "include"])
+    assert got.exit_code == 0
+    assert got.json() == "all"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("course_dirs", "{CSC5010: AI}"),
+        ("keywords", "{lectures: [custom]}"),
+        ("announcements", "false"),
+        ("max_depth", "5"),
+    ],
+)
+def test_config_unset_restores_field_default(cli, config_file: Path, key: str, value: str) -> None:
+    from bb_sync.core.config import Settings
+
+    config_file.write_text(f"include: [CSC5010]\n{key}: {value}\n", encoding="utf-8")
+    assert cli(["config", "unset", key]).exit_code == 0
+    shown = cli(["--json", "config", "show"])
+    assert shown.exit_code == 0
+    assert shown.json() == Settings(include=["CSC5010"]).model_dump(mode="json")
+
+
+def test_config_bad_value_does_not_create_a_config(cli, config_file: Path) -> None:
+    result = cli(["--json", "config", "set", "max_depth", "12"])
+    assert result.exit_code == 4
+    assert not result.stdout and "max_depth" in result.stderr
+    assert not config_file.exists()
+
+
+@pytest.mark.parametrize("args", [["unset", "root"], ["set", "root", "new-root"]])
+def test_root_checks_both_files_before_writing(cli, config_file: Path, args: list[str]) -> None:
+    """用户配置仍有错误时，不能先修改项目文件再报错。"""
+    project = Path.cwd() / "config.yaml"
+    project.write_text("root: ./old\n", encoding="utf-8")
+    config_file.write_text("include: {}\nroot: ~/home\n", encoding="utf-8")
+    before = project.read_bytes(), config_file.read_bytes()
+
+    result = cli(["--json", "config", *args])
+
+    assert result.exit_code == 4
+    assert not result.stdout and "include" in result.stderr
+    assert (project.read_bytes(), config_file.read_bytes()) == before
+    assert cli(["config", *args, "--no-sync-home"]).exit_code == 0
+    assert config_file.read_bytes() == before[1]
 
 
 def test_config_unset_missing_key_exits_six(cli) -> None:

@@ -131,8 +131,13 @@ def read_raw(path: Path) -> dict[str, Any]:
     """读取 YAML 原文；文件缺失或语法错误抛 :class:`ConfigError`。"""
     if not path.exists():
         raise ConfigError(f"配置文件不存在：{path}", "运行 bb-sync config init 生成默认配置")
+    return parse_config(path.read_text(encoding="utf-8"), path)
+
+
+def parse_config(text: str, path: Path) -> dict[str, Any]:
+    """解析磁盘原文或尚未写入的候选配置。"""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise ConfigError(f"配置文件格式错误：{path}", str(exc)) from exc
     if data is None:
@@ -171,11 +176,15 @@ def load_settings(
     if cli_overrides:
         layers.update({k: v for k, v in cli_overrides.items() if v is not None})
 
+    return validate_settings(layers, path), path
+
+
+def validate_settings(layers: dict[str, Any], path: Path) -> Settings:
+    """校验调用方指定的配置层，写入前不叠加环境变量。"""
     try:
-        settings = Settings.model_validate(layers)
+        return Settings.model_validate(layers)
     except ValidationError as exc:
         raise ConfigError(f"配置项校验失败：{path}", _format_validation_error(exc)) from exc
-    return settings, path
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -201,5 +210,7 @@ __all__ = [
     "dump_settings",
     "ensure_config_file",
     "load_settings",
+    "parse_config",
     "read_raw",
+    "validate_settings",
 ]

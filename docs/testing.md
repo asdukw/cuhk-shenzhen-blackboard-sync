@@ -27,7 +27,7 @@
 
 | 核对重点 | 测试文件 |
 | --- | --- |
-| 配置分层、行级编辑、凭据、环境检查 | `test_config.py`、`test_config_store.py`、`test_credentials.py`、`test_doctor.py` |
+| 配置分层、列表与嵌套映射编辑、凭据、环境检查 | `test_config.py`、`test_config_store.py`、`test_credentials.py`、`test_doctor.py` |
 | 浏览器生命周期、租约、登录 | `test_browser_launcher.py`、`test_browser_leases.py`、`test_login.py` |
 | 目录、分类、To Do 与公告 | `test_scraper_parsing.py`、`test_todos.py`、`test_announcements.py`、`test_announcement_parsing.py` |
 | 下载索引、落盘和同步 | `test_download_index.py`、`test_downloader.py`、`test_sync.py` |
@@ -58,6 +58,10 @@
 | `test_deadline_time.py` | 截止日期与时刻、跨年区间、真实延期与否定表达、多来源冲突 |
 | `test_announcement_events.py` | 公告归属、测验和考试场次、旧通知撤回、改期与取消对象、只依赖公告的命令行输出 |
 | `test_columns_and_deadlines.py` | 评分列分页与归属、My Grades 截止栏、详情回读与加速条件 |
+
+## 配置读写回归
+
+在 PowerShell 和 zsh / bash 中运行 `uv run pytest tests/test_config.py tests/test_config_store.py tests/test_cli_e2e.py -k config`。重点检查 `include` 的列表与旧空映射、`keywords` 的默认值恢复、`course_dirs` 的兄弟项、注释和未知键保留，以及非法修改不会在校验失败时写入项目或用户配置。
 
 ## 可选的离线浏览器验收
 

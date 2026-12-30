@@ -42,14 +42,33 @@ bb-sync --config "./term.yaml" run --dry-run
 | 调整本次同步位置 | `bb-sync run --root "~/University/courses"` |
 | 保存下载位置，仅改当前配置 | `bb-sync config set root "~/University/courses" --no-sync-home` |
 | 只同步两门课 | `bb-sync config set include "[CSC5010, DDA5002]"` |
-| 恢复同步全部课程 | `bb-sync config set include all` |
+| 移除课程筛选，恢复默认范围 | `bb-sync config unset include` |
+| 恢复整组内置分类关键词 | `bb-sync config unset keywords` |
 | 指定课程目录名 | `bb-sync config set course_dirs.CSC5010 CSC5010_AI` |
 | 删除上述映射，恢复自动命名 | `bb-sync config unset course_dirs.CSC5010` |
 | 手动编辑整份 YAML | `bb-sync config edit` |
 
 **修改 `root` 要留意影响范围。** 对当前目录的配置或 `--config` 指定的文件执行 `config set root`、`config unset root` 时，默认也会更新用户配置里的 `root`。相对路径会先按目标配置所在目录转换成绝对路径，再同步到用户配置。加 `--no-sync-home` 可只改目标文件。其他字段不自动同步。
 
-`set` 和 `unset` 逐行编辑，适合单行标量、单行列表及分行书写的一级子键。含空格或方括号的值请加引号。若手写了多行列表或将多个映射放在同一行，建议用 `config edit` 手改，避免丢失原值。修改后运行 `bb-sync --json config show` 校验。
+`set` 和 `unset` 只编辑目标项，支持单行和多行列表，以及 `course_dirs`、`keywords` 下的一级子键。命令行传入含空格或方括号的值时请加引号。修改映射中的单个值用点号，例如 `bb-sync config set keywords.tutorials "[tutorial, lab, quiz]"`。`set` 不接受整组 `keywords` 和 `course_dirs` 的替换，要一次修改整组请用 `bb-sync config edit`。
+
+## 恢复默认值
+
+以下示例先限定两门课，再取消筛选。它只修改配置，不会启动同步。
+
+```shell
+bb-sync config set include "[CSC5010, DDA5002]"
+bb-sync config unset include
+bb-sync config get include
+```
+
+没有环境变量覆盖时，最后一条命令输出 `all`。如果旧版本留下了无效的 `include: {}`，也可以直接执行后两条命令修复并核对。仍使用旧版命令行工具时，请改用 `bb-sync config set include all`。它会在文件里明确写入 `include: all`。
+
+- `unset` 删除文件中的显式设置。`root`、`announcements`、`max_depth` 分别回到 `~/courses`、`true`、`3`。`course_dirs` 清空为 `{}`，恢复自动命名。
+- `bb-sync config unset keywords` 恢复三类内置关键词。删除一个子键时会保留其余自定义类别，不会单独补回删除的类别。移除最后一个子键后恢复整组默认值。
+- 环境变量仍优先于文件。要核对磁盘原文用 `bb-sync config show`，要核对包含环境变量和默认值的结果用 `bb-sync --json config show`。
+
+程序会在保存前校验修改后的文件，校验时不叠加环境变量。联动修改 `root` 时，两份待写配置都要先通过校验。校验失败会保留原文件并返回退出码 4。若仍有其他错误，请按提示用 `bb-sync config edit` 修正。删除文件中不存在的键会返回退出码 6，即使 `config get` 可以读到它的默认值。
 
 ## 配置项一览
 
@@ -177,4 +196,4 @@ bb-sync --json config show
 
 - **换个终端目录后配置变了？** 在两个目录分别运行 `bb-sync config path`。如需固定配置文件，使用绝对路径的 `--config`。
 - **文件里的值和同步结果不一致？** 对照 `bb-sync config show` 和 `bb-sync --json config show`，检查环境变量、命令行覆盖及相对路径的起点。
-- **想恢复内置默认值？** 单独删除标量项，例如 `bb-sync config unset max_depth`。若有环境变量覆盖，也要在新终端中确认设置。恢复全部课程时请用 `bb-sync config set include all`。当前版本对列表执行 `bb-sync config unset include` 可能留下无效的 `include: {}`。如果已经出现这项校验错误，执行同一条 `set include all` 命令即可恢复，再用 `bb-sync config get include` 确认。
+- **以前执行过 `unset include`，现在校验失败？** 先用 `bb-sync config path` 确认目标文件。升级到含修复的版本后，按[恢复默认值](#恢复默认值)处理。

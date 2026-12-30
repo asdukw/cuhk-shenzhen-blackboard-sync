@@ -158,6 +158,8 @@ bb-sync --json cte --dry-run
 | `skill status` | `name`、`path`、`installed`、`managed`、`state`、`installed_version`、`installed_hash`、`bundled_version`、`bundled_hash`、`files`（文件数）。 |
 | `skill install` / `skill update` | 与 `skill status` 字段相同，额外返回 `action`（`installed` 或 `updated`）。 |
 
+`config set` 和 `config unset` 在写入前校验修改后的文件，校验失败时退出 4，不写入。删除不存在的键退出 6。`bb-sync --json config unset include` 成功后，用 `bb-sync --json config get include` 读取生效值，默认返回字符串 `"all"`，环境变量仍可覆盖。详见[恢复默认值](config.md#恢复默认值)。
+
 `skill status` 的 `state` 可以是 `missing`、`unmanaged`、`modified`、`outdated` 或 `up_to_date`。
 
 ## 待办扫描状态

@@ -112,8 +112,8 @@
 
 - 优先级：CLI 参数 > `BB_SYNC_<KEY>` 环境变量 > config.yaml > 内置默认。
 - 配置文件优先使用 `--config` 指定的路径，其次是工作目录的 `config.yaml`，最后是 `BB_SYNC_HOME/config.yaml`。完整配置项见 [config.md](config.md)。
-- `config set/unset` 通过 `core/config_store.py` 做**行级编辑**，必须保留注释与未知键；
-  不要改成整份 YAML 重写。
+- `config set/unset` 通过 `core/config_store.py` 做**行级编辑**。使用 YAML 节点定位目标范围，保留注释和无关字段，禁止整份 YAML 重新序列化。
+- 先编辑再校验，允许删除旧版产生的 `include: {}`。候选文本使用与读取相同的 `Settings` 校验，不合并环境变量。联动更新 `root` 时，在写入前准备并验证所有待写文件。
 - 路径常量在 import 时快照，测试靠 monkeypatch 覆盖。
 
 ## 5. 浏览器后端：分离进程 + 自有 profile
