@@ -832,3 +832,103 @@ def test_wait_for_detail_verifies_course_section_and_class_number(
     search = SisSearch(SisSession(page, Console(quiet=True), credentials=_creds()))
     frame = search.wait_for_detail(CourseCode("MDS", "5111"), parse_section_label("L01-LEC (1124)"))
     assert frame is current
+
+
+# ------------------------------------------------------------ 购物车多学期选择页适配
+
+
+def test_pick_latest_cart_term_index_follows_chronological_term_order() -> None:
+    from bb_sync.sis.parsing import pick_latest_cart_term_index
+
+    assert pick_latest_cart_term_index(
+        [
+            ["", "2026-27 Term 1", "Postgraduate Taught", "CUHK(SZ)"],
+            ["", "2026-27 Term 2", "Postgraduate Taught", "CUHK(SZ)"],
+        ]
+    ) == (1, "2026-27 Term 2")
+
+    # 即使 Summer Session 排在 Term 1 之前，也应按真实时间顺序选出最新学期
+    assert pick_latest_cart_term_index(
+        [
+            ["", "2026-27 Summer Session", "Postgraduate Taught", "CUHK(SZ)"],
+            ["", "2026-27 Term 1", "Postgraduate Taught", "CUHK(SZ)"],
+            ["", "2026-27 Term 2", "Postgraduate Taught", "CUHK(SZ)"],
+        ]
+    ) == (0, "2026-27 Summer Session")
+
+    assert pick_latest_cart_term_index([["", "Unknown A"], ["", "Unknown B"]]) == (1, "Unknown B")
+
+
+def test_wait_for_cart_selects_latest_term_from_interstitial_once() -> None:
+    """遇到多学期 Select Term 页时应选中最新学期并只点一次 Continue，随后进入购物车。"""
+    from bb_sync.sis.cart import CART_TERM_CONTINUE, CART_TERM_RADIO, CART_TERM_TEXT
+
+    state = {"entered": False}
+    checked_indices: list[int] = []
+    continue_clicks = 0
+
+    class _RadioGroup:
+        def count(self) -> int:
+            return 0 if state["entered"] else 2
+
+        def nth(self, idx: int) -> Any:
+            class _Item:
+                def check(self, **_: Any) -> None:
+                    checked_indices.append(idx)
+
+            return _Item()
+
+    class _ContinueBtn:
+        @property
+        def first(self) -> Any:
+            return self
+
+        def count(self) -> int:
+            return 0 if state["entered"] else 1
+
+        def click(self, **_: Any) -> None:
+            nonlocal continue_clicks
+            continue_clicks += 1
+            state["entered"] = True
+
+    class _DynamicCartPage(_FakePage):
+        def locator(self, selector: str) -> Any:
+            if selector == CART_INPUT:
+                return _FakeLocator(count=1 if state["entered"] else 0)
+            if selector == CART_TERM_TEXT:
+                return _FakeLocator(count=1 if state["entered"] else 0)
+            if selector == CART_TERM_RADIO:
+                return _RadioGroup()
+            if selector == CART_TERM_CONTINUE:
+                return _ContinueBtn()
+            return super().locator(selector)
+
+        def eval_on_selector_all(self, selector: str, expression: str, *_: Any) -> Any:
+            return [
+                ["", "2026-27 Term 1", "Postgraduate Taught", "CUHK(SZ)"],
+                ["", "2026-27 Term 2", "Postgraduate Taught", "CUHK(SZ)"],
+            ]
+
+    page = _DynamicCartPage(
+        url="https://vpn.cuhk.edu.cn/psc/SSR_SSENRL_CART.GBL?STRM=2620",
+    )
+    cart = SisCart(_session(page))
+    target = cart.wait_for_cart(timeout_ms=5000)
+
+    assert target is page
+    assert checked_indices == [1]
+    assert continue_clicks == 1
+    assert cart._cart_url == "https://vpn.cuhk.edu.cn/psc/SSR_SSENRL_CART.GBL?STRM=2620"
+
+
+def test_wait_for_cart_timeout_reports_enrollment_window_hint() -> None:
+    """非选课开放窗口时应给出明确提示，而不是只报笼统的页面未打开。"""
+    page = _FakePage(
+        locators={
+            "body": _FakeLocator(count=1, text="You are not eligible to enroll at this time.")
+        }
+    )
+    cart = SisCart(_session(page))
+    with pytest.raises(SisError) as exc_info:
+        cart.wait_for_cart(timeout_ms=0)
+    assert "选课开放窗口" in exc_info.value.hint

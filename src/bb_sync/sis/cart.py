@@ -24,11 +24,15 @@ from bb_sync.sis.parsing import (
     cart_row_index,
     clean_text,
     format_sis_date,
+    pick_latest_cart_term_index,
 )
 from bb_sync.sis.session import SIS_HOME, SisError, SisSession
 
 CART_INPUT = "#DERIVED_REGFRM1_CLASS_NBR"
 CART_TERM_TEXT = "[id='DERIVED_REGFRM1_SSR_STDNTKEY_DESCR$5$']"
+CART_TERM_ROW = "tr[id^='trSSR_DUMMY_RECV1']"
+CART_TERM_RADIO = "input[type='radio'][name^='SSR_DUMMY_RECV1$sels$']"
+CART_TERM_CONTINUE = "#DERIVED_SSS_SCT_SSR_PB_GO"
 CART_ROW = "tr[id^='trSSR_REGFORM_VW']"
 CART_ADD_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_ADDTOLIST2']"
 CART_DELETE_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_DELETE']"
@@ -77,28 +81,87 @@ class SisCart:
     def cart_target(self) -> Page | Frame:
         """购物车既可能渲染在 TargetContent iframe 里，也可能整页替换顶层文档。"""
         frame = self._session.frame()
-        if frame is not None and frame.locator(CART_INPUT).count():
+        if frame is not None and (
+            frame.locator(CART_INPUT).count() or frame.locator(CART_TERM_TEXT).count()
+        ):
             return frame
         return self._session.page
 
+    def _select_term_if_needed(self, target: Page | Frame) -> bool:
+        """多学期时 PeopleSoft 会先停在 Select Term 页；只读选中最新学期并点 Continue。"""
+        if not target.locator(CART_TERM_CONTINUE).count():
+            return False
+        radios = target.locator(CART_TERM_RADIO)
+        radio_count = radios.count()
+        if radio_count <= 0:
+            return False
+        rows = target.eval_on_selector_all(
+            CART_TERM_ROW,
+            """
+            rows => rows.map(row => Array.from(row.querySelectorAll('td'))
+              .map(td => (td.innerText || '').trim()))
+            """,
+        )
+        normalized_rows = (
+            [row for row in rows if isinstance(row, list)] if isinstance(rows, list) else []
+        )
+        index, label = pick_latest_cart_term_index(normalized_rows)
+        index = max(0, min(index, radio_count - 1))
+        radios.nth(index).check(timeout=5000)
+        if label:
+            self._session.console.log(f"[sis] 购物车存在多个学期，自动进入 {label} ...")
+        target.locator(CART_TERM_CONTINUE).first.click(timeout=5000)
+        return True
+
+    def _cart_timeout_hint(self) -> str:
+        """超时时检查当前页是否出现明确的选课未开放提示，避免只报笼统错误。"""
+        for target in (self._session.frame(), self._session.page):
+            if target is None:
+                continue
+            try:
+                body = clean_text(target.locator("body").inner_text(timeout=1000))
+            except (PWTimeout, PWError) as exc:
+                if is_target_closed(exc):
+                    raise
+                continue
+            lowered = body.casefold()
+            if "not eligible to enroll" in lowered or "not open for enrollment" in lowered:
+                return "当前不在选课开放窗口或账号暂无可选学期；可加 --headed --keep-open 确认"
+            if "select a term" in lowered:
+                return "SIS 停在学期选择页未能进入购物车；可加 --headed --keep-open 观察页面"
+        return "当前可能不在选课开放窗口或页面结构变化；先加 --headed --keep-open 观察页面"
+
     def wait_for_cart(self, timeout_ms: int = 20000) -> Page | Frame:
-        """等待 Shopping Cart 页面元素加载完成。"""
+        """等待 Shopping Cart 页面加载完成；如遇多学期 Select Term 中间页则自动进入最新学期。"""
+        term_selected = False
 
         def _probe() -> Page | Frame | None:
+            nonlocal term_selected
             target = self.cart_target()
             if target.locator(CART_INPUT).count() or target.locator(CART_TERM_TEXT).count():
+                url = getattr(target, "url", "")
+                if isinstance(url, str) and url:
+                    self._cart_url = url
                 return target
+            if not term_selected:
+                for candidate in (self._session.frame(), self._session.page):
+                    if candidate is not None and self._select_term_if_needed(candidate):
+                        term_selected = True
+                        break
             return None
 
-        return self._session.poll(
-            _probe,
-            timeout_ms=timeout_ms,
-            interval_ms=300,
-            timeout_error=SisError(
-                "SIS 没有打开 Shopping Cart 页面",
-                "先加 --headed --keep-open 观察页面",
-            ),
-        )
+        try:
+            return self._session.poll(
+                _probe,
+                timeout_ms=timeout_ms,
+                interval_ms=300,
+                timeout_error=SisError(
+                    "SIS 没有打开 Shopping Cart 页面",
+                    "先加 --headed --keep-open 观察页面",
+                ),
+            )
+        except SisError as exc:
+            raise SisError(str(exc), self._cart_timeout_hint()) from exc
 
     def wait_for_form_or_appointments(self, timeout_ms: int = 15000) -> Page | Frame:
         """等待 Enrollment Dates 表格渲染完成。"""
@@ -409,6 +472,9 @@ __all__ = [
     "CART_DELETE_ANCHOR",
     "CART_INPUT",
     "CART_ROW",
+    "CART_TERM_CONTINUE",
+    "CART_TERM_RADIO",
+    "CART_TERM_ROW",
     "CART_TERM_TEXT",
     "ENROLL_APPT_ROW",
     "SisCart",

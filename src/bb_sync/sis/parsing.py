@@ -361,6 +361,45 @@ _SIS_DATE_RE = re.compile(
 )
 
 
+def pick_latest_cart_term_index(rows: Sequence[Sequence[str]]) -> tuple[int, str]:
+    """从 Shopping Cart 的 ``Select Term`` 表格行中选出最新学期的行索引与标签。
+
+    每行形如 ``["", "2026-27 Term 2", "Postgraduate Taught", "CUHK(SZ)"]``；
+    优先按真实学期顺序选择最新学期，无法解析时回退到末行。
+    """
+    if not rows:
+        return 0, ""
+    best_index: int | None = None
+    best_order: tuple[int, int] | None = None
+    best_label = ""
+    for index, row in enumerate(rows):
+        label = ""
+        order: tuple[int, int] | None = None
+        for cell in row:
+            cleaned = clean_text(str(cell))
+            if not cleaned:
+                continue
+            parsed_order = _term_order(cleaned)
+            if parsed_order is not None:
+                label = cleaned
+                order = parsed_order
+                break
+            if not label:
+                label = cleaned
+        if order is not None and (best_order is None or order >= best_order):
+            best_order = order
+            best_index = index
+            best_label = label
+    if best_index is not None:
+        return best_index, best_label
+    fallback_index = len(rows) - 1
+    fallback_label = next(
+        (clean_text(str(cell)) for cell in rows[fallback_index] if clean_text(str(cell))),
+        "",
+    )
+    return fallback_index, fallback_label
+
+
 def format_sis_date(text: str) -> str:
     """把 SIS 的 ``2026 September 4 09:00`` 转成 ``2026-09-04 09:00``。"""
     match = _SIS_DATE_RE.search(clean_text(text))
@@ -392,6 +431,7 @@ __all__ = [
     "parse_course_code",
     "parse_optional_int",
     "parse_section_label",
+    "pick_latest_cart_term_index",
     "resolve_career",
     "resolve_term",
 ]
