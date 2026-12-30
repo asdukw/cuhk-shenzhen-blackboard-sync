@@ -548,6 +548,95 @@ def test_config_set_nested_key(cli) -> None:
     assert json.loads(got.stdout) == "CSC5010_AI"
 
 
+def test_config_set_root_with_hash_and_colon_roundtrips_via_cli(cli, config_file: Path) -> None:
+    """含 `` #`` 的 Windows 路径经 CLI 写入并回读时不得被截断，同时保留注释与未知键。"""
+    config_file.write_text(
+        "# 用户备注\nroot: ~/courses  # 行尾注释\ncustom_note: keep-me\n",
+        encoding="utf-8",
+    )
+    raw = r"C:\Temp\my courses #1"
+    res = cli(["config", "set", "root", raw])
+    assert res.exit_code == 0
+
+    got = cli(["--json", "config", "get", "root"])
+    assert got.exit_code == 0
+    assert json.loads(got.stdout) == raw
+
+    text = config_file.read_text(encoding="utf-8")
+    assert "# 用户备注" in text
+    assert "# 行尾注释" in text
+    assert "custom_note: keep-me" in text
+
+
+def test_config_set_relative_root_with_hash_syncs_home(cli, config_file: Path) -> None:
+    from bb_sync.core.config import load_settings
+
+    project = Path.cwd() / "config.yaml"
+    project.write_text("root: old\n", encoding="utf-8")
+    result = cli(["config", "set", "root", "Study #1"])
+    assert result.exit_code == 0
+    for path in (project, config_file):
+        assert load_settings(path)[0].resolve_root(path) == (project.parent / "Study #1").resolve()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("include", "[CSC5010, DDA5002]"),
+        ("course_dirs", "{CSC5010: AI}"),
+        ("keywords", "{lectures: [custom]}"),
+        ("announcements", "false"),
+        ("max_depth", "5"),
+        ("retired", "[CSC1001]"),
+        ("stale_days", "0"),
+    ],
+)
+def test_config_unset_restores_field_default_via_cli(
+    cli, config_file: Path, key: str, value: str
+) -> None:
+    from bb_sync.core.config import Settings
+
+    config_file.write_text(f"root: ~/courses\n{key}: {value}\n", encoding="utf-8")
+    assert cli(["config", "unset", key]).exit_code == 0
+    shown = cli(["--json", "config", "show"])
+    assert shown.exit_code == 0
+    assert json.loads(shown.stdout) == Settings().model_dump(mode="json")
+
+
+def test_config_unset_repairs_legacy_include_and_bad_value_does_not_create_file(
+    cli, config_file: Path
+) -> None:
+    bad = cli(["--json", "config", "set", "max_depth", "99"])
+    assert bad.exit_code == 4
+    assert bad.stdout == ""
+    assert not config_file.exists()
+
+    config_file.write_text("include: {}\n", encoding="utf-8")
+    assert cli(["config", "get", "include"]).exit_code == 4
+    assert cli(["config", "unset", "include"]).exit_code == 0
+    got = cli(["--json", "config", "get", "include"])
+    assert got.exit_code == 0
+    assert json.loads(got.stdout) == "all"
+
+
+@pytest.mark.parametrize("args", [["unset", "root"], ["set", "root", "new-root"]])
+def test_config_root_validates_both_files_before_writing(
+    cli, config_file: Path, args: list[str]
+) -> None:
+    """用户配置存在错误时，不得先脏写项目配置再报错。"""
+    project = Path.cwd() / "config.yaml"
+    project.write_text("root: ./old\n", encoding="utf-8")
+    config_file.write_text("include: {}\nroot: ~/home\n", encoding="utf-8")
+    before = (project.read_bytes(), config_file.read_bytes())
+
+    result = cli(["--json", "config", *args])
+
+    assert result.exit_code == 4
+    assert result.stdout == ""
+    assert "include" in result.stderr
+    assert (project.read_bytes(), config_file.read_bytes()) == before
+
+
 def test_config_unset_missing_key_exits_six(cli) -> None:
     """删除不存在的键 → NotFoundError，退出码 6（不是 4）。"""
     assert cli(["config", "init"]).exit_code == 0

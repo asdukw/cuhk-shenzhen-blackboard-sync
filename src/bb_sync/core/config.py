@@ -236,12 +236,10 @@ def ensure_config_file(path: Path) -> bool:
     return True
 
 
-def read_raw(path: Path) -> dict[str, Any]:
-    """读取 YAML 原文；文件缺失或语法错误抛 :class:`ConfigError`。"""
-    if not path.exists():
-        raise ConfigError(f"配置文件不存在：{path}", "运行 bb-sync config init 生成默认配置")
+def parse_config(text: str, path: Path) -> dict[str, Any]:
+    """解析 YAML 文本，校验顶层为映射；语法错误或非映射抛 :class:`ConfigError`。"""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise ConfigError(f"配置文件格式错误：{path}", str(exc)) from exc
     if data is None:
@@ -249,6 +247,21 @@ def read_raw(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(f"配置文件顶层必须是映射：{path}")
     return data
+
+
+def validate_settings(layers: Mapping[str, Any], path: Path) -> Settings:
+    """用 :class:`Settings` 校验合并后的配置字典，失败转成 :class:`ConfigError`。"""
+    try:
+        return Settings.model_validate(layers)
+    except ValidationError as exc:
+        raise ConfigError(f"配置项校验失败：{path}", _format_validation_error(exc)) from exc
+
+
+def read_raw(path: Path) -> dict[str, Any]:
+    """读取 YAML 原文；文件缺失或语法错误抛 :class:`ConfigError`。"""
+    if not path.exists():
+        raise ConfigError(f"配置文件不存在：{path}", "运行 bb-sync config init 生成默认配置")
+    return parse_config(path.read_text(encoding="utf-8"), path)
 
 
 def _parse_env_value(key: str, field_name: str, raw: str) -> Any:
@@ -317,10 +330,7 @@ def load_settings(
     if cli_overrides:
         layers.update({k: v for k, v in cli_overrides.items() if v is not None})
 
-    try:
-        settings = Settings.model_validate(layers)
-    except ValidationError as exc:
-        raise ConfigError(f"配置项校验失败：{path}", _format_validation_error(exc)) from exc
+    settings = validate_settings(layers, path)
     return settings, path
 
 
@@ -348,6 +358,8 @@ __all__ = [
     "ensure_config_file",
     "load_or_init_settings",
     "load_settings",
+    "parse_config",
     "parse_weight_value",
     "read_raw",
+    "validate_settings",
 ]

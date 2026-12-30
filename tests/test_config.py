@@ -151,6 +151,192 @@ def test_apply_to_file_missing_file_raises(tmp_path: Path) -> None:
         config_store.apply_to_file(tmp_path / "nope.yaml", "root", "x")
 
 
+@pytest.mark.parametrize(
+    "raw_root",
+    [
+        r"C:\Temp\my courses #1",
+        r"C:\Temp\a: b",
+        "  leading and trailing  ",
+        "#hash-start",
+        "dir, with, comma",
+        "true",
+        "12345",
+        "",
+    ],
+)
+def test_apply_to_file_quotes_hazardous_root_scalars_and_roundtrips(
+    tmp_path: Path, raw_root: str
+) -> None:
+    """含 `` #``、``: ``、首尾空白、逗号或 YAML 关键字的标量必须自动引号转义且无损回读。"""
+    target = tmp_path / "config.yaml"
+    target.write_text("# 头部注释\nroot: ~/courses  # 行内注释\nmax_depth: 3\n", encoding="utf-8")
+
+    config_store.apply_to_file(target, "root", raw_root)
+
+    text = target.read_text(encoding="utf-8")
+    assert "# 头部注释" in text
+    assert "# 行内注释" in text
+    settings, _ = load_settings(target)
+    assert settings.root == raw_root
+    assert settings.max_depth == 3
+
+
+def test_apply_to_file_consecutive_edits_with_hash_in_quotes_preserve_inline_comment(
+    tmp_path: Path,
+) -> None:
+    """原值已带引号内 ``#`` 时再次编辑，仍只保留真正的行尾注释。"""
+    target = tmp_path / "config.yaml"
+    target.write_text("root: ~/courses  # 下载目录\n", encoding="utf-8")
+
+    config_store.apply_to_file(target, "root", r"C:\Temp\my courses #1")
+    config_store.apply_to_file(target, "root", r"C:\Temp\other: dir #2")
+
+    text = target.read_text(encoding="utf-8")
+    assert "# 下载目录" in text
+    assert text.count("# 下载目录") == 1
+    assert load_settings(target)[0].root == r"C:\Temp\other: dir #2"
+
+
+def test_apply_to_file_roundtrip_guard_catches_silent_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """即使编码器退化返回未转义的 `` #``，写后回读一致性校验也必须拦截并不脏写原文件。"""
+    target = tmp_path / "config.yaml"
+    target.write_text("root: ~/courses\n", encoding="utf-8")
+    before = target.read_bytes()
+
+    monkeypatch.setattr(
+        config_store,
+        "_encode_value",
+        lambda key, raw: (raw, raw),
+    )
+
+    with pytest.raises(ConfigError, match="回读值与输入不一致"):
+        config_store.apply_to_file(target, "root", r"C:\Temp\my courses #1")
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("style", ["block", "flow"])
+def test_edit_keyword_list_and_remove_last_child_restores_default(
+    tmp_path: Path, style: str
+) -> None:
+    from bb_sync.core.config import DEFAULT_KEYWORDS
+
+    target = tmp_path / "config.yaml"
+    mapping = (
+        "\n  lectures:\n    - slides\n    - notes\n  tutorials:\n    - lab"
+        if style == "block"
+        else "{lectures: [slides, notes], tutorials: [lab]}"
+    )
+    target.write_text(f"keywords: {mapping}\n# 下一个键\nmax_depth: 5\n", encoding="utf-8")
+    config_store.apply_to_file(target, "keywords.lectures", "[new]")
+    assert load_settings(target)[0].keywords == {"lectures": ["new"], "tutorials": ["lab"]}
+    config_store.apply_to_file(target, "keywords.tutorials", None)
+    assert load_settings(target)[0].keywords == {"lectures": ["new"]}
+    config_store.apply_to_file(target, "keywords.lectures", None)
+    settings, _ = load_settings(target)
+    assert settings.keywords == DEFAULT_KEYWORDS
+    assert settings.max_depth == 5
+    assert "# 下一个键" in target.read_text(encoding="utf-8")
+
+
+def test_course_directory_flow_updates_preserve_siblings_comments_and_special_values(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "config.yaml"
+    target.write_text('course_dirs: {CSC5010: "AI #1", DDA5002: DS}  # 命名\n', encoding="utf-8")
+    config_store.apply_to_file(target, "course_dirs.MDS5122", "DL: Lab #2, A")
+    config_store.apply_to_file(target, "course_dirs.DDA5002", None)
+    assert load_settings(target)[0].course_dirs == {
+        "CSC5010": "AI #1",
+        "MDS5122": "DL: Lab #2, A",
+    }
+    assert "# 命名" in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("include", "[false]"),
+        ("root", "[path]"),
+        ("max_depth", "11"),
+        ("max_depth", "5 # trailing"),
+        ("announcements", "maybe"),
+        ("keywords.lectures", "string"),
+        ("course_dirs.CSC5010", "[AI]"),
+    ],
+)
+def test_invalid_edit_keeps_file_unchanged_even_with_env_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    target = tmp_path / "config.yaml"
+    target.write_text(BASE_YAML, encoding="utf-8")
+    monkeypatch.setenv("BB_SYNC_MAX_DEPTH", "2")
+    before = target.read_bytes()
+    with pytest.raises(ConfigError):
+        config_store.apply_to_file(target, key, value)
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["false", "0", "[]", "''"])
+def test_set_wrong_mapping_type_does_not_clear_directories(tmp_path: Path, value: str) -> None:
+    target = tmp_path / "config.yaml"
+    target.write_text(BASE_YAML, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        config_store.apply_to_file(target, "course_dirs", value)
+    assert target.read_text(encoding="utf-8") == BASE_YAML
+
+
+def test_unset_multiline_and_block_lists_keep_only_real_comments() -> None:
+    lines = ["include: [CSC5010,", "          DDA5002]  # 选课范围", "max_depth: 2"]
+    config_store.unset_top_level(lines, "include")
+    assert lines == ["# 选课范围", "max_depth: 2"]
+
+    block_lines = [
+        "include: # 范围",
+        '  - "CSC#1"  # 第一门',
+        "  - DDA5002  # 第二门",
+        "# 后续配置",
+        "root: ~/courses",
+    ]
+    config_store.unset_top_level(block_lines, "include")
+    assert [line.strip() for line in block_lines] == [
+        "# 范围",
+        "# 第一门",
+        "# 第二门",
+        "# 后续配置",
+        "root: ~/courses",
+    ]
+
+
+def test_unset_last_course_directory_keeps_empty_mapping_and_comment() -> None:
+    lines = ["course_dirs: # 课程目录", "  CSC5010: AI", "include: all"]
+    config_store.unset_nested(lines, "course_dirs", "CSC5010")
+    assert lines == ["course_dirs: {} # 课程目录", "include: all"]
+
+
+def test_bad_yaml_or_duplicate_target_not_overwritten(tmp_path: Path) -> None:
+    target = tmp_path / "config.yaml"
+    for original in ("include: [a\n", "include: all\ninclude: [a]\n"):
+        target.write_text(original, encoding="utf-8")
+        with pytest.raises(ConfigError):
+            config_store.apply_to_file(target, "include", None)
+        assert target.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("suffix", [",", " ,  ", " # 保留, 注释\n,"])
+def test_unset_only_key_with_trailing_comma_in_flow_mapping(tmp_path: Path, suffix: str) -> None:
+    target = tmp_path / "config.yaml"
+    target.write_text(f"{{include: [CSC5010]{suffix}}} # 范围\n", encoding="utf-8")
+    config_store.apply_to_file(target, "include", None)
+    assert read_raw(target) == {}
+    assert load_settings(target)[0].include == "all"
+    text = target.read_text(encoding="utf-8")
+    assert "# 范围" in text
+    if "#" in suffix:
+        assert "# 保留, 注释" in text
+
+
 # ---------------------------------------------------------------- Settings 校验与分层
 
 

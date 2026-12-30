@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path, PureWindowsPath
 
 import typer
@@ -47,7 +48,7 @@ def _root_for_home(raw: str, target: Path) -> str:
     相对路径在不同配置文件中的基准目录不同；同步到 ``BB_SYNC_HOME`` 前必须先
     按目标配置文件所在目录解析成绝对路径，否则换目录运行时会指向错误位置。
     """
-    parsed = config_store.parse_value(raw)
+    parsed = config_store.decode_value("root", raw)
     if not isinstance(parsed, str):
         return raw
     value = parsed.strip()
@@ -59,29 +60,24 @@ def _root_for_home(raw: str, target: Path) -> str:
     return str((target.parent / root).resolve())
 
 
-def _sync_home_root(
-    target: Path,
-    key: str,
-    raw: str | None,
-    enabled: bool,
-) -> Path | None:
-    """把 root 的改动同步到用户级配置，避免换目录运行时使用旧值。"""
-    if not enabled or key != "root":
-        return None
+def _apply_edit(
+    target: Path, key: str, raw: str | None, sync_home: bool
+) -> tuple[str, Path | None]:
+    """两份配置都通过校验后才落盘，避免用户配置有误时只改到当前目录。"""
+    edit = config_store.prepare_edit(target, key, raw, create=True)
     home = paths.BB_SYNC_HOME / paths.CONFIG_NAME
-    if home.resolve() == target.resolve():
-        return None
-    if raw is None:
-        if not home.exists():
-            return None
-        try:
-            config_store.apply_to_file(home, "root", None)
-        except NotFoundError:
-            return None
-    else:
-        ensure_config_file(home)
-        config_store.apply_to_file(home, "root", _root_for_home(raw, target))
-    return home
+    mirror = None
+    if sync_home and key == "root" and home.resolve() != target.resolve():
+        if raw is not None:
+            mirror = config_store.prepare_edit(home, key, _root_for_home(raw, target), create=True)
+        elif home.exists():
+            # 用户配置已没有 root 时无需同步删除。
+            with suppress(NotFoundError):
+                mirror = config_store.prepare_edit(home, key, None)
+    edit.write()
+    if mirror is not None:
+        mirror.write()
+    return edit.action, mirror.path if mirror else None
 
 
 @app.command("path")
@@ -167,11 +163,8 @@ def set_(
 ) -> None:
     """写入一项配置（永久生效）；root 默认同步到用户级配置。"""
     app_ctx: Context = ctx.obj
-    config_store.parse_value(value)  # 校验 YAML 合法性
     target = _target(ctx)
-    ensure_config_file(target)
-    action = config_store.apply_to_file(target, key, value)
-    synced = _sync_home_root(target, key, value, sync_home)
+    action, synced = _apply_edit(target, key, value, sync_home)
     app_ctx.console.success(f"已写入 {target}")
     if synced is not None:
         app_ctx.console.success(f"已同步用户配置 {synced}")
@@ -196,11 +189,10 @@ def unset(
         help="删除 root 时同步更新用户级配置",
     ),
 ) -> None:
-    """删除某项配置（恢复内置默认值）；root 默认同步到用户级配置。"""
+    """移除指定配置，顶层项恢复默认值；root 默认同步到用户级配置。"""
     app_ctx: Context = ctx.obj
     target = _require(ctx)
-    action = config_store.apply_to_file(target, key, None)
-    synced = _sync_home_root(target, key, None, sync_home)
+    action, synced = _apply_edit(target, key, None, sync_home)
     app_ctx.console.success(f"{action}（{target}）")
     if synced is not None:
         app_ctx.console.success(f"已同步用户配置 {synced}")
