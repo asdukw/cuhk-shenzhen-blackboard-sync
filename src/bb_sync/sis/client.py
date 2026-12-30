@@ -25,6 +25,7 @@ from playwright.sync_api import TimeoutError as PWTimeout
 from bb_sync.blackboard.models import ADFS_PASS, ADFS_USER
 from bb_sync.core.errors import AuthError, BbSyncError, NetworkError, NotFoundError, UsageError
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import MFA_TIMEOUT_S, NAVIGATION_SLOW_MS, POLL_INTERVAL_MS
 from bb_sync.creds import Credentials, load_credentials
 from bb_sync.sis.models import (
     Cart,
@@ -57,11 +58,29 @@ from bb_sync.sis.parsing import (
 
 VPN_HOME = "https://vpn.cuhk.edu.cn"
 VPN_PORTAL_RE = re.compile(r".*\+CSCOE\+/portal\.html.*")
-SIS_HOME = (
-    "https://vpn.cuhk.edu.cn/"
-    "+CSCO+0075676763663A2F2F6676662E706875782E7271682E7061++"
-    "/psp/csprd/EMPLOYEE/HRMS/h/?tab=STUDENT_HOMEPAGE"
-)
+# Cisco 网关重写的 SIS 入口只用于打开首页。购物车表单使用当前帧的实际地址。
+_SIS_VPN_PATH = "/+CSCO+0075676763663A2F2F6676662E706875782E7271682E7061++"
+SIS_HOME = f"{VPN_HOME}{_SIS_VPN_PATH}/psp/csprd/EMPLOYEE/HRMS/h/?tab=STUDENT_HOMEPAGE"
+
+# VPN 与 ADFS 登录。人工验证的等待上限单独计算。
+_VPN_FORM_MS = 15_000
+_VPN_LOGIN_MS = 20_000
+_ADFS_PASSWORD_MS = 12_000
+_HOME_TIMEOUT_S = 20
+_LOGIN_REDIRECT_S = 30
+_LOGIN_SETTLE_MS = 800
+
+# PeopleSoft 分别控制单次交互、整页等待和轮询频率。
+_ACTION_MS = 5_000
+_VIEW_TIMEOUT_MS = 20_000
+_RESULTS_TIMEOUT_MS = 18_000
+_ROWS_TIMEOUT_MS = 15_000
+_FORM_POLL_MS = 250
+_FORM_TRANSITION_MS = 500
+_FIELD_SETTLE_MS = 300
+_SEARCH_SETTLE_MS = 800
+_BACK_SETTLE_MS = 400
+_CART_POST_MS = 60_000
 
 TERM_SELECT = "[id='CLASS_SRCH_WRK2_STRM$35$']"
 SUBJECT_SELECT = "[id='SSR_CLSRCH_WRK_SUBJECT$0']"
@@ -80,7 +99,6 @@ CART_ROW = "tr[id^='trSSR_REGFORM_VW']"
 CART_ADD_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_ADDTOLIST2']"
 CART_DELETE_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_DELETE']"
 
-SIS_HOMEPAGE = SIS_HOME
 ENROLL_APPT_ROW = "tr[id^='trSTDNT_ENRL_A_VW']"
 
 DETAIL_TITLE = "[id='DERIVED_CLSRCH_DESCR200']"
@@ -170,7 +188,7 @@ class SisClient:
             )
         return self._credentials
 
-    def _goto(self, url: str, label: str, *, timeout: int = 60000) -> None:
+    def _goto(self, url: str, label: str, *, timeout: int = NAVIGATION_SLOW_MS) -> None:
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=timeout)
         except (PWTimeout, PWError) as exc:
@@ -183,7 +201,7 @@ class SisClient:
         self._console.step("[sis] 登录学校 VPN ...")
         self._goto(VPN_HOME, "学校 VPN")
         with contextlib.suppress(PWTimeout):
-            self._page.wait_for_selector("#username, #unicorn_form_url", timeout=15000)
+            self._page.wait_for_selector("#username, #unicorn_form_url", timeout=_VPN_FORM_MS)
         if not self._page.locator("#username").count():
             if self._page.locator("#unicorn_form_url").count() or (
                 "+CSCOE+/portal.html" in self._page.url
@@ -202,7 +220,9 @@ class SisClient:
             self._page.fill("#username", creds.student_id)
             self._page.fill("#password_input", creds.password)
             self._page.click("input[name='Login']")
-            self._page.wait_for_url(VPN_PORTAL_RE, timeout=120000 if self._headed else 20000)
+            self._page.wait_for_url(
+                VPN_PORTAL_RE, timeout=MFA_TIMEOUT_S * 1000 if self._headed else _VPN_LOGIN_MS
+            )
         except (PWTimeout, PWError) as exc:
             raise AuthError(
                 "VPN 登录失败（账号或密码可能不正确）",
@@ -231,7 +251,7 @@ class SisClient:
             href = self._class_search_href()
             if href:
                 return href
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
         return None
 
     def _login_adfs(self) -> None:
@@ -245,7 +265,7 @@ class SisClient:
                     nxt.first.click()
                 else:
                     self._page.press(ADFS_USER, "Enter")
-                password.wait_for(state="visible", timeout=12000)
+                password.wait_for(state="visible", timeout=_ADFS_PASSWORD_MS)
             self._page.fill(ADFS_PASS, creds.password)
             submit = self._page.locator(
                 "#submitButton:visible, #nextButton:visible, span.submit:visible"
@@ -264,7 +284,7 @@ class SisClient:
         self._console.step("[sis] 进入 SIS ...")
         self._goto(SIS_HOME, "SIS")
 
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + _HOME_TIMEOUT_S
         clicked_english = False
         login_attempted = False
         href: str | None = None
@@ -275,9 +295,9 @@ class SisClient:
             if not clicked_english and self._has("a:has-text('English')"):
                 clicked_english = True
                 with contextlib.suppress(PWTimeout, PWError):
-                    self._page.locator("a:has-text('English')").first.click(timeout=5000)
-                deadline = time.monotonic() + 20
-                self._page.wait_for_timeout(800)
+                    self._page.locator("a:has-text('English')").first.click(timeout=_ACTION_MS)
+                deadline = time.monotonic() + _HOME_TIMEOUT_S
+                self._page.wait_for_timeout(_LOGIN_SETTLE_MS)
                 continue
             if not login_attempted and self._has(ADFS_USER):
                 login_attempted = True
@@ -287,18 +307,18 @@ class SisClient:
                     if not self._headed:
                         raise
                     self._console.step(
-                        "[sis] 请在弹出的浏览器中完成 SIS / MFA 登录（最多 120 秒）..."
+                        f"[sis] 请在弹出的浏览器中完成 SIS / MFA 登录（最多 {MFA_TIMEOUT_S} 秒）..."
                     )
-                    href = self._wait_for_class_search_href(120)
+                    href = self._wait_for_class_search_href(MFA_TIMEOUT_S)
                     break
                 if self._headed:
-                    self._console.step("[sis] 等待 SIS 登录完成（最多 120 秒）...")
-                    href = self._wait_for_class_search_href(120)
+                    self._console.step(f"[sis] 等待 SIS 登录完成（最多 {MFA_TIMEOUT_S} 秒）...")
+                    href = self._wait_for_class_search_href(MFA_TIMEOUT_S)
                     break
-                deadline = time.monotonic() + 30
-                self._page.wait_for_timeout(800)
+                deadline = time.monotonic() + _LOGIN_REDIRECT_S
+                self._page.wait_for_timeout(_LOGIN_SETTLE_MS)
                 continue
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
 
         if not href:
             if self._has(ADFS_USER) or self._has(ADFS_PASS):
@@ -335,7 +355,7 @@ class SisClient:
         提示里就不写具体日期，避免编造。
         """
         try:
-            self._goto(SIS_HOMEPAGE, "SIS 首页")
+            self._goto(SIS_HOME, "SIS 首页")
             href: str | None = None
             for target in (self._page, *self._page.frames):
                 try:
@@ -375,7 +395,7 @@ class SisClient:
                 return f"{format_sis_date(begins)} - {end_time}"
         return ""
 
-    def _wait_for_form_or_appointments(self, timeout_ms: int = 15000) -> Page | Frame:
+    def _wait_for_form_or_appointments(self, timeout_ms: int = _ROWS_TIMEOUT_MS) -> Page | Frame:
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             for target in (self._frame(), self._page):
@@ -386,7 +406,7 @@ class SisClient:
                         return target
                 except (PWTimeout, PWError):
                     pass
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
         raise SisError("SIS 没有返回 Enrollment Dates", "先加 --headed --keep-open 观察页面")
 
     def open(self) -> None:
@@ -421,7 +441,7 @@ class SisClient:
             return frame
         return self._page
 
-    def _wait_for_cart(self, timeout_ms: int = 20000) -> Page | Frame:
+    def _wait_for_cart(self, timeout_ms: int = _VIEW_TIMEOUT_MS) -> Page | Frame:
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             try:
@@ -430,7 +450,7 @@ class SisClient:
                     return target
             except (PWTimeout, PWError):
                 pass
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
         raise SisError(
             "SIS 没有打开 Shopping Cart 页面",
             "先加 --headed --keep-open 观察页面",
@@ -459,11 +479,11 @@ class SisClient:
             if not locator.count():
                 continue
             with contextlib.suppress(PWTimeout, PWError):
-                locator.first.click(timeout=5000)
+                locator.first.click(timeout=_ACTION_MS)
                 return True
         return False
 
-    def _wait_for_form(self, timeout_ms: int = 20000) -> Frame:
+    def _wait_for_form(self, timeout_ms: int = _VIEW_TIMEOUT_MS) -> Frame:
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             frame = self._frame()
@@ -474,25 +494,27 @@ class SisClient:
                     if frame.locator(BACK_TO_RESULTS).count() and self._click_back_to_results(
                         frame
                     ):
-                        self._page.wait_for_timeout(500)
+                        self._page.wait_for_timeout(_FORM_TRANSITION_MS)
                         continue
                     if frame.locator(NEW_SEARCH).count():
-                        frame.locator(NEW_SEARCH).first.click(timeout=5000)
-                        self._page.wait_for_timeout(500)
+                        frame.locator(NEW_SEARCH).first.click(timeout=_ACTION_MS)
+                        self._page.wait_for_timeout(_FORM_TRANSITION_MS)
                         continue
                     if frame.locator(MODIFY_SEARCH).count():
-                        frame.locator(MODIFY_SEARCH).first.click(timeout=5000)
-                        self._page.wait_for_timeout(500)
+                        frame.locator(MODIFY_SEARCH).first.click(timeout=_ACTION_MS)
+                        self._page.wait_for_timeout(_FORM_TRANSITION_MS)
                         continue
                 except (PWTimeout, PWError):
                     pass
-            self._page.wait_for_timeout(250)
+            self._page.wait_for_timeout(_FORM_POLL_MS)
         raise SisError(
             "SIS 没有回到 Class Search 表单",
             "SIS 页面可能改版；先加 --headed --keep-open 观察",
         )
 
-    def _wait_for_results(self, code: CourseCode, *, timeout_ms: int = 18000) -> Frame:
+    def _wait_for_results(
+        self, code: CourseCode, *, timeout_ms: int = _RESULTS_TIMEOUT_MS
+    ) -> Frame:
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             frame = self._frame()
@@ -506,13 +528,13 @@ class SisClient:
                         return frame
                 except (PWTimeout, PWError):
                     pass
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
         raise NotFoundError(
             f"SIS 没有返回 {code.code} 的课程结果",
             "检查 --term、--career 和课程代码；也可加 --headed --keep-open 查看页面",
         )
 
-    def _wait_for_detail(self, timeout_ms: int = 20000) -> Frame:
+    def _wait_for_detail(self, timeout_ms: int = _VIEW_TIMEOUT_MS) -> Frame:
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             frame = self._frame()
@@ -522,13 +544,13 @@ class SisClient:
                         return frame
                 except (PWTimeout, PWError):
                     pass
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
         raise SisError(
             "SIS 没有打开 Class Detail 页面",
             "先加 --headed --keep-open 观察页面",
         )
 
-    def _wait_for_sections(self, count: int, *, timeout_ms: int = 15000) -> Frame:
+    def _wait_for_sections(self, count: int, *, timeout_ms: int = _ROWS_TIMEOUT_MS) -> Frame:
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             frame = self._frame()
@@ -538,7 +560,7 @@ class SisClient:
                         return frame
                 except (PWTimeout, PWError):
                     pass
-            self._page.wait_for_timeout(300)
+            self._page.wait_for_timeout(POLL_INTERVAL_MS)
         raise SisError(
             "返回搜索结果后找不到教学班列表",
             "先加 --headed --keep-open 观察页面",
@@ -562,14 +584,14 @@ class SisClient:
                 open_only.uncheck()
             frame.fill(CATALOG_INPUT, code.number)
             frame.locator(CATALOG_INPUT).press("Tab")
-            self._page.wait_for_timeout(300)
-            frame.locator(SEARCH_BUTTON).click(timeout=5000)
+            self._page.wait_for_timeout(_FIELD_SETTLE_MS)
+            frame.locator(SEARCH_BUTTON).click(timeout=_ACTION_MS)
         except (PWTimeout, PWError) as exc:
             raise SisError(
                 "SIS 搜索表单提交失败",
                 "先加 --headed --keep-open 观察页面；SIS 页面可能改版",
             ) from exc
-        self._page.wait_for_timeout(800)
+        self._page.wait_for_timeout(_SEARCH_SETTLE_MS)
         return self._wait_for_results(code)
 
     @staticmethod
@@ -578,7 +600,7 @@ class SisClient:
         if not locator.count():
             return ""
         try:
-            return clean_text(locator.first.inner_text(timeout=5000))
+            return clean_text(locator.first.inner_text(timeout=_ACTION_MS))
         except PWTimeout:
             return ""
 
@@ -669,7 +691,7 @@ class SisClient:
                     "SIS 详情页缺少返回搜索结果的入口",
                     "先加 --headed --keep-open 观察页面",
                 )
-            self._page.wait_for_timeout(400)
+            self._page.wait_for_timeout(_BACK_SETTLE_MS)
 
         if first_detail is None:
             raise NotFoundError(f"SIS 没有返回 {code.code} 的课程详情")
@@ -717,7 +739,7 @@ class SisClient:
         if not url:
             raise SisError("SIS 表单没有提交地址", "先加 --headed --keep-open 观察页面")
         try:
-            response = self._page.request.post(url, form=data, timeout=60000)
+            response = self._page.request.post(url, form=data, timeout=_CART_POST_MS)
         except PWError as exc:
             raise NetworkError(
                 "提交 SIS 表单失败",

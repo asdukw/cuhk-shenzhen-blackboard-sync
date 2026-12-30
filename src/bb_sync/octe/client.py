@@ -17,6 +17,9 @@ from bb_sync.core.output import Console
 
 #: OCTE 站点根地址
 CTE_BASE = "https://octe.cuhk.edu.cn"
+_HOME_NAVIGATION_MS = 45_000
+# 首页加载完成后，前端还需将 SSO 登录态写到本地存储。
+_TOKEN_SETTLE_MS = 2_500
 
 #: 前端给接口加的标记，缺失时网关会当成页面请求处理
 _AJAX = {"sf_request_type": "ajax"}
@@ -24,10 +27,6 @@ _AJAX = {"sf_request_type": "ajax"}
 
 class CteError(BbSyncError):
     """OCTE 交互失败。"""
-
-
-def _unwrap(code: int) -> int:
-    return 0
 
 
 class CteClient:
@@ -41,8 +40,10 @@ class CteClient:
     # ---- 登录态 -------------------------------------------------------
     def open(self) -> None:
         """打开首页并确认登录态；未登录时抛 :class:`CteError`。"""
-        self._page.goto(f"{CTE_BASE}/index", wait_until="domcontentloaded", timeout=45000)
-        self._page.wait_for_timeout(2500)
+        self._page.goto(
+            f"{CTE_BASE}/index", wait_until="domcontentloaded", timeout=_HOME_NAVIGATION_MS
+        )
+        self._page.wait_for_timeout(_TOKEN_SETTLE_MS)
         if "octe.cuhk.edu.cn" not in self._page.url:
             raise CteError(
                 f"OCTE 需要重新登录（当前停在 {self._page.url}）",
