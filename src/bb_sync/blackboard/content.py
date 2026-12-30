@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Callable
 from functools import lru_cache
 from urllib.parse import parse_qs, urlsplit
 
@@ -25,25 +26,27 @@ from bb_sync.core.errors import AuthError, BbSyncError, NetworkError
 _LIST = "/webapps/blackboard/content/listContent.jsp"
 _ENTRY_ID = re.compile(r"contentListItem:(_\d+_1)")
 _MENU = "#courseMenuPalette_contents, #courseMenu, .courseMenu"
-_READY = "#content_listContainer > li[id^='contentListItem:'], #contentPanel .noItems"
+_READY = "#content_listContainer > li[id^='contentListItem:'], #contentPanel .noItems, #content_listContainer > .noItems"
 _LINKS = """els => els.map(e => [e.href, (e.innerText || '').trim()])"""
-_MENU_SNAPSHOT = """selector => {
+_MENU_SNAPSHOT = scraper.list_snapshot("""selector => {
     const root = document.querySelector(selector);
     if (!root) return null;
     const folders = [...root.querySelectorAll("a[href*='listContent.jsp']")]
         .map(a => [a.href, a.innerText.trim()]);
-    if (root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]'))
+    if (initial || root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]'))
         return {busy: true, folders};
     return folders;
-}"""
+}""")
 
 # 一个条目中的要求、选题和附录常有多个 h3。只有条目本身的标题与图标标识入口。
 # 经典版会覆盖 Array.from 的映射行为，使用展开语法。
-_SNAPSHOT = r"""() => {
+_SNAPSHOT = scraper.list_snapshot(r"""() => {
     const list = document.querySelector('#content_listContainer');
     const root = list || document.querySelector('#contentPanel');
-    const busy = !!(root?.closest('[aria-busy=true]') || root?.querySelector('[aria-busy=true]'));
-    const empty = !!document.querySelector('#content_listContainer .noItems, #contentPanel .noItems');
+    const empty = [...(root?.querySelectorAll(':scope > .noItems') || [])].some(visibleHint);
+    // 空提示可能只是首屏占位。空页等满目录的三秒加载窗口，再核对连续快照。
+    const busy = initial || (empty && performance.now() - (nav?.domContentLoadedEventStart || 0) < 3000) ||
+        !!(root?.closest('[aria-busy=true]') || root?.querySelector('[aria-busy=true]'));
     const rows = [...(list?.children || [])].filter(e => e.matches('li:not(.noItems)'));
 
     function render(node, heading) {
@@ -78,7 +81,7 @@ _SNAPSHOT = r"""() => {
         .filter(a => a.pathname?.endsWith('/listContent.jsp'))
         .map(a => [a.href, (a.innerText || '').trim()]);
     return {busy, empty, entries, folders};
-}"""
+}""")
 
 
 def _local_path(url: str) -> str:
@@ -116,8 +119,10 @@ def _check_location(page: Page, url: str, course_id: str) -> None:
     courses = params.get("course_id")
     if path == "/webapps/blackboard/execute/launcher":
         courses = params.get("id")
-    if (expected or courses is not None) and courses != [course_id]:
+    if (expected or path == _LIST or courses is not None) and courses != [course_id]:
         raise NetworkError("页面跳转到了其他课程")
+    if not expected and path == _LIST and not _folder_url(page.url, course_id):
+        raise NetworkError("内容区链接缺少有效目录 ID")
     if expected and (path != _LIST or params.get("content_id") != [expected]):
         raise NetworkError("内容区跳转到了其他目录")
 
@@ -178,7 +183,7 @@ def _read_entries(
         return snapshot["entries"], snapshot["folders"]
 
     settled = scraper._wait_for_content(page, _READY, 3000, settle_ms=0)
-    rows, folders = stable_view(page, read, settled)
+    rows, folders = stable_view(page, read, settled, attempts=12)
     for row in rows:
         match = _ENTRY_ID.fullmatch(row["id"])
         if not match or not row["title"]:
@@ -313,11 +318,24 @@ def _walk(
     return scan
 
 
-def _read_menu(page: Page, course: Course) -> list[tuple[str, str]]:
+# 首读返回是否可继续使用本页，以及菜单轮询时的 To Do 复核函数。
+HomeCheck = Callable[[], bool]
+HomeReader = Callable[[Page, Course, Callable[[], None]], tuple[bool, HomeCheck | None]]
+
+
+def _read_menu(
+    page: Page, course: Course, on_home: HomeReader | None = None
+) -> list[tuple[str, str]]:
     url = f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}"
     _visit(page, url, course.bb_id)
-    settled = scraper._wait_for_content(page, "a[href*='listContent.jsp']", 2500, settle_ms=0)
     coverage = read_coverage()
+
+    def check_menu_location() -> None:
+        # 课程可将目录设为首页。共享页面只接受原主页或本课已确认的目录。
+        if on_home is not None and _local_path(page.url) != _LIST:
+            scraper._check_module_location(page, course)
+        else:
+            _check_location(page, url, course.bb_id)
 
     def read() -> list[tuple[str, str]] | None:
         snapshot = page.evaluate(_MENU_SNAPSHOT, _MENU)
@@ -328,18 +346,49 @@ def _read_menu(page: Page, course: Course) -> list[tuple[str, str]]:
             return None
         return menu or None
 
-    menu = stable_view(page, read, settled)
-    _check_location(page, url, course.bb_id)
+    confirm: HomeCheck | None = None
+    if on_home is not None:
+
+        def observe() -> None:
+            # 只记已出现过的目录，最终结果仍须独立稳定。菜单暂时不可读不能打断 To Do。
+            try:
+                read()
+            except Exception as exc:
+                if is_target_closed(exc):
+                    raise
+
+        usable, confirm = on_home(page, course, observe)
+        if not usable:
+            # To Do 经复查仍未成功，不能继续信任其停留页面。
+            _visit(page, url, course.bb_id)
+        check_menu_location()
+
+    def sample() -> list[tuple[str, str]] | None:
+        menu = read()
+        # To Do 若有变化，复核期间菜单也可能重绘，不能沿用之前的菜单帧。
+        if confirm is not None and not confirm():
+            return None
+        return menu
+
+    settled = scraper._wait_for_content(page, "a[href*='listContent.jsp']", 2500, settle_ms=0)
+    menu = stable_view(page, sample, settled, attempts=12)
+    check_menu_location()
     return menu
 
 
 def scan_content_tree(
-    page: Page, course: Course, *, max_depth: int, keywords: dict, collect_files: bool
+    page: Page,
+    course: Course,
+    *,
+    max_depth: int,
+    keywords: dict,
+    collect_files: bool,
+    on_home: HomeReader | None = None,
 ) -> ContentScan:
     """提取本课程内容，入口和附件只读链接，绝不导航到提交页。"""
     reader = PageReader(page)
     try:
-        menu = reader.read(_read_menu, course)
+        menu = reader.read(_read_menu, course, on_home)
         errors: list[str] = []
         roots = [
             (url, name or "Content")

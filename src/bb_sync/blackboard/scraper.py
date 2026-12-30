@@ -2,8 +2,8 @@
 
 Blackboard 经典版的几个关键事实（实测结论，勿轻易改动）:
 
-- 课程列表从门户首页的 My Courses 模块取，DOM 查询 ``a[href*='launcher?type=Course']``
-  比正则稳（链接里有 ``&amp;`` 编码坑）
+- 课程列表从门户的 My Courses 模块取，解析 DOM 中的 launcher 链接参数，
+  避免受参数顺序和 HTML 实体编码影响
 - 课程首页 launcher 会跳到 ``modulepage/view``，左菜单里 ``listContent.jsp`` 才是
   真实内容区；``launchLink.jsp`` 是讨论区/工具，不抓
 - 附件一律是 ``bbcswebdav`` 链接
@@ -17,14 +17,16 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterator
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from urllib.parse import parse_qs, urlsplit
 
+from playwright.sync_api import Error as PWError
 from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
@@ -41,6 +43,7 @@ from bb_sync.blackboard.models import (
     FileItem,
 )
 from bb_sync.blackboard.retry import TransientReadError, http_error, read_coverage, stable_view
+from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.deadline_time import (
     content_day,
     extract_times,
@@ -186,40 +189,153 @@ def _wait_for_content(page: Page, selector: str, timeout_ms: int, *, settle_ms: 
     return bool(remaining_ms)
 
 
-def _course_links(page: Page, console: Console) -> list[tuple[str, str]]:
-    """从「My Courses」取课程链接：优先 My Courses 标签页，再退回首标签页。"""
-    for url in (_PORTAL_COURSES, _PORTAL_HOME):
+# 列表可以在网络空闲后由定时器分批生成。以当前文档的 DOMContentLoaded 为起点，
+# 首两秒内继续记录已见内容，随后仍需连续一致的快照。只用于 BB 列表，不拖慢详情页。
+_LIST_STATE = """
+    const nav = performance.getEntriesByType('navigation')[0];
+    const initial = performance.now() - (nav?.domContentLoadedEventStart || 0) < 2000;
+    const visibleHint = node => {
+        if (node.closest('[hidden], [aria-hidden="true"]')) return false;
+        return node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible' &&
+            (!node.checkVisibility || node.checkVisibility({checkOpacity: true}));
+    };
+"""
+
+
+def list_snapshot(script: str) -> str:
+    """在同一次 DOM 取样中判断首屏和空提示，避免跨帧拼接。"""
+    return "arg => {" + _LIST_STATE + "return (" + script + ")(arg);}"
+
+
+_COURSE_LINK = "a[href*='launcher?']"
+_COURSE_SNAPSHOT = list_snapshot(r"""els => {
+    // 侧栏课程链接可能先出现。加载标志既可在课程模块上，也可在标题旁的列表内。
+    const title = /^(?:My\s+Courses|我的课程|我的課程)$/i;
+    const inCourses = node => {
+        for (let p = node; p && p !== document.body; p = p.parentElement) {
+            if (/^(?:courses|myCourses|courseList)$/i.test(p.id) ||
+                title.test(p.getAttribute('aria-label')?.trim())) return true;
+            const heading = p.querySelector(':scope > :is(h1,h2,h3,h4,h5,h6,[role=heading])');
+            if (heading && visibleHint(heading) && title.test(heading.innerText.trim())) return true;
+            // 嵌入的旁栏和导航自成模块，不继承外层的标题。
+            if (p.matches('aside,nav,[role=complementary],[role=navigation]')) break;
+        }
+        return false;
+    };
+    // display:contents 容器自身没有布局框，仍可能显示课程链接或加载提示。
+    const busy = [...document.querySelectorAll('[aria-busy=true]')].filter(node =>
+        visibleHint(node) || (getComputedStyle(node).display === 'contents' &&
+            [...node.querySelectorAll('*')].some(visibleHint)));
+    const loading = [], links = [];
+    for (const a of els) {
+        const owner = a.closest('[aria-busy=true]');
+        // 隐藏模板中的链接不能覆盖真实课程的标题或加载状态。普通折叠学期仍读全文。
+        if (owner && !busy.includes(owner) && !visibleHint(a)) continue;
+        if (owner) loading.push(a.href);
+        links.push([a.href, (a.innerText || a.textContent || '').trim()]);
+    }
+    return {busy: initial || busy.some(inCourses), loading, links};
+}""")
+
+
+def _check_portal_location(page: Page, portal: str) -> None:
+    actual, expected = urlsplit(page.url), urlsplit(portal)
+    tabs = parse_qs(actual.query, keep_blank_values=True).get("tab_tab_group_id")
+    if actual[:3] != expected[:3] or tabs != parse_qs(expected.query)["tab_tab_group_id"]:
+        raise NetworkError("课程列表已离开预期的门户标签页")
+
+
+def _course_links(page: Page, console: Console) -> dict[str, str]:
+    """首选 My Courses。已有课程时不退回首页，以免丢失已见课程。"""
+    tracker = read_coverage()
+    seen = False
+
+    def read() -> dict[str, str] | None:
+        nonlocal seen
+        snapshot = page.eval_on_selector_all(_COURSE_LINK, _COURSE_SNAPSHOT)
+        _check_portal_location(page, portal)
+        loading = set(snapshot.get("loading", []))
+        # 同一门课可以有空图标链接和文字链接。先按 ID 去重，再判断是否仍缺标题。
+        titles: dict[str, str] = {}
+        codes: dict[str, str] = {}
+        invalid = False
+        for url, title in snapshot["links"]:
+            # 旁栏可能包含外站或其他模块的同名链接，其加载状态与课程列表无关。
+            if not url.startswith(BASE + "/"):
+                continue
+            parsed = urlsplit(url)
+            if parsed.path != "/webapps/blackboard/execute/launcher":
+                continue
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if "Course" not in query.get("type", []):
+                continue
+            seen = True
+            ids = query.get("id", [])
+            if query["type"] != ["Course"] or len(ids) != 1 or not re.fullmatch(r"_\d+_1", ids[0]):
+                invalid = True
+                continue
+            invalid |= url in loading
+            cid = ids[0]
+            code = Course(cid, title).code
+            if not titles.get(cid) or (cid not in codes and code):
+                titles[cid] = title.strip()
+            if code:
+                codes.setdefault(cid, code)
+        # 已经读到课程代码时，后续不能只剩「打开课程」而导致 --course 过滤掉该课。
+        if (
+            not tracker.covers([*titles, *codes.items()])
+            or (seen and not titles)
+            or snapshot["busy"]
+            or invalid
+            or not all(titles.values())
+        ):
+            return None
+        return titles
+
+    def settle() -> bool:
+        # 等网络空闲本身需要至少 500 毫秒。先记录首屏，再在原等待预算内分段观察。
+        deadline = time.monotonic() + 3.5
+        for _ in range(14):
+            read()
+            timeout = min(250, int((deadline - time.monotonic()) * 1000))
+            if timeout <= 0:
+                break
+            if not seen:
+                page.wait_for_timeout(timeout)
+                continue
+            try:
+                page.wait_for_load_state("networkidle", timeout=timeout)
+                return True
+            except PWTimeout:
+                continue
+        return False
+
+    for portal in (_PORTAL_COURSES, _PORTAL_HOME):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            _wait_for_content(page, "a[href*='launcher?type=Course']", 3500)
-            pairs = page.eval_on_selector_all(
-                "a[href*='launcher?type=Course']",
-                "els => els.map(e => [e.href, (e.innerText || '').trim()])",
-            )
-            if pairs:
-                console.debug(f"[scan] 课程来源: {url}")
-                return pairs
-        except PWTimeout:
-            continue
-    return []
+            resp = page.goto(portal, wait_until="domcontentloaded", timeout=30000)
+        except PWTimeout as exc:
+            raise TransientReadError("课程列表门户加载超时") from exc
+        _check_portal_location(page, portal)
+        if resp is None:
+            raise TransientReadError("课程列表未收到门户响应")
+        if resp.status != 200:
+            raise http_error(resp.status)
+        try:
+            titles = stable_view(page, read, settle(), attempts=12)
+        except (PWTimeout, TransientReadError) as exc:
+            raise TransientReadError("课程列表加载不完整，无法确认扫描范围") from exc
+        if titles:
+            console.debug(f"[scan] 课程来源: {portal}")
+            return titles
+    return {}
 
 
 def scrape_courses(page: Page, include, console: Console) -> list[Course]:
-    """抓取课程列表并按 ``include`` 过滤。"""
+    """抓取课程列表并按 include 过滤。"""
     console.step("[scan] 获取课程列表 ...")
-    pairs = _course_links(page, console)
-
-    courses: list[Course] = []
-    seen: set[str] = set()
-    for href, title in pairs:
-        m = re.search(r"id=(_\d+_1)", href)
-        if not m:
-            continue
-        bb_id = m.group(1)
-        if bb_id in seen:
-            continue
-        seen.add(bb_id)
-        courses.append(Course(bb_id=bb_id, title=title or bb_id))
+    courses = [
+        Course(bb_id=cid, title=title) for cid, title in _course_links(page, console).items()
+    ]
 
     if include and include != "all":
         wanted = {c.upper() for c in (include if isinstance(include, list) else [include])}
@@ -357,6 +473,8 @@ class _DueView(TypedDict):
     id: str
     busy: bool
     empty: bool
+    collapsed: NotRequired[bool]
+    group_ids: NotRequired[list[str]]
     counts: list[tuple[int | None, int]]
     dates: int
     entries: list[dict[str, str]]
@@ -390,6 +508,26 @@ def _due_keys(views: list[_DueView]) -> Counter[Hashable]:
                 if parse_due_date(row["due_text"]):
                     keys[section, "dated", title] += 1
     return keys
+
+
+def _missing_groups(views: list[_DueView], pending: set[tuple[str, str]]) -> bool:
+    """无计数组没有行数下限。跟踪受控面板，防止它消失后被其他组抵消。"""
+    present = set()
+    for view in views:
+        ids = view.get("group_ids", [])
+        for i, pair in enumerate(view["counts"]):
+            slot = view["id"], f"#{i}"
+            key = (view["id"], ids[i]) if i < len(ids) and ids[i] else slot
+            # 骨架可能先出现，面板 ID 随后才补齐。已有真实 ID 的组不能按位置替换。
+            if key != slot:
+                pending.discard(slot)
+            present.add(key)
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                if pair[0] is None:
+                    pending.add(key)
+                elif pair[0] == pair[1]:
+                    pending.discard(key)
+    return not pending <= present
 
 
 def _due_view_problem(view: _DueView) -> str | None:
@@ -437,30 +575,164 @@ def _check_module_location(page: Page, course: Course | None = None) -> None:
     raise NetworkError("To Do 页面离开了当前课程主页")
 
 
-def scrape_due_items(page: Page, course: Course, console: Console) -> list[DueItem]:
-    """抓取课程主页 To Do 模块中的逾期与待办项目。"""
-    home_url = f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}"
-    resp = page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
+# 仅接受时间分组标题，悬停后在原节点上复核同一组。不要仅凭 aria-controls 推断动作。
+_COLLAPSED_GROUP = r"""([url, section, attempted, original]) => {
+    const root = document.getElementById(section);
+    const modal = [...document.querySelectorAll('dialog[open], [aria-modal=true]')].some(node =>
+        node.matches(':modal') || (node.getClientRects().length &&
+            getComputedStyle(node).visibility === 'visible'));
+    if (location.href !== url || !root || modal ||
+        root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]')) return false;
+    const headings = new Set(['Today', 'Tomorrow', 'This Week', 'Next Week', 'Future',
+                              '今天', '明天', '本周', '下周', '未来']);
+    const clean = s => s.trim().replace(/\s+/g, ' ');
+    for (const group of root.querySelectorAll('ul.blockGroups > li.blockGroup')) {
+        const markers = group.querySelectorAll('.newItemCount');
+        if (markers.length !== 1 || group.querySelector('.due')) continue;
+        const marker = markers[0];
+        const count = marker.textContent.trim();
+        if (!/^(?:\d+|\(\d+\))$/.test(count) || !/[1-9]/.test(count)) continue;
+        const button = marker.closest('button[type=button][aria-expanded=false][aria-controls]');
+        if (!button || button.form || !button.parentElement.matches('h2,h3,h4,h5,h6') ||
+            button.parentElement.parentElement !== group ||
+            button.closest('a,label,form,[onclick],[href],[inert],[hidden],[aria-hidden=true],[aria-disabled=true]') ||
+            button.matches(':disabled,[form],[formaction],[popovertarget],[commandfor],[aria-haspopup]') ||
+            button.matches('[aria-labelledby],[aria-describedby],[aria-description],[data-action],[role]:not([role=button])') ||
+            button.labels.length || button.childElementCount !== 1 || marker.parentElement !== button ||
+            !marker.matches('span') || marker.childElementCount ||
+            marker.matches('[onclick],[href],[role],[aria-label],[aria-labelledby],[title],[data-action]')) continue;
+        const heading = clean([...button.childNodes].filter(n => n.nodeType === Node.TEXT_NODE)
+            .map(n => n.textContent).join(' '));
+        if (!headings.has(heading) || ['aria-label', 'title'].some(attr =>
+            button.hasAttribute(attr) &&
+            ![heading, clean(button.textContent)].includes(clean(button.getAttribute(attr))))) continue;
+        const id = button.getAttribute('aria-controls');
+        if (!id || /\s/.test(id) || attempted.includes(id)) continue;
+        const selector = CSS.escape(id);
+        const lists = document.querySelectorAll('#' + selector);
+        if (lists.length !== 1 || document.querySelectorAll('[aria-controls~="' + selector + '"]').length !== 1)
+            continue;
+        const list = lists[0];
+        if (list.parentElement !== group || !list.matches('ul') || list.children.length ||
+            list.textContent.trim() || getComputedStyle(list).display !== 'none') continue;
+        // 保留节点和属性的初值，避免重绘后的同名按钮或同 ID 列表冒充原对象。
+        if (!original) return {button, list, id, caption: button.textContent, handler: button.onclick};
+        if (button !== original.button || list !== original.list || id !== original.id ||
+            button.textContent !== original.caption || button.onclick !== original.handler) return false;
+
+        // 在同一个同步调用内复核遮挡并触发展开。两者之间不能再等待浏览器的操作条件。
+        if (!button.matches(':hover') || !button.checkVisibility?.({checkOpacity: true, checkVisibilityCSS: true}))
+            return false;
+        const rect = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        if (!button.contains(hit)) return false;
+        HTMLElement.prototype.click.call(button);
+        return true;
+    }
+    return false;
+}"""
+
+
+def _expand_due_group(page: Page, course: Course, section: str, attempted: set[str]) -> None:
+    """只对同一课、同一按钮和空列表尝试一次展开。未通过复核时保留缺项。"""
     _check_module_location(page, course)
-    if resp and resp.status >= 400:
-        raise http_error(resp.status)
-    settled = _wait_for_content(page, "#pastDueView li, #dueView li", 1200, settle_ms=0)
+    try:
+        args = [page.url, section, list(attempted)]
+        with ExitStack() as stack:
+            original = page.evaluate_handle(_COLLAPSED_GROUP, args)
+            stack.callback(original.dispose)
+            handle = original.get_property("button")
+            stack.callback(handle.dispose)
+            button = handle.as_element()
+            if (
+                button
+                and (target := button.get_attribute("aria-controls"))
+                and target not in attempted
+            ):
+                _check_module_location(page, course)
+                attempted.add(target)
+                button.hover(timeout=500)
+                # 仅候选按钮等待悬停触发的异步重绘。真正的保护在点击当帧的同步复核。
+                page.wait_for_timeout(100)
+                button.wait_for_element_state("stable", timeout=500)
+                _check_module_location(page, course)
+                expanded = page.evaluate(_COLLAPSED_GROUP, [*args, original])
+                # 变更后的目标也不能在下一帧作为新按钮重试。
+                if not expanded and (changed := button.get_attribute("aria-controls")):
+                    attempted.add(changed)
+    except PWError as exc:
+        if is_target_closed(exc):
+            raise
+        # 遮罩、重绘或按钮失效均不强点，交给后续快照确认是否已自行补全。
+    _check_module_location(page, course)
+
+
+def scrape_due_items(
+    page: Page, course: Course, console: Console, observe_menu: Callable[[], None] | None = None
+) -> list[DueItem]:
+    """抓取课程主页 To Do 模块中的逾期与待办项目。"""
+    tracker = read_coverage()
+    if observe_menu is not None or tracker.attempted_expansions:
+        # 复查旧待办时保留已经展开的组。刷新会让它重新折叠，又不能重复点击。
+        _check_module_location(page, course)
+    else:
+        home_url = f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}"
+        resp = page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
+        _check_module_location(page, course)
+        if resp and resp.status >= 400:
+            raise http_error(resp.status)
+    # 共用主页时从 DOMContentLoaded 开始取样，不先盲等网络空闲。多确认一帧。
+    settled = observe_menu is None and _wait_for_content(
+        page, "#pastDueView li, #dueView li", 1200, settle_ms=0
+    )
 
     # 同一次 DOM 取样读取分组计数与叶子行。已折叠但加载齐全的行也可直接读。
     # 经典版页面可能覆盖 Array.from，忽略映射函数。先展开节点，再逐个读取。
-    script = r"""roots => roots.map(root => ({
+    script = r"""roots => roots.map(root => {
+        // 按组遍历。只遍历计数标记会跳过尚无标记、也没有叶子行的整个折叠组。
+        const groups = [...root.querySelectorAll('ul.blockGroups > li')].filter(group =>
+            group.matches('.blockGroup') ||
+            group.querySelector('.newItemCount, [aria-expanded], [aria-controls], ul, .due'));
+        const group_ids = [];
+        const counts = groups.map(group => {
+            const found = group.querySelectorAll('.due').length;
+            const markers = group.querySelectorAll('.newItemCount');
+            const numbers = markers[0]?.textContent.match(/\d+/g);
+            const control = group.querySelector('[aria-expanded][aria-controls]');
+            group_ids.push(control?.getAttribute('aria-controls') || group.querySelector('ul')?.id || '');
+            const labels = [control?.getAttribute('aria-label'), control?.textContent];
+            let expected = null;
+            if (markers.length === 1 && numbers?.length === 1) {
+                expected = Number(numbers[0]);
+            } else if (!markers.length) {
+                // 隐藏行也能直接读取。无标记的空面板只有可见的组内空提示才可确认。
+                if (found || [...group.querySelectorAll('.noItems')].some(visibleHint))
+                    expected = found;
+            }
+            // 标题可暴露行数缺口，但不能单凭标题确认空组或授权点击。
+            for (const label of labels) {
+                const hint = label?.match(/\((\d+)\)\s*$/);
+                if (hint && Number(hint[1]) !== expected) expected = null;
+            }
+            return [expected, found];
+        });
+        if ([...root.querySelectorAll('.newItemCount')].some(n => !n.closest('ul.blockGroups > li')))
+            counts.push([null, 0]);
+        return {
             id: root.id,
-            busy: !!(root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]')),
+            // 两个分区都只显示空提示时再观察一小段时间，避免把刚出现的空壳写成零任务。
+            busy: initial || (!document.querySelector('#pastDueView .due, #dueView .due') &&
+                performance.now() - (nav?.domContentLoadedEventStart || 0) < 3200) ||
+                !!(root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]')),
+            collapsed: !!root.querySelector('button[aria-expanded=false][aria-controls]'),
             // 零项分组有自己的空提示，不能据此判定整个分区为空。
             empty: [...root.querySelectorAll('.noItems')].some(node => {
+                if (!visibleHint(node)) return false;
                 const group = node.closest('ul.blockGroups > li');
-                return !group?.querySelector('.newItemCount') || !!group.querySelector('.due');
+                return !groups.includes(group) || !!group.querySelector('.due');
             }),
-            counts: [...root.querySelectorAll('.newItemCount')].map(marker => {
-                const n = marker.textContent.match(/\d+/);
-                const group = marker.closest('ul.blockGroups > li');
-                return [n ? Number(n[0]) : null, group?.querySelectorAll('.due').length ?? 0];
-            }),
+            counts,
+            group_ids,
             dates: root.querySelectorAll('.due').length,
             entries: [...root.querySelectorAll('li')]
                 .filter(e => e.querySelector('.due') && !e.querySelector('li'))
@@ -471,20 +743,33 @@ def scrape_due_items(page: Page, course: Course, console: Console) -> list[DueIt
                         due_text: text(e.querySelector('.due')),
                     };
                 }),
-        }))"""
-    preview: list[dict[str, str]] = []
-    tracker = read_coverage()
+        };
+    })"""
+    script = list_snapshot(script)
+    preview: list[DueItem] = []
+    previous: list[dict[str, str]] | None = None
+    parsed: list[DueItem] = []
     problem = ""
 
-    def read() -> list[_DueView] | None:
-        nonlocal preview, problem
+    def read(*, sample_menu: bool = True) -> list[_DueView] | None:
+        nonlocal preview, previous, parsed, problem
         views: list[_DueView] = page.eval_on_selector_all("#pastDueView, #dueView", script)
         _check_module_location(page, course)
+        if sample_menu and observe_menu is not None:
+            observe_menu()
         entries = [row for view in views for row in view["entries"]]
-        if len(entries) >= len(preview):
-            preview = entries
-        if not tracker.covers(_due_keys(views)):
+        if entries != previous:
+            previous = entries
+            parsed = parse_due_entries(entries, course)
+        lost = tracker.missing_todos(parsed)
+        if not preview or (not lost and len(parsed) >= len(preview)):
+            preview = parsed
+        missing_groups = _missing_groups(views, tracker.pending_groups)
+        if not tracker.covers(_due_keys(views)) or missing_groups:
             problem = "刷新时部分待办行、日期或分组消失"
+            return None
+        if lost:
+            problem = f"刷新时部分 To Do 任务或截止时刻缺失（{'、'.join(lost)}）"
             return None
         if len(views) != 2 or {v["id"] for v in views} != {"pastDueView", "dueView"}:
             problem = "未读全 To Do 的逾期和待办两个分区"
@@ -492,20 +777,29 @@ def scrape_due_items(page: Page, course: Course, console: Console) -> list[DueIt
         for view in views:
             if reason := _due_view_problem(view):
                 problem = reason
+                if view.get("collapsed") and not view["busy"]:
+                    _expand_due_group(page, course, view["id"], tracker.attempted_expansions)
                 return None
         problem = ""
         return views
 
-    # 保留原有约四秒的慢加载余量。只比较同一次取样的完整分区，不跨帧拼接。
+    # 共用主页时原先等选择器的 1.2 秒也用于取样，另留一帧核对非空闲网络。
     try:
-        views = stable_view(page, read, settled, attempts=16)
+        # 等待课程菜单时沿用已稳定的快照。变化首帧也必须进入覆盖检查，避免
+        # 新增项在下一帧消失后仍把旧列表当成完整结果。
+        if (
+            observe_menu is not None
+            and tracker.todo_snapshot is not None
+            and read(sample_menu=False) == tracker.todo_snapshot
+        ):
+            return parsed
+        tracker.todo_snapshot = stable_view(
+            page, read, settled, attempts=21 if observe_menu else 16
+        )
     except TransientReadError as exc:
-        raise IncompleteDueError(
-            problem or exc.message, parse_due_entries(preview, course)
-        ) from exc
-    items = parse_due_entries([row for view in views for row in view["entries"]], course)
-    console.debug(f"[due] {course.code or course.title}: {len(items)} 项")
-    return items
+        raise IncompleteDueError(problem or exc.message, preview) from exc
+    console.debug(f"[due] {course.code or course.title}: {len(parsed)} 项")
+    return parsed
 
 
 # ---------------------------------------------------------------- 公告待办解析
@@ -642,6 +936,26 @@ _TEACHER_UPLOAD = re.compile(
     r"|(?:上传|提交)(?:链接|入口).{0,18}(?:发布|提供|发送)",
     re.I,
 )
+# 拒绝或尚在考虑中的改期不能覆盖原期限，也不能单凭 deadline 另生成一项。
+_CHANGE_VERB = r"(?:extended|postponed|moved|changed|revised)"
+_CHANGE_CN = r"(?:延期|延长|推迟|更改|调整|改)[至为到]"
+_OTHER_TIMING = re.compile(
+    # “will not be extended” 与 “will not extend the deadline”。
+    rf"(?:\b(?:not|never|may|might|could)|n['’]t)\s+(?:(?:be|been|further)\s+){{0,2}}"
+    rf"(?:{_CHANGE_VERB}|extend|postpone|move|change|revise)\b"
+    rf"|(?:不|未|没有|可能)(?:会|再|予|被|将|进一步){{0,2}}(?:作业截止(?:时间|日期)?)?{_CHANGE_CN}"
+    # 同句中改期的是教学活动，和作业无关。
+    r"|\b(?:lecture|class|tutorial|session|office hours)\s+"
+    rf"(?:(?:is|was|being|has|have|been|now|will|be)\s+){{0,4}}{_CHANGE_VERB}\b"
+    rf"|(?:讲座|课堂|上课|答疑)(?:时间)?(?:现已|已|将)?{_CHANGE_CN}"
+    # “Feedback on your submission” 的主语是反馈。要求学生提交互评仍是交付动作。
+    r"|\b(?:feedback|grades?|scores?|marks?|results?)\s+(?:on|for|of)\s+"
+    r"(?:(?:your|the|this)\s+)?submissions?\s+(?:will be|are|is|was|were|have been|has been)\s+"
+    r"(?:available|published|posted|released|given|returned)\b"
+    r"|\b(?:release|publish|post|return)\s+(?:the )?feedback (?:on|for) (?:your |the )?submission\b"
+    r"|提交(?:的)?(?:反馈|成绩|评分结果)(?:将|已|于|会)",
+    re.I,
+)
 # 申请延期的期限不代表教师已给出新的交付日期。
 _NON_DELIVERY = re.compile(
     _TEACHER_UPLOAD.pattern
@@ -659,8 +973,9 @@ _OWN_SOLUTION = re.compile(
 _DATE_CHANGE_RE = re.compile(
     EXTENSION
     + "|"
-    + r"\b(?:extended|postponed|moved|changed|revised)\b[^;；。\n]{0,80}?\b(?:to|until)\b"
-    r"|\bnow\s+due\b|(?:延期|延长|推迟|更改|调整|改)[至为到]",
+    + rf"\b{_CHANGE_VERB}\b[^;；。\n]{{0,80}}?\b(?:to|until)\b"
+    + r"|\bnow\s+due\b|"
+    + _CHANGE_CN,
     re.I,
 )
 _CLOSING_RE = re.compile(
@@ -673,7 +988,7 @@ _OPENING_RE = re.compile(r"\b(?:opens?|opening|starts?|begins?)\b|开放|开始"
 # 只有省略主语、指回前句或明确指截止日期时，后句才能改写前一句的日期。
 _CHANGE_PREFIX_RE = re.compile(
     r"(?:(?:the\s+)?(?:due date|(?:submission )?deadline)|it|this)?\s*"
-    r"(?:(?:is|was|has been|will be)\s*)?(?:now\s*)?"
+    r"(?:(?:is|was|has (?:now )?been|will be)\s*)?(?:now\s*)?"
     r"|(?:作业)?(?:提交)?(?:截止(?:时间|日期)?)?(?:现已|现|已|将)?",
     re.I,
 )
@@ -701,7 +1016,7 @@ _DEADLINE_HEADING_RE = re.compile(
 )
 _CLAUSE_BOUNDARY_RE = re.compile(
     r"(?:[;；。]|(?<=\.)\s+(?!\d)|[,，](?!\s*\d{4}\b))\s*(?:(?:and|but|while)\s+)?"
-    r"|\s+(?:and|but|while)\s+|$",
+    r"|\s+(?:and|but|while|even though|although|because)\s+|$",
     re.I,
 )
 _TIME_BOUNDARY_RE = re.compile(
@@ -1176,7 +1491,27 @@ def _excluded_notice(text: str) -> bool:
     return not (own and own.start() < reference.start() < own.end())
 
 
-def _deadline_clauses(line: str) -> Iterator[str]:
+def _deadline_clauses(line: str, reference: date) -> Iterator[str]:
+    """先隔离无关日期，避免它们承接前句的交付对象或单独生成截止日。"""
+    if not _OTHER_TIMING.search(line):
+        yield from _delivery_clauses(line)
+        return
+    # 逗号后另起一个完整日期时，后半句可能是独立交付。英文日期中的年份和时刻仍留在原句。
+    boundary = (
+        r"[;；。]|(?<=\.)\s+(?!\d)|[,，](?!\s*(?:\d|at\b|on\b))"
+        rf"|[,，](?=\s*(?:{_CN_DATE_RE.pattern}|{_ISO_DATE_RE.pattern}|{_DUE_DATE_RE.pattern}))"
+        r"|\s+(?:and|but|while|even though|although|because|despite|since)\s+"
+    )
+    for part in _isolate_clauses(line, _OTHER_TIMING, boundary):
+        if other := _OTHER_TIMING.search(part):
+            # 原日期有时和拒绝延期或讲座改期的说明连写，不能一起丢掉。
+            part = part[: other.start()].strip()
+            if not is_student_request(part) and not _find_dated_parts(part, reference):
+                continue
+        yield from _delivery_clauses(part)
+
+
+def _delivery_clauses(line: str) -> Iterator[str]:
     """有多种要求时隔离各自的日期。其余通知保留原文，包括截止时间后的扣分说明。"""
     if not (
         _ADMIN_DEADLINE_RE.search(line) or _REFERENCE_NOTICE.search(line) or _excluded_notice(line)
@@ -1435,7 +1770,9 @@ def _notice_clauses(title: str, lines: list[str], reference: date) -> list[str]:
             if _ASSIGNMENT_LINK.search(line)
             else [line]
         )
-        for part in (part for sentence in sentences for part in _deadline_clauses(sentence)):
+        for part in (
+            part for sentence in sentences for part in _deadline_clauses(sentence, reference)
+        ):
             if not _excluded_notice(part):
                 if waiver and independent_requirement(part, waiver):
                     # 允许“免交纸质版。PDF due ...”，不允许将同一份免交件重新激活。
@@ -1493,7 +1830,7 @@ def _extract_assignment_deadlines(
             if not _LIST_ITEM.match(line):
                 continue
             # 无日期的后续入口说明仍留在原文中，但不得参与时间解析。
-            parts = list(_deadline_clauses(line))
+            parts = list(_deadline_clauses(line, reference))
             if (
                 len(parts) == 2
                 and _TEACHER_UPLOAD.search(parts[1])
@@ -1646,11 +1983,13 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
     settled = _wait_for_content(page, "#announcementList > li", 1000, settle_ms=0)
     # 经典版公告页的 li 本身没有 announcement class；唯一可靠的容器是列表本身。
     script = """els => {
-                const root = document.querySelector('#announcementList, #announcementForm');
+                const root = document.querySelector('#announcementList') ||
+                    document.querySelector('#announcementForm');
                 if (!root) return null;
                 const rows = els.filter(li => !li.matches('.noItems'));
-                const pending = root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]') ||
-                    !!rows.length === !!root.querySelector('.noItems') ||
+                const empty = [...root.querySelectorAll(':scope > .noItems')].some(visibleHint);
+                const pending = initial || root.closest('[aria-busy=true]') || root.querySelector('[aria-busy=true]') ||
+                    !!rows.length === empty ||
                     rows.some((li, i) =>
                         !li.querySelector('h3') || !li.querySelector('.details .vtbegenerated') ||
                         (li.hasAttribute('aria-setsize') && Number(li.getAttribute('aria-setsize')) !== rows.length) ||
@@ -1732,12 +2071,32 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
                 });
                 return {entries: known, expected};
             }"""
+    script = list_snapshot(script)
     tracker = read_coverage()
     problem = ""
 
     @lru_cache(maxsize=256)
     def evidence_for(body: str) -> tuple[str, ...]:
-        return body_evidence(_announcement_text(body))
+        text = _announcement_text(body)
+        signals = body_evidence(text)
+        if "date" not in signals:
+            return signals
+
+        # 同日的课程和测验、并列作业都可能共用一个日期。按正文实际安排分类型计数，
+        # 同一任务的重复提醒只算一次，跨帧不固定名称或日期，允许改写和改期。
+        reference = date.today()
+        schedule = events.Schedule()
+        # 固定中性标题，避免同日无编号场次因提醒措辞不同而重复计数。
+        schedule.read("公告", text, None, lambda part: _event_dates(part, reference), 0)
+        kinds = [event.kind for _, event in schedule.resolve(date.min, None)]
+        if "action" in signals:
+            labels = {
+                re.sub(r"[\s#]+", "", label.casefold())
+                for label, _ in _extract_assignment_deadlines("", text, reference)
+                if label
+            }
+            kinds.extend("assignment" for _ in labels)
+        return (*signals, *kinds)
 
     def read() -> list[dict[str, str]] | None:
         nonlocal problem
@@ -1766,7 +2125,7 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
         return entries
 
     try:
-        return stable_view(page, read, settled)
+        return stable_view(page, read, settled, attempts=12)
     except TransientReadError as exc:
         raise TransientReadError(problem or "公告内容持续变化，无法确认读取完整") from exc
 

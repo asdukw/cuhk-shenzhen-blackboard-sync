@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
+from functools import partial
 from unittest.mock import Mock
 
 import pytest
@@ -192,6 +193,107 @@ def test_title_with_two_dates():
 )
 def test_review_or_missing_date_cannot_become_a_future_quiz(body):
     assert _events("Quiz", body) == [("quiz", "Quiz 2", "2026-12-28")]
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        ("期末考试", "期末考试将于2030年4月15日举行，请提前复习。"),
+        ("期末考试", "期末考试将于2030年4月15日举行。请提前复习。"),
+        ("期末考试", "期末考试将于4月15日举行，请在4月12日前复习完毕。"),
+        ("期末考试", "期末考试将于4月15日举行，占总成绩的40%。"),
+        ("期末考试", "期末考试将于2030年4月15日下午2点举行，请提前复习。"),
+        ("期末考试", "期末考试将于4月15日（周一）14:00在教学楼B201举行，占总成绩40%。"),
+        ("期末考试", "期末考试定于4月15日上午9点30分在考场A101进行，请在4月12日前复习。"),
+        (
+            "Final Exam",
+            "Our final exam will take place on April 15, 2030 and will count for 40% of your final grade.",
+        ),
+        ("Final Exam", "The exam will be held on April 15 and accounts for 40% of your grade."),
+        (
+            "Final Exam",
+            "The exam will be held on April 15 at 14:00 and accounts for 40% of your grade.",
+        ),
+        (
+            "Final Exam",
+            "The exam is scheduled for Monday, April 15, 2030 at 2 PM in Room B205 and counts for 40% of your grade.",
+        ),
+        (
+            "Final Exam",
+            "The exam will take place on April 15 (Monday) in LT-2 at 2:30 pm, accounting for 40% of your grade.",
+        ),
+    ],
+)
+def test_exam_schedule_survives_review_and_grade_notes(title, body):
+    assert _events(title, body, "April 1, 2030") == [("exam", title, "2030-04-15")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Please disregard the previous announcement that the exam will be held on "
+        "December 27, 2026 and accounts for 40% of your grade. The exam will be held on December 28.",
+        "Ignore the earlier notice saying the exam will be held on December 27. "
+        "The exam will be held on December 28.",
+        "Please disregard the previous notice, which said the exam will be held on December 27. "
+        "The exam will be held on December 28.",
+        "请忽略上次通知中的“期末考试将于12月27日下午2点举行”。期末考试将于12月28日举行。",
+        "请忽略之前的考试安排，期末考试将于12月28日举行。",
+        "Please disregard the previous announcement. The exam will be held on December 28.",
+        "Please do not disregard the announcement that the exam will be held on December 28.",
+    ],
+)
+def test_discard_only_the_withdrawn_exam_date(body):
+    assert _events("Exam", body) == [("exam", "Exam", "2026-12-28")]
+
+
+def test_two_confirmed_exam_dates_with_grade_notes():
+    body = (
+        "The exam will be held on December 27 at 14:00 and accounts for 40% of your grade. "
+        "The exam will be held on December 28 in Room 301 and counts for 60% of your grade."
+    )
+    assert _events("Exam", body) == [("exam", "Exam", "2026-12-27"), ("exam", "Exam", "2026-12-28")]
+
+
+def test_grade_note_keeps_the_numbered_quiz_on_its_own_day():
+    body = "Quiz 1 is scheduled for April 15 and counts for 10% of the grade. Quiz 2 on April 16."
+    assert _events("Quiz", body, "April 1, 2030") == [
+        ("quiz", "Quiz 1", "2030-04-15"),
+        ("quiz", "Quiz 2", "2030-04-16"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        ("期末考试", "期末考试复习课将于4月15日举行，请提前复习。"),
+        ("期末考试", "期末考试成绩将于4月15日公布，占总成绩的40%。"),
+        ("期末考试", "期末考试资料将于4月15日开放，请提前复习。"),
+        ("期末考试", "期末考试说明会将于4月15日举行，请提前复习。"),
+        ("期末考试", "若期末考试将于4月15日举行，请提前复习。"),
+        ("期末考试", "若期末考试将于4月15日下午2点举行，请提前复习。"),
+        ("期末考试", "期末考试说明会将于4月15日（周一）下午2点在A201举行，请提前复习。"),
+        (
+            "Final Exam",
+            "The exam review will be held on April 15 at 14:00 and counts for 10% of the grade.",
+        ),
+        (
+            "Final Exam",
+            "The exam will be held on April 15 for practice and counts for 0% of the grade.",
+        ),
+        (
+            "Final Exam",
+            "Final exam grades will be released on April 15 and count for 40% of your grade.",
+        ),
+        ("Final Exam", "Exam review will take place on April 15 and count for 5% of your grade."),
+        (
+            "Final Exam",
+            "If the exam takes place on April 15 and counts for 40% of our grade, will we have a break?",
+        ),
+    ],
+)
+def test_review_and_grade_notes_cannot_turn_other_dates_into_exams(title, body):
+    assert not _events(title, body, "April 1, 2030")
 
 
 def test_exam_covering_quiz_and_separately_scheduled_quiz():
@@ -575,7 +677,7 @@ def test_scheduled_makeup_exam_remains_a_separate_event():
 # 跨公告变更与场次选择
 
 
-def _entries(*rows):
+def _entries(*rows, kind="quiz"):
     changes = []
     items = parse_announcement_due_items(
         [{"title": t, "body": b, "posted_on": f"December {d}, 2026"} for t, b, d in rows],
@@ -583,7 +685,7 @@ def _entries(*rows):
         today=date(2026, 12, 25),
         changes=changes,
     )
-    return [(t.title, t.due_date.day) for t in items if t.kind == "quiz" and t.due_date], changes
+    return [(t.title, t.due_date.day) for t in items if t.kind == kind and t.due_date], changes
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -943,6 +1045,17 @@ def _parse_change(body, title="期末考试"):
         "4月27日的期末考试不会被取消。",
         "期末考试定于4月27日举行，并非取消。",
         "期末考试将于4月27日照常举行，讲座取消。",
+        "期末考试将于4月27日举行，取消当天的讲座。",
+        "期末考试将于4月27日举行，取消了当天下午的答疑。",
+        "期末考试将于4月27日举行，取消原定于4月28日举行的讲座。",
+        "期末考试将于4月27日举行，取消期末考试后的讲座。",
+        "期末考试将于4月27日举行，取消当天的复习讲座。",
+        "取消原定于4月28日的讲座，期末考试4月27日照常。",
+        "取消当天的讲座，考试4月27日照常。",
+        "取消当天的讲座，原定于4月27日的期末考试照常举行。",
+        "期末考试将于4月27日举行，取消当天的期末考试复习课。",
+        "期末考试将于4月27日举行，取消当天的考试报名。",
+        "期末考试将于4月27日举行，取消校车服务。",
         "期末考试按原定计划于4月27日举行。",
         "期末考试定于4月27日，如遇暴雨可能取消。",
         "期末考试于4月27日举行，考场改为B201。",
@@ -957,6 +1070,10 @@ def test_keep_exam_day(body):
     assert _parse_change(body) == ([_DAY], [])
 
 
+def test_unrelated_lecture_date_is_not_an_exam_cancellation():
+    assert _parse_change("期末考试安排，取消原定于4月27日举行的讲座。") == ([], [])
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -968,6 +1085,10 @@ def test_keep_exam_day(body):
         "Cancellation of the final exam on April 27, 2098.",
         "We have cancelled the final exam on April 27, 2098.",
         "现已取消原定于4月27日举行的期末考试。",
+        "现已取消原定于4月27日下午2点举行的期末考试。",
+        "取消原定于4月27日14:00的期末考试。",
+        "原定于4月27日举行的期末考试取消，讲座照常举行。",
+        "期末考试原定于4月27日下午2点举行，现已取消。",
     ],
 )
 def test_definite_cancellation_is_still_reported(body):
@@ -983,6 +1104,7 @@ def test_definite_cancellation_is_still_reported(body):
         "The final exam originally scheduled for April 27, 2098 will now take place on April 28, 2098.",
         "The final exam on April 27, 2098 has been moved to April 28, 2098 in Room 201.",
         "期末考试原定于4月27日，现改至4月28日。",
+        "请忽略之前的通知，原定于4月27日的期末考试改至4月28日。",
     ],
 )
 def test_definite_reschedule_is_still_reported(body):
@@ -1274,6 +1396,82 @@ def _first_scan(cli, command, tmp_path, monkeypatch, entry):
     return data, item, text, result.stderr
 
 
+@pytest.fixture
+def generated_on_lecture_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    """故意让文件更新时间与应从待办中排除的讲座日期相同。"""
+    update = partial(due.update_due_markdown, generated_at=datetime(2026, 12, 30, 17, 0))
+    monkeypatch.setattr(due, "update_due_markdown", update)
+
+
+def _due_body(text: str) -> str:
+    """只去掉更新时间，保留任务及其下方的全部来源证据。"""
+    return "\n".join(line for line in text.splitlines() if not line.startswith("> 更新时间："))
+
+
+@pytest.mark.usefixtures("generated_on_lecture_day")
+@pytest.mark.parametrize(
+    "start",
+    [
+        "，12月27日",
+        ", 2026年12月27日",
+        "， 2026-12-27 ",
+        ", 12/27/2026 ",
+        "，请于12月27日",
+    ],
+)
+def test_numeric_deadline_after_unrelated_change(announcement_scan, start):
+    invoke, path = announcement_scan
+    [item], _ = invoke("通知", f"讲座延期至12月30日{start}17:00前请提交作业1。")
+    assert item["title"] == "作业1"
+    assert (item["due_date"], item["due_time"]) == ("2026-12-27", "17:00")
+    [stamp] = item["deadline_evidence"]
+    assert "17:00" in stamp["text"] and "讲座" not in stamp["text"]
+    text = _due_body(path.read_text(encoding="utf-8"))
+    assert "2026-12-27" in text and "2026-12-30" not in text
+
+
+@pytest.mark.parametrize("clock", ["at 17:00", "5:00 PM"])
+def test_unrelated_change_after_english_date_keeps_year_and_clock(announcement_scan, clock):
+    invoke, _ = announcement_scan
+    original = f"Please submit Assignment 1 by Dec. 27, 2027, {clock}"
+    [item], _ = invoke("Reminder", f"{original}, the lecture has been moved to Dec. 30, 2027.")
+    assert (item["due_date"], item["due_time"]) == ("2027-12-27", "17:00")
+    [stamp] = item["deadline_evidence"]
+    assert original in stamp["text"] and "lecture" not in stamp["text"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "讲座延期至12月30日，12月27日17:00的场次取消。",
+        "讲座延期至12月30日，12月27日17:00前无需提交作业1。",
+        "The lecture has been moved to Dec. 30, 2026, 5:00 PM.",
+    ],
+)
+def test_unrelated_change_without_delivery_stays_empty(announcement_scan, body):
+    invoke, _ = announcement_scan
+    items, _ = invoke("作业1", body)
+    assert not items
+
+
+@pytest.mark.usefixtures("generated_on_lecture_day")
+@pytest.mark.parametrize("command", ["due", "run"])
+def test_lecture_change_before_two_content_deadlines(
+    cli, command, tmp_path, monkeypatch, courses, fixed_scan_day
+):
+    body = "讲座延期至12月30日，12月27日17:00前请上传电子版，12月28日18:00前提交纸质版。"
+    entry = ContentEntry(courses[1].bb_id, "_20_1", "期末论文", body, "")
+    _, item, text, _ = _first_scan(cli, command, tmp_path, monkeypatch, entry)
+    assert item["sources"] == ["content"]
+    first, second = item["deadline_evidence"]
+    assert (first["date"], first["time"]) == ("2026-12-27", "17:00")
+    assert (second["date"], second["time"]) == ("2026-12-28", "18:00")
+    assert "电子版" in first["text"] and "纸质版" in second["text"]
+    assert "讲座" not in first["text"] + second["text"]
+    text = _due_body(text)
+    assert "17:00" in text and "18:00" in text and "2026-12-30" not in text
+
+
 @pytest.mark.parametrize("command", ["due", "run"])
 def test_numbered_submission_section_after_references(cli, command, tmp_path, monkeypatch, courses):
     step = "请于2026年12月27日前提交电子版"
@@ -1440,3 +1638,202 @@ def test_cancelled_quiz_is_not_an_upcoming_event_on_first_scan(announcement_scan
         [item] = items
         assert item["kind"] == "quiz" and "Quiz 2" in item["title"]
         assert item["due_date"] == "2026-12-28" and "Quiz 2" in rows[0]
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        ("期末考试", "原定4月27日的期末考试取消，改为4月28日举行。"),
+        ("通知", "原定4月27日举行的期末考试已取消，现改至4月28日。"),
+        ("通知", "取消原定于4月27日举行的期末考试，改为4月28日举行。"),
+        ("通知", "取消原定4月27日的期末考试。现改为4月28日举行。"),
+        ("通知", "现已取消原定于4月27日举行的期末考试，改为4月28日举行。"),
+        ("期末考试", "期末考试原定于4月27日，现已取消，改为4月28日下午2点举行。"),
+        (
+            "Final Exam",
+            "The final exam scheduled for April 27 has been cancelled and will now take place on April 28.",
+        ),
+        (
+            "Exam notice",
+            "The final exam on April 27 was canceled and will now be held on April 28 in Room 201.",
+        ),
+        ("Quiz 1", "Quiz 1 on April 27 was cancelled and rescheduled for April 28, 2098."),
+        (
+            "Quiz 1",
+            "Quiz 1 on April 27 has been called off, but will now take place on April 28 at 2 pm.",
+        ),
+    ],
+)
+def test_event_withdraws_only_original_date(title, body):
+    """撤回旧安排后省略主语，确认的是同一场次的一次改期。"""
+    days, changes = _parse_change(body, title)
+    assert days == [_DAY.replace(day=28)]
+    [change] = changes
+    assert change.title == title
+    assert change.kind == ("quiz" if title == "Quiz 1" else "exam")
+    assert not change.cancelled and (change.old_date, change.new_date) == (_DAY, days[0])
+    assert change.text.rstrip("。.") == body.rstrip("。.")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "原定4月27日的期末考试取消，讲座改为4月28日举行。",
+        "原定于4月27日的期末考试取消，改为4月28日举行讲座。",
+        "原定于4月27日的期末考试取消，改为线上答疑，4月28日开始。",
+        "原定于4月27日的期末考试取消，不会改为4月28日举行。",
+        "The final exam on April 27 is cancelled and will not be moved to April 28.",
+        "The final exam on April 27 is cancelled and the lecture will now take place on April 28.",
+        "The final exam on April 27 was cancelled and moved online on April 28.",
+    ],
+)
+def test_cancelled_exam_does_not_borrow_later_date(body):
+    days, changes = _parse_change(body)
+    assert not days
+    [change] = changes
+    assert change.cancelled and change.old_date == _DAY and not change.new_date
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("原定4月27日的讲座取消，改为4月28日举行。", []),
+        ("取消原定于4月27日举行的讲座，改为4月28日举行。", []),
+        ("The lecture on April 27 was cancelled and moved to April 28.", []),
+        ("期末考试报名取消，改为4月28日进行。", []),
+        ("期末考试将于4月27日举行，若下雨可能取消并改为4月28日。", [_DAY]),
+        ("The final exam on April 27 may be cancelled and moved to April 28.", [_DAY]),
+        ("The final exam on April 27 has not been cancelled or moved to April 28.", [_DAY]),
+    ],
+)
+def test_shared_predicate_requires_a_definite_event_change(body, expected):
+    assert _parse_change(body) == (expected, [])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cancel_then_reschedule_preserves_sibling_quiz(reverse):
+    rows = [
+        ("Quiz 1", "Quiz 1 on December 27.", 10),
+        ("Quiz 2", "Quiz 2 on December 27.", 10),
+        ("Quiz 1 Update", "Quiz 1 on December 27 was cancelled and moved to December 28.", 11),
+    ]
+    items, changes = _entries(*(reversed(rows) if reverse else rows))
+    assert sorted(items) == [("Quiz 1", 28), ("Quiz 2", 27)]
+    [change] = changes
+    assert change.title == "Quiz 1" and not change.cancelled
+    assert change.old_date == date(2026, 12, 27) and change.new_date == date(2026, 12, 28)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "原定4月27日的期末考试取消。现改为4月28日举行。",
+        "原定4月27日的期末考试取消，改为4月28日（周一）上午 9:00 举行。",
+        "期末考试原定于4月27日，已取消，改至4月28日9:00-11:00举行，地点为教学楼A201。",
+        "期末考试原定于4月27日，已取消，改为4月28日举行，请大家复习。",
+        "The final exam on April 27 was cancelled. It will now take place on April 28.",
+        "The final exam on April 27 was cancelled and rescheduled for April 28 from 2 PM to 4 PM in Room 201.",
+    ],
+)
+def test_replacement_keeps_schedule_details(body):
+    days, changes = _parse_change(body)
+    assert days == [_DAY.replace(day=28)]
+    [change] = changes
+    assert change.old_date == _DAY and change.new_date == days[0] and not change.cancelled
+    assert "27" in change.text and "28" in change.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "原定4月27日的期末考试取消。讲座改为4月28日举行。",
+        "The final exam on April 27 was cancelled. The lecture will now take place on April 28.",
+        "The final exam on April 27 was cancelled and will now take place on April 28 if possible.",
+        "原定4月27日的期末考试取消，改为4月28日或4月29日举行。",
+    ],
+)
+def test_no_confirmed_replacement_from_another_activity_or_options(body):
+    days, changes = _parse_change(body)
+    assert _DAY.replace(day=28) not in days and _DAY.replace(day=29) not in days
+    assert all(not change.new_date for change in changes)
+
+
+@pytest.mark.parametrize(
+    ("withdrawn", "replacement", "removed"),
+    [
+        ("第二次测验", "第三次测验", "通知 · 第二次测验"),
+        ("第二次测验", "参加期末考试", "通知 · 第二次测验"),
+        ("期末考试", "12月28日补考", "通知"),
+    ],
+)
+def test_replacement_name_cannot_become_the_cancellation_target(withdrawn, replacement, removed):
+    """同日另有待办。后半句提到的测验、考试或补考不属于取消对象。"""
+    first = "第二次测验将于12月27日举行。第三次测验将于12月27日举行。期末考试将于12月27日举行。期末考试补考将于12月27日举行。"
+    update = f"原定12月27日的{withdrawn}取消，改为{replacement}。"
+    changes = []
+    items = parse_announcement_due_items(
+        [
+            {"title": "通知", "body": first, "posted_on": "December 10, 2026"},
+            {"title": "通知", "body": update, "posted_on": "December 11, 2026"},
+        ],
+        Course("_11_1", "TST1001"),
+        today=date(2026, 12, 25),
+        changes=changes,
+    )
+    [change] = changes
+    assert change.cancelled and change.title == removed and change.old_date == date(2026, 12, 27)
+    expected = {"通知 · 第二次测验", "通知 · 第三次测验", "通知", "通知 · 补考"} - {removed}
+    assert {i.title for i in items} == expected
+    assert all(i.due_date == date(2026, 12, 27) for i in items)
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        ("期末考试", "原定12月27日的期末考试取消，改为12月28日举行。期中考试改到12月29日举行。"),
+        ("通知", "期中考试改到12月29日举行。原定12月27日的期末考试取消，改为12月28日举行。"),
+        (
+            "Exam update",
+            "The final exam on December 27 was cancelled and moved to December 28. The midterm exam is moved to December 29.",
+        ),
+    ],
+)
+def test_two_distinct_exam_changes_in_one_notice(title, body):
+    items, changes = _entries((title, body, 11), kind="exam")
+    assert sorted(day for _, day in items) == [28, 29]
+    assert len({name for name, _ in items}) == 2
+    assert len(changes) == 2
+    by_new = {c.new_date: c.old_date for c in changes}
+    assert by_new == {date(2026, 12, 28): date(2026, 12, 27), date(2026, 12, 29): None}
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        "Quiz 1 was cancelled and students will take Quiz 2 on December 28.",
+        "Quiz 1 was cancelled and students will attend a lecture on December 28.",
+    ],
+)
+def test_cancellation_does_not_borrow_the_other_sessions_date(update):
+    items, changes = _entries(
+        ("通知", "Quiz 1 on December 27. Quiz 1 on December 28.", 10),
+        ("通知", update, 11),
+    )
+    [change] = changes
+    assert change.title == "通知 · Quiz 1" and change.cancelled and not change.old_date
+    assert sorted(items) == [("通知 · Quiz 1", 27), ("通知 · Quiz 1", 28)]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["on December 28 (make-up).", "for the make-up session on December 28."],
+)
+def test_cancellation_retains_makeup_qualifier_after_verb(suffix):
+    items, changes = _entries(
+        ("通知", "Quiz 1 on December 28. Make-up Quiz 1 on December 28.", 10),
+        ("通知", "Quiz 1 was cancelled " + suffix, 11),
+    )
+    [change] = changes
+    assert change.cancelled and change.old_date == date(2026, 12, 28)
+    assert change.title == "通知 · Quiz 1 · 补考"
+    assert items == [("通知 · Quiz 1", 28)]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, Route
@@ -13,6 +14,7 @@ from bb_sync.blackboard import scraper, status, submitter
 from bb_sync.blackboard.models import BASE, Course, DeadlineEvidence
 from bb_sync.blackboard.retry import http_error, read_coverage, stable_view
 from bb_sync.core.deadline_time import extract_time, extract_times
+from bb_sync.core.due import grade_title_keys
 from bb_sync.core.errors import AuthError, NetworkError, UsageError
 
 # 按行限制在作业名称这一格。相邻的最后活动时间和成绩都不是截止时间。
@@ -128,7 +130,7 @@ def read_grade_deadlines(page: Page, course: Course) -> list[tuple[str, Deadline
     settled = _visit(page, url, ".sortable_item_row .cell.gradable, #contentPanel .noItems")
     coverage = read_coverage()
 
-    def read() -> list[list[str]] | None:
+    def read() -> list[tuple[str, str, bool]] | None:
         rows = page.evaluate(_GRADES)
         _check_location(page, url)
         if rows is None:
@@ -136,23 +138,33 @@ def read_grade_deadlines(page: Page, course: Course) -> list[tuple[str, Deadline
         ready = not isinstance(rows, dict)
         if not ready:
             rows = rows["partial"]
-        counts = Counter(title for title, _ in rows)
+        # 未设 Due 的同名行也会影响归属。刷新时新行不能顶替消失的同名候选。
+        names = [grade_title_keys(course, title) for title, _ in rows]
+        counts = Counter(name for aliases in names for name in aliases)
         keys = [("", "row")] * len(rows) if ready else []
-        for title, text in rows:
+        snapshot = []
+        for (title, text), aliases in zip(rows, names, strict=True):
+            duplicates = [name for name in aliases if counts[name] > 1]
+            duplicate = bool(duplicates)
+            snapshot.append((title, text, duplicate))
+            keys.extend((name, "duplicate") for name in duplicates)
             label = _DUE.match(text)
             if not title or (label and not text[label.end() :]):
                 ready = False
             elif label:
-                keys.extend(_deadline_keys(text[label.end() :], title, duplicate=counts[title] > 1))
+                keys.extend(_deadline_keys(text[label.end() :], title, duplicate=duplicate))
         # 不完整帧中其他行已经显示的期限也须保留到重试结束。
-        return rows if coverage.covers(keys) and ready else None
+        return snapshot if coverage.covers(keys) and ready else None
 
     results = []
-    for title, text in stable_view(page, read, settled, attempts=10):
+    for title, text, duplicate in stable_view(page, read, settled, attempts=10):
         label = _DUE.match(text)
         if not label or _NO_DATE.fullmatch(text[label.end() :]):
             continue
-        results.append((title, _evidence("grades", text, url)))
+        record = _evidence("grades", text, url)
+        if duplicate:
+            record = replace(record, grade_title_ambiguous=True)
+        results.append((title, record))
     return results
 
 

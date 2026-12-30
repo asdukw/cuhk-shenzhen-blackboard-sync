@@ -96,7 +96,14 @@ def _coordinated_labels(text: str, kind: str) -> list[str]:
     return [match[0] for match in matches[first:]]
 
 
-def _event_labels(title: str, subject: str, kind: str) -> list[str]:
+_EXAM_NAME = re.compile(
+    r"(?P<final>\bfinal\s+(?:exam(?:ination)?|test)\b|期末考试?)|"
+    r"(?P<midterm>\bmid[ -]?term\s+(?:exam(?:ination)?|test)\b|期中考试?)",
+    re.I,
+)
+
+
+def _event_labels(title: str, subject: str, kind: str, mixed_exams: bool) -> list[str]:
     """有多个编号时分开命名。单项仍采用原公告标题以便识别、去重和保留勾选。"""
     heading = _NUMBERED_EVENT[kind].findall(title)
     labels = _coordinated_labels(subject, kind)
@@ -118,11 +125,18 @@ def _event_labels(title: str, subject: str, kind: str) -> list[str]:
     if other.search(title) and not own.search(title):
         if labels:
             return labels
-        if event := re.search(
-            r"(?:final|mid[ -]?term)\s+(?:exam(?:ination)?|test)\b|期[中末]考试", subject, re.I
-        ):
+        if event := _EXAM_NAME.search(subject):
             return [event[0]]
         return ["考试" if kind == "exam" else "测验"]
+    # 同一公告里的期中和期末可能分别改期。仅有一个场次时仍沿用公告标题。
+    if (
+        kind == "exam"
+        and mixed_exams
+        and not labels
+        and (event := _EXAM_NAME.search(subject))
+        and {m.lastgroup for m in _EXAM_NAME.finditer(title)} != {event.lastgroup}
+    ):
+        return [f"{title} · {event[0]}" if title else event[0]]
     return [
         label
         if not title or (title.casefold() == kind and label.casefold().startswith(kind))
@@ -133,18 +147,40 @@ def _event_labels(title: str, subject: str, kind: str) -> list[str]:
 
 # 只在解析期间遮住完整日期，避免月份缩写、年份前的逗号和日号被当成断句或场次编号。
 _DATE = "\ufffc"
-_WEEKDAY = re.compile(
+_WEEKDAY_NAME = (
     r"(?:\b(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|"
     r"fri(?:day)?|sat(?:urday)?|sun(?:day)?)\.?|(?:星期|周|礼拜)[一二三四五六日天])"
-    r"[ \t]*[,，]?[ \t]*$",
-    re.I,
 )
+_WEEKDAY = re.compile(_WEEKDAY_NAME + r"[ \t]*[,，]?[ \t]*$", re.I)
 _DateReader = Callable[[str], Iterator[tuple[int, int, date]]]
 _SPLIT = re.compile(
     r"[。；;\n!?！？]+|(?<!\bNo)\.\s+|"
-    r"[,，]\s*(?=(?:and\s+)?(?:the date is|quiz|exam|registration|scores?|marks?|assignment|please|"
-    r"报名|第.{1,3}次|成绩|请假|作业))|"
-    r"\s+(?:and|but|while)\s+(?=(?:the\s+)?(?:first|second|quiz|exam|assignment|scores?|registration|please|submit|upload))",
+    r"[,，]\s*(?=(?:and\s+)?(?:the date is|(?:the )?(?:quiz|exam|final exam)|registration|scores?|marks?|assignment|please|"
+    rf"报名|第.{{1,3}}次|成绩|请假|作业|(?:原定于?{_DATE}(?:举行)?的?)?(?:期[中末]考|考试|测验)))|"
+    r"\s+(?:and|but|while)\s+(?=(?:the\s+)?(?:first|second|quiz|exam|assignment|scores?|registration|please|submit|upload))|"
+    r"(?P<note>(?:[,，]\s*(?:and\s+)?|\s+and\s+)(?=请[^，。；;\n]{0,20}复习|占(?:总)?成绩|"
+    r"(?:will\s+)?(?:count|account)(?:s|ing)?\s+for\b))",
+    re.I,
+)
+# 只有场次名称后直接跟着举行日期，才把复习提醒、分数占比单独切开。
+_HELD_ON = re.compile(
+    rf"\s*(?:#?\d{{1,2}}\s*)?(?:(?:将|定)?[于在]\s*{_DATE}\s*(?:照常)?(?:举行|进行|开考)|"
+    rf"(?:(?:will )?takes? place on|(?:will be|is) (?:held on|scheduled for))\s*{_DATE})",
+    re.I,
+)
+# 只略过举行日后的常见时刻、星期和地点。保留其他词，避免把说明会、复习课当场次。
+_CLOCK = (
+    r"(?:at\s+)?(?:上午|下午|晚上|中午)?\d{1,2}(?:[:：]\d{2}(?:\s*[ap]m)?|"
+    r"\s*[ap]m|[点时](?:半|\d{1,2}分)?)"
+)
+_SCHEDULE_DETAIL = re.compile(
+    rf"[,，]?\s*(?:[（(]?{_WEEKDAY_NAME}[）)]?|{_CLOCK}|"
+    r"(?:in\s+|at\s+|在|地点[为：:]?)\s*(?:Room|教室|考场|教学楼)?\s*[a-z]{0,4}[- ]?\d{1,4}(?![a-z\d]))",
+    re.I,
+)
+_WITHDRAWN = re.compile(
+    r"^(?:please\s+)?(?:disregard|ignore)\s+(?:the\s+)?(?:previous|earlier|old|prior)\b"
+    r"|^请?(?:忽略|撤回)(?:先前|上次|之前|此前|原先|旧|原)",
     re.I,
 )
 # tutorial 可以是交作业的场合，只有报名、预约等事务本身才需要排除。
@@ -192,9 +228,9 @@ _CHANGE_LINK = re.compile(
 )
 _CHANGE_OBJECT = re.compile(
     r"^\s*(?:of\s+)?(?:the\s+)?(?:final\s+|midterm\s+)?(?:quiz|exam(?:ination)?|test)\b"
-    r"|^\s*(?:了|原定|于|在|举行|的|这场|本次|第[一二三四五六七八九十\d]+次|"
-    + _DATE
-    + r")*(?:测验|考试|期[末中]考|小测)",
+    r"|^\s*(?:了|原定|于|在|举行|的|这场|本次|当[天日]|第[一二三四五六七八九十\d]+次|"
+    + rf"{_DATE}(?:\s*{_CLOCK})?"
+    + r")*(?:测验|考试|期[末中]考试?|小测验?)(?:安排)?",
     re.I,
 )
 _TIME_OR_PLACE = re.compile(
@@ -210,6 +246,18 @@ _FALLBACK = re.compile(
     r"|\b(?:held|scheduled|takes? place|will be on|date is)\b",
     re.I,
 )
+
+
+def _explicit_schedule(text: str) -> bool:
+    if text.count(_DATE) != 1 or _CONDITIONAL_CHANGE.search(text):
+        return False
+    prefix, _, suffix = text.partition(_DATE)
+    text = prefix + _DATE + _SCHEDULE_DETAIL.sub("", suffix).strip()
+    return any(
+        _HELD_ON.fullmatch(text, name.end())
+        for _, pattern in _ANNOUNCEMENT_KIND_PATTERNS
+        for name in _event_matches(pattern, text)
+    )
 
 
 def _clauses(text: str, read: _DateReader) -> Iterator[tuple[str, list[date], str]]:
@@ -244,6 +292,15 @@ def _clauses(text: str, read: _DateReader) -> Iterator[tuple[str, list[date], st
     masked = "".join(pieces)
     for sep in _SPLIT.finditer(masked):
         prefix = masked[start : sep.start()].strip()
+        if sep.lastgroup == "note" and not (
+            _explicit_schedule(prefix) or _replacement_date(prefix)
+        ):
+            continue
+        # 只合并直接续写新日期的相邻两句。另一场考试或另一项活动仍单独处理。
+        if sep[0][0] in ".。；;\n" and _CANCEL.search(prefix) and not _MOVE.search(prefix):
+            following = _SPLIT.search(masked, sep.end())
+            if _replacement_date(masked[start : following.start() if following else None]):
+                continue
         # 标签和值分行时仍属于同一分句，报名和成绩字段也必须保留其语境。
         if (
             prefix.endswith((":", "："))
@@ -256,7 +313,10 @@ def _clauses(text: str, read: _DateReader) -> Iterator[tuple[str, list[date], st
             continue
         # 同一组编号不能仅因 and 或逗号分开。
         if not (
-            _DATE in prefix or _CANCEL.search(prefix) or re.search(r"[。；;\n.!?！？]", sep[0])
+            _DATE in prefix
+            or _CANCEL.search(prefix)
+            or _WITHDRAWN.match(prefix)
+            or re.search(r"[。；;\n.!?！？]", sep[0])
         ):
             continue
         if prefix:
@@ -284,6 +344,8 @@ def _direct_change(text: str, verb: re.Match[str]) -> bool:
         for m in _event_matches(pattern, before)
     ]
     link = before[max(names, default=0) :]
+    if _DATE in link:
+        link = re.sub(_CLOCK, "", link, flags=re.I)
     if not names and _CHANGE_OBJECT.match(after):
         link = re.sub(r"^(?:we|I)\b|^(?:我们|老师)", "", link, flags=re.I)
     remaining = _CHANGE_LINK.sub("", link).strip(" \t,，：:()（）-–—#" + _DATE + "0123456789")
@@ -301,6 +363,41 @@ def _direct_change(text: str, verb: re.Match[str]) -> bool:
     return not (verb[0] == "取消" and not names and after.strip(" 了"))
 
 
+# 撤回原安排后可省略场次名。只接受相邻的改期谓语，不跨越讲座、条件或否定词。
+_REPLACEMENT_LINK = re.compile(
+    r"(?:了?\s*[,，。；;]?\s*(?:并|但)?(?:现已|现|将|已)?|"
+    r"(?:[.;]\s+it\s+|(?:,\s*(?:(?:and|but)\s+)?|\s+(?:and|but)\s+)(?:it\s+)?)"
+    r"(?:(?:will|has|is|was|be|been|now|instead)\s+)*)",
+    re.I,
+)
+
+
+def _replacement_date(text: str) -> bool:
+    """只有新日期直接跟随改期说明，才把取消旧安排和发布新安排合为一次改期。"""
+    cancel = _CANCEL.search(text)
+    move = _MOVE.search(text)
+    if not cancel or not move or cancel.end() > move.start() or not _direct_change(text, cancel):
+        return False
+    between = text[cancel.end() : move.start()]
+    if (
+        cancel[0] == "取消"
+        and not _kind(text[: cancel.start()])
+        and (target := _CHANGE_OBJECT.match(between))
+    ):
+        between = between[target.end() :]
+    if not _REPLACEMENT_LINK.fullmatch(between):
+        return False
+    link, marker, suffix = text[move.end() :].partition(_DATE)
+    if not marker or not re.fullmatch(r"\s*(?:to|until|for|on|于|在)?\s*", link, re.I):
+        return False
+    # 允许星期、时段和地点，不能把“改为某日举行讲座”等其他安排当作考试。
+    suffix = re.sub(r"(上午|下午|晚上|中午)\s+(?=\d)", r"\1", suffix)
+    suffix = re.sub(
+        rf"(?:from\s+)?{_CLOCK}\s*(?:[-–—]|至|到|to)\s*{_CLOCK}", "", suffix, flags=re.I
+    )
+    return _SCHEDULE_DETAIL.sub("", suffix).strip(" .") in {"", "举行", "进行", "开考"}
+
+
 def _subject(text: str, previous: str, title: str, change: bool) -> tuple[str, str]:
     """标题只补足独立日期栏或明确的承接句，不把上文报名、请假、复习等日期当成考试。"""
     prefix, _, suffix = text.partition(_DATE)
@@ -308,7 +405,9 @@ def _subject(text: str, previous: str, title: str, change: bool) -> tuple[str, s
     if kind := _kind(subject):
         return kind, subject
     if (
-        not prefix.strip(" -–—:：*•()（）") or re.fullmatch(r"(?:on|于|原定于)\s*", prefix, re.I)
+        not prefix.strip(" -–—:：*•()（）")
+        or re.fullmatch(r"(?:on|于|原定于)\s*", prefix, re.I)
+        or (change and prefix.strip() == "原定" and _CHANGE_OBJECT.match(suffix))
     ) and (kind := _kind(suffix[:_KEYWORD_DATE_WINDOW])):
         return kind, suffix
     if _OTHER_SUBJECT.search(text) or not (change or _FALLBACK.search(text)):
@@ -349,12 +448,25 @@ class Schedule:
         if not (_QUIZ_RE.search(title + "\n" + body) or _EXAM_RE.search(title + "\n" + body)):
             return
         self._notice += 1
+        mixed_exams = len({m.lastgroup for m in _EXAM_NAME.finditer(title + "\n" + body)}) > 1
         previous = ""
         original: tuple[list[str], date, str] | None = None
         for source in (title, body):
             for text, days, raw in _clauses(source, read_dates):
                 context, previous = previous, ""
                 prior, original = original, None
+                # 已作废的引用不能贡献举行日或取消记录。逗号后的独立新安排仍然有效。
+                if _WITHDRAWN.match(text):
+                    continue
+                # “考试照常，取消当天的讲座”里的宾语和它的日期都不属于考试。
+                before, verb, after = text.partition("取消")
+                if (
+                    verb
+                    and (target := re.split(r"[,，。；;\n]", after, maxsplit=1)[0].strip(" 了"))
+                    and not _CHANGE_OBJECT.fullmatch(target)
+                ):
+                    text = before.rstrip("，, ")
+                    days = days[: text.count(_DATE)]
                 if (
                     _NON_EVENT.search(text)
                     or ADMIN_DEADLINE.search(text)
@@ -365,26 +477,47 @@ class Schedule:
                     r"\bbefore (?:the )?(?:quiz|exam)\b", text, re.I
                 ):
                     continue
-                cancelled = any(_direct_change(text, m) for m in _CANCEL.finditer(text))
+                cancel = next((m for m in _CANCEL.finditer(text) if _direct_change(text, m)), None)
+                # 主动句“现已取消原定于…的考试”的场次在动词之后。
+                target_name = None
+                if cancel and cancel[0] == "取消" and not _kind(text[: cancel.start()]):
+                    target_name = _CHANGE_OBJECT.match(text[cancel.end() :])
                 moved = _MOVE.search(text)
                 time_only = False
                 if moved:
                     tail = text[moved.end() :]
                     time_only = _DATE not in tail and bool(_TIME_OR_PLACE.search(tail))
-                    if not _direct_change(text, moved):
+                    if cancel and _replacement_date(text):
+                        cancel = None
+                    elif not _direct_change(text, moved):
                         # 条件或否定改期后的备选日期不能反过来成为举行日。
                         days = days[: text.count(_DATE, 0, moved.start())]
                         moved = None
                     elif time_only:
                         moved = None
+                cancelled = cancel is not None
                 changed = cancelled or bool(moved)
-                kind, subject = _subject(text, context, title, changed)
+                # “第二次测验取消，改为参加第三次测验”只能撤下前者。
+                if cancel and _kind(text[: cancel.start()]):
+                    rest = text[cancel.end() :]
+                    if _MOVE.search(rest) or _kind(rest) or _OTHER_SUBJECT.search(rest):
+                        # 另一场活动的日期也不能借用。保留直接跟在 cancelled on/for 后的日期。
+                        end = cancel.end()
+                        if when := re.match(rf"\s+(?:on|for)\s+{_DATE}", rest, re.I):
+                            end += when.end()
+                        text = text[:end]
+                        days = days[: text.count(_DATE)]
+                if target_name:
+                    subject = target_name[0]
+                    kind = _kind(subject)
+                else:
+                    kind, subject = _subject(text, context, title, changed)
                 if not kind:
                     continue
                 if not days and not changed:
                     previous = subject
                     continue
-                labels = _event_labels(title, subject, kind)
+                labels = _event_labels(title, subject, kind, mixed_exams)
                 # 补考不能覆盖原场次，也不应继承标题中的普通测验编号。
                 if _MAKEUP.search(text) and not _MAKEUP.search(title):
                     labels = [f"{label} · 补考" for label in labels]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from datetime import date
 
@@ -189,6 +189,14 @@ def evidence_label(e: DeadlineEvidence) -> str:
     return f"{SOURCE_NAMES.get(e.source, e.source)} {value}"
 
 
+def clock_coverage(clocks: Iterable[str]) -> tuple[int, int]:
+    """返回独立时刻数和其中的秒级时刻数。同一分钟的粗略写法不重复计数。"""
+    values = {t for t in clocks if t}
+    seconds = {t for t in values if len(t) > 5}
+    minutes = {t[:5] for t in values} - {t[:5] for t in seconds}
+    return len(minutes) + len(seconds), len(seconds)
+
+
 def _times_differ(times: set[str]) -> bool:
     """精度不同的两条时间只能比较共同字段。"""
     return len({t[:5] for t in times}) > 1 or len({t for t in times if len(t) > 5}) > 1
@@ -258,7 +266,8 @@ def resolve_deadline(item: DueItem, *extra: DeadlineEvidence) -> DueItem:
         reasons.append(_COLUMN_ONLY)
     uncertain_clock = False
     for e in evidence:
-        if e.day is None and e.text:
+        # 空的 To Do 截止栏也要留痕，避免下次把其他来源补出的日期误当作原始日期。
+        if e.day is None and (e.text or (e.source == "todo" and dated)):
             reasons.append(f"{SOURCE_NAMES[e.source]} 的日期待确认")
         if e.clock_unparsed or (e.source in _SYSTEM_SOURCES and has_unparsed_clock(e.text)):
             uncertain_clock = True

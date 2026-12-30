@@ -87,6 +87,7 @@ class DeadlineEvidence:
     url: str = ""
     year_inferred: bool = False
     clock_unparsed: bool = False  # 仅对应当前截止分句，不从含旧时间的原文回推。
+    grade_title_ambiguous: bool = False  # My Grades 同名行可能没有日期，不能按标题绑定。
 
     @property
     def display_text(self) -> str:
@@ -128,6 +129,28 @@ class EventChange:
 
 
 @dataclass(frozen=True)
+class ContentStep:
+    """汇总前一个交付步骤的日期。end 仅用于区间。"""
+
+    channel: str
+    day: date
+    end: date | None
+    time: str
+    year_inferred: bool
+    pending_revision: bool = False  # 成对交付后没有指明适用副本的改期
+
+
+@dataclass(frozen=True)
+class ContentSnapshot:
+    """仅供本轮复查，不保留正文，也不进入 JSON 或任务相等性判断。"""
+
+    has_body: bool
+    limits: frozenset[str]
+    steps: tuple[ContentStep, ...]
+    original_title: str = ""
+
+
+@dataclass(frozen=True)
 class DueItem:
     """来自 To Do、公告或课程内容的待办。
 
@@ -157,6 +180,9 @@ class DueItem:
     due_time: str = ""
     date_conflict: bool = False
     window_year_inferred: bool = False
+    content_snapshot: ContentSnapshot | None = field(default=None, repr=False, compare=False)
+    # 仅用于回核独立评分项。合并后的显示名可能已去掉课程号或「提交入口」。
+    grade_title: str = field(default="", repr=False, compare=False)
 
     @property
     def needs_review(self) -> bool:
@@ -346,6 +372,7 @@ class DueCoverage:
     announcement_rechecks: int = 0
     announcement_error: str = ""
     event_changes: tuple[EventChange, ...] = ()
+    todo_error: str = ""
 
     @property
     def complete(self) -> bool:
@@ -361,6 +388,7 @@ class DueCoverage:
             "course_id": self.course_id,
             "course": self.course,
             "todo_ok": self.todo_ok,
+            "todo_error": self.todo_error,
             "announcement_ok": self.announcement_ok,
             "content_ok": not self.content_errors,
             "content_pages": self.content_pages,
@@ -479,6 +507,8 @@ __all__ = [
     "PAST_EVENT_RETENTION_DAYS",
     "ContentEntry",
     "ContentScan",
+    "ContentSnapshot",
+    "ContentStep",
     "Course",
     "DueCoverage",
     "DueFileStatus",

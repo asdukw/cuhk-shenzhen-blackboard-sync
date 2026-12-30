@@ -21,10 +21,14 @@ from bb_sync.blackboard.scraper import (
     parse_announcement_due_items,
 )
 from bb_sync.core import due, service
-from bb_sync.core.content_tasks import parse_content_tasks, saved_content_deadlines
+from bb_sync.core.content_tasks import (
+    parse_content_tasks,
+    saved_content_deadlines,
+    saved_content_steps,
+)
 from bb_sync.core.deadline_time import resolve_deadline
 from bb_sync.core.due import build_due_markdown, merge_due_items, write_due_markdown
-from conftest import paper_entry
+from conftest import file_snapshot, paper_entry
 
 # 正文要求与交付方式
 
@@ -849,6 +853,473 @@ def test_content_time_visible_after_todo_merge():
 
 
 @pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize(
+    "case",
+    ["entry", "body", "window", "step", "rule", "truncated", "recovered", "edited"],
+)
+def test_recheck_protects_new_content(cli, command, courses, tmp_path, monkeypatch, case):
+    """旧任务触发复查。首读见到的新论文必须与旧论文一起完整出现，不能跨次拼接。"""
+    course = courses[1]
+    old = paper_entry(course)
+    paper = replace(
+        old,
+        content_id="_766_1",
+        title="课程论文",
+        body_text=old.body_text.replace(
+            "字数不低于2000字", "请提交论文，字数不低于2000字，格式为WORD文档"
+        ),
+    )
+    body = paper.body_text
+    revised = {
+        "body": "",
+        "window": body.replace("2026年12月10-11日", "2026年12月10日"),
+        "step": body.replace("请在提交纸质版前上传电子版。", ""),
+        "rule": body.replace("请提交论文，字数不低于2000字，格式为WORD文档。", ""),
+        "truncated": body.replace("字数不低于2000字，", ""),
+        "edited": body.replace("2000字", "3000字").replace("10-11日", "12-13日"),
+    }.get(case, body)
+    path = tmp_path / "due.md"
+    assert due.write_due_markdown(path, courses, parse_content_tasks([old], course))
+    path.write_text(path.read_text(encoding="utf-8") + "\n手写笔记\n", encoding="utf-8")
+    before = file_snapshot(path)
+    second = [old] if case == "entry" else [old, replace(paper, body_text=revised)]
+    snapshots = iter([[paper], second])
+
+    def read(page, c, **kwargs):
+        return ContentScan(entries=next(snapshots) if c == course else [], pages=1)
+
+    monkeypatch.setattr(service.content, "scan_content_tree", read)
+    result = cli(["--json", command, "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    assert [c["content_rechecks"] for c in data["due_coverage"]] == [0, 1]
+    coverage = data["due_coverage"][1]
+    items = data["items" if command == "due" else "due_items"]
+    if case in {"recovered", "edited"}:
+        assert data["due_complete"] and data["due_file_status"] == "written"
+        assert not coverage["content_errors"]
+        assert {i["content_id"] for i in items} == {"_765_1", "_766_1"}
+        text = path.read_text(encoding="utf-8")
+        assert "手写笔记" in text
+        if case == "edited":
+            assert "3000字" in text and "2026-12-12 至 2026-12-13" in text
+    else:
+        assert not data["due_complete"] and data["due_file_status"] == "skipped_incomplete"
+        assert any("_766_1" in error for error in coverage["content_errors"])
+        assert file_snapshot(path) == before
+        [preview] = items
+        assert preview["content_id"] == "_766_1"
+        assert preview["due_window"] == {"start": "2026-12-10", "end": "2026-12-11"}
+        assert len(preview["deliverables"]) == 2 and "2000字" in preview["requirements"][0]
+
+
+_ELECTRONIC = "请于2026年12月27日17:00前上传电子版。"
+_PRINTED = "纸质版请于2026年12月28-29日提交。"
+_PAPER_CLOCK = "请于2026年12月27日18:00前提交纸质版。"
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize("source", ["todo", "announcement"])
+@pytest.mark.parametrize(
+    ("before", "after", "window", "complete"),
+    [
+        ("27 17:00", "27", False, False),
+        ("27 17:00:30", "27 17:00", False, False),
+        ("28 17:00", "", True, False),
+        ("28", "", True, False),
+        ("27 17:00", "27 19:00", False, True),
+        ("28 17:00", "29", True, True),
+    ],
+)
+def test_content_keeps_precise_merged_deadline(
+    command,
+    source,
+    before,
+    after,
+    window,
+    complete,
+    cli,
+    courses,
+    tmp_path,
+    monkeypatch,
+    fixed_scan_day,
+):
+    """正文只写单日或区间。其他来源补出的确切截止日和同日时刻不得无声消失。"""
+    course = courses[0]
+    title = "Assignment 1"
+    body = _PRINTED if window else _ELECTRONIC.replace("17:00", "")
+    entry = replace(paper_entry(course), title=title, body_text=body)
+    monkeypatch.setattr(
+        service.content,
+        "scan_content_tree",
+        lambda p, c, **kw: ContentScan(pages=1, entries=[entry] if c == course else []),
+    )
+
+    def scan(value):
+        day, _, clock = value.partition(" ")
+        if source == "todo":
+            rows = [{"title": title, "due_text": f"Due 12/{day}/2026 {clock}"}] if day else []
+            monkeypatch.setattr(
+                scraper,
+                "scrape_due_items",
+                lambda p, c, console: scraper.parse_due_entries(rows, c) if c == course else [],
+            )
+        else:
+            notice = dict(
+                title=title,
+                posted_to=course.title,
+                posted_on="December 11, 2026",
+                body_markdown=f"{title} is due December {day}, 2026"
+                + (f" at {clock}" if clock else "")
+                + ".",
+            )
+            monkeypatch.setattr(
+                scraper, "scrape_announcement_entries", lambda p: [notice] if day else []
+            )
+        result = cli(["--json", command, "--root", str(tmp_path)])
+        assert result.exit_code == 0, result.stderr
+        data = result.json()
+        [item] = data["items" if command == "due" else "due_items"]
+        assert item["content_id"] == entry.content_id
+        return data, item
+
+    data, original = scan(before)
+    assert data["due_file_status"] == "written"
+    assert original["due_date"] == "2026-12-" + before[:2]
+    assert original["due_time"] == (before[3:] or None)
+    path = tmp_path / "due.md"
+    snapshot = file_snapshot(path)
+    data, preview = scan(after)
+    assert data["due_complete"] is complete
+    assert data["due_file_status"] == ("written" if complete else "skipped_incomplete")
+    coverage = data["due_coverage"][0]
+    assert coverage["page_retries"] == int(not complete and source == "todo")
+    assert coverage["announcement_rechecks"] == int(not complete and source == "announcement")
+    assert coverage["content_rechecks"] == 0
+    assert preview["due_date"] == ("2026-12-" + after[:2] if after else None)
+    assert preview["due_time"] == (after[3:] or None)
+    if not complete:
+        assert file_snapshot(path) == snapshot
+    assert scan(after if complete else before)[0]["due_file_status"] == "unchanged"
+
+
+@pytest.mark.parametrize("source", ["todo", "announcement"])
+def test_content_clock_does_not_trigger_external_retry(source, tmp_path, courses):
+    course = courses[0]
+    entry = replace(paper_entry(course), title="Assignment 1", body_text=_ELECTRONIC)
+    [task] = parse_content_tasks([entry], course)
+    day = date(2026, 12, 27)
+    external = DeadlineEvidence(source, day, "Dec 27, 2026")
+    item = resolve_deadline(task, external)
+    path = tmp_path / "due.md"
+    assert write_due_markdown(path, courses, [item])
+    previous = due.pending_todos(path).get(course.bb_id)
+    assert previous is None or not previous.recheck_source(source, [])
+
+
+def test_remaining_content_conflict_cannot_hide_lost_clock(tmp_path, courses):
+    path = tmp_path / "due.md"
+    entry = replace(paper_entry(courses[0]), body_text=_ELECTRONIC.replace("17:00", ""))
+    [task] = parse_content_tasks([entry], courses[0])
+    day = date(2026, 12, 27)
+    todo = DeadlineEvidence("todo", day, "Dec 27, 2026", "17:00")
+    notice = DeadlineEvidence("announcement", day, "Dec 27, 2026", "18:00")
+    old = resolve_deadline(task, todo, notice)
+    assert old.date_conflict and write_due_markdown(path, courses, [old])
+    before = file_snapshot(path)
+    revised = resolve_deadline(
+        task, replace(todo, time=""), replace(notice, day=day.replace(day=28))
+    )
+    assert revised.date_conflict and not write_due_markdown(path, courses, [revised])
+    assert file_snapshot(path) == before
+
+
+@pytest.mark.parametrize(
+    ("day", "todo", "announcement", "complete"),
+    [
+        (27, "", "", False),
+        (27, "", "18:00", False),
+        (27, "18:00", "18:00", False),
+        (27, "19:00:45", "19:00", True),
+        (28, "", "", True),
+    ],
+)
+def test_content_conflict_needs_original_clock_precision(
+    tmp_path, courses, day, todo, announcement, complete
+):
+    """解决冲突时，同日不能因时刻字段丢失而合并，真实改期允许只写新日期。"""
+    course = courses[0]
+    path = tmp_path / "due.md"
+
+    def merged(day, left, right):
+        date_text = f"2026年12月{day}日"
+        entry = replace(paper_entry(course), body_text=f"请于{date_text}前上传电子版。")
+        [item] = parse_content_tasks([entry], course)
+        return resolve_deadline(
+            item,
+            DeadlineEvidence("todo", date(2026, 12, day), date_text, left),
+            DeadlineEvidence("announcement", date(2026, 12, day), date_text, right),
+        )
+
+    old = merged(27, "17:00:30", "18:00")
+    assert old.date_conflict and write_due_markdown(path, courses, [old])
+    before = file_snapshot(path)
+    new = merged(day, todo, announcement)
+    assert not new.date_conflict
+    status = due.update_due_markdown(path, courses, [new])
+    assert status.value == ("written" if complete else "skipped_incomplete")
+    if not complete:
+        assert file_snapshot(path) == before
+
+
+@pytest.mark.parametrize("text", ["Due TBD", "Due: No Due Date"])
+def test_undated_todo_does_not_block_new_delivery_window(tmp_path, courses, text):
+    course = courses[0]
+    path = tmp_path / "due.md"
+    tasks = []
+    for body in (_ELECTRONIC, _ELECTRONIC + _PRINTED):
+        [item] = parse_content_tasks([replace(paper_entry(course), body_text=body)], course)
+        tasks.append(resolve_deadline(item, DeadlineEvidence("todo", None, text)))
+    old, revised = tasks
+    assert old.due_time == "17:00" and not revised.due_date
+    assert write_due_markdown(path, courses, [old])
+    assert due.update_due_markdown(path, courses, [revised]).value == "written"
+    assert due.update_due_markdown(path, courses, [revised]).value == "unchanged"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "请于2026年12月27日17:00前提交纸质版和电子版。",
+        "电子版与纸质版请于2026年12月27日17:00前提交。",
+        "请于2026年12月27日17:00前上传电子版并提交纸质版。",
+        "Please submit a hard copy and a digital copy by Dec 27, 2026 at 17:00.",
+        "Submit the soft copy and the hard copy by December 27, 2026 at 17:00.",
+        "请于2026年12月26日16:00前提交纸质版和电子版，现延期至2026年12月27日17:00。",
+    ],
+)
+def test_shared_copy_deadline_preserves_both_channels(body):
+    [task] = parse_content_tasks([_entry("期末论文", body)], _COURSE, today=_TODAY)
+    assert task.content_snapshot
+    steps = task.content_snapshot.steps
+    assert len(steps) == 2 and {s.channel for s in steps} == {"纸质版", "电子版"}
+    assert all(s.day == date(2026, 12, 27) and s.time == "17:00" for s in steps)
+    assert len(task.deadline_evidence) == len(task.deliverables) == 1
+    assert task.due_time == "17:00" and not task.date_conflict
+
+
+@pytest.mark.parametrize(
+    "text,channels,times",
+    [
+        ("电子版和纸质版请分别在2026年12月27日和12月28日提交。", ("电子版", "纸质版"), ("", "")),
+        (
+            "请于2026年12月27日17:00和12月28日18:00分别提交纸质版和电子版。",
+            ("纸质版", "电子版"),
+            ("17:00", "18:00"),
+        ),
+        (
+            "Please submit a digital copy and a hard copy by December 27 and December 28, 2026, respectively.",
+            ("电子版", "纸质版"),
+            ("", ""),
+        ),
+        ("请在2026年12月27日和12月28日提交电子版和纸质版。", ("", ""), ("", "")),
+    ],
+)
+def test_copy_date_list_requires_explicit_order(text, channels, times):
+    [item] = parse_content_tasks([_entry("期末论文", text)], _COURSE, today=_TODAY)
+    assert item.needs_review and item.date_conflict and not item.due_date
+    assert item.content_snapshot
+    assert [(s.channel, s.day.day, s.time) for s in item.content_snapshot.steps] == [
+        (channels[0], 27, times[0]),
+        (channels[1], 28, times[1]),
+    ]
+    assert len(item.deadline_evidence) == 2 and item.content_due_text in text
+    assert all(e.text == item.content_due_text for e in item.deadline_evidence)
+    assert [e.day for e in saved_content_deadlines(item.content_due_text, _TODAY)] == [
+        date(2026, 12, 27),
+        date(2026, 12, 28),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "day", "end", "clock"),
+    [
+        ("请于2026年12月27日17:00前上传电子版，纸质版请于2026年12月28-29日提交。", 28, 29, ""),
+        ("纸质版请于2026年12月28-29日提交，电子版请于2026年12月27日17:00前上传。", 28, 29, ""),
+        (
+            "请于2026年12月27日17:00前上传电子版并于2026年12月28日18:00前提交纸质版。",
+            28,
+            None,
+            "18:00",
+        ),
+        ("请于2026年12月27日17:00前上传电子版，18:00前提交纸质版。", 27, None, "18:00"),
+        (
+            "Submit a digital copy by Dec 27, 2026 at 17:00 and a hard copy by Dec 28-29, 2026.",
+            28,
+            29,
+            "",
+        ),
+        (
+            "Submit a hard copy by Dec 28, 2026 and a digital copy by Dec 27, 2026 at 17:00.",
+            28,
+            None,
+            "",
+        ),
+    ],
+)
+def test_copy_specific_deadlines_do_not_cross_channels(body, day, end, clock):
+    [task] = parse_content_tasks([_entry("期末论文", body)], _COURSE, today=_TODAY)
+    assert task.content_snapshot
+    steps = task.content_snapshot.steps
+    assert len(steps) == 2
+    assert {(s.channel, s.day.day, s.end and s.end.day, s.time) for s in steps} == {
+        ("电子版", 27, None, "17:00"),
+        ("纸质版", day, end, clock),
+    }
+    assert task.needs_review and not task.due_time
+    assert all(part in body for part in task.content_due_text.split(" / "))
+    assert all(e.text in body for e in task.deadline_evidence)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "请在提交纸质版前于2026年12月27日17:00前上传电子版。",
+        "请于2026年12月27日17:00前上传电子版，成绩以纸质版为准。",
+        "请于2026年12月27日17:00前上传电子版，无需提交纸质版。",
+        "Before submitting the hard copy, upload a digital copy by Dec 27, 2026 at 17:00.",
+    ],
+)
+def test_referenced_copy_does_not_borrow_deadline(body):
+    [task] = parse_content_tasks([_entry("期末论文", body)], _COURSE, today=_TODAY)
+    assert task.content_snapshot
+    [step] = task.content_snapshot.steps
+    assert step.channel == "电子版" and step.day == date(2026, 12, 27) and step.time == "17:00"
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize(
+    ("first", "second", "missing"),
+    [
+        ("请提交签字扫描件，附上学号。", "", "正文"),
+        ("请提交不少于2000字的WORD文档。", "请提交WORD文档。", "字数"),
+        (_ELECTRONIC + _PRINTED, _ELECTRONIC + "纸质版请提交。", "纸质版"),
+        (_ELECTRONIC, _ELECTRONIC + _PRINTED, ""),
+        (_ELECTRONIC + _PAPER_CLOCK, _ELECTRONIC.replace("17:00", "18:00") + _PAPER_CLOCK, ""),
+    ],
+)
+def test_content_recheck_before_display_merge(
+    cli, command, courses, tmp_path, monkeypatch, first, second, missing
+):
+    """旧作业带动同课复查。电子版、纸质版的日期在展示时可能合并，也可能只保留原文。"""
+    course = courses[1]
+    old = paper_entry(course)
+    current = replace(old, content_id="_766_1", title="课程论文", body_text=first)
+    path = tmp_path / "due.md"
+    assert due.write_due_markdown(path, courses, parse_content_tasks([old], course))
+    path.write_text(path.read_text(encoding="utf-8") + "\n手写笔记\n", encoding="utf-8")
+    prior = file_snapshot(path)
+    reads = iter([[current], [old, replace(current, body_text=second)]])
+
+    def read(page, c, **kwargs):
+        return ContentScan(entries=next(reads) if c == course else [], pages=1)
+
+    monkeypatch.setattr(service.content, "scan_content_tree", read)
+    result = cli(["--json", command, "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    coverage = data["due_coverage"][1]
+    assert coverage["content_rechecks"] == 1
+    items = data["items" if command == "due" else "due_items"]
+    task = next(t for t in items if t["content_id"] == current.content_id)
+    assert "content_snapshot" not in task
+    if missing:
+        assert not data["due_complete"] and data["due_file_status"] == "skipped_incomplete"
+        assert any(current.content_id in e and missing in e for e in coverage["content_errors"])
+        assert file_snapshot(path) == prior
+        assert items == [task]
+        assert task == parse_content_tasks([current], course)[0].as_dict()
+    else:
+        assert data["due_complete"] and data["due_file_status"] == "written"
+        assert not coverage["content_errors"]
+        assert {i["content_id"] for i in items} == {old.content_id, current.content_id}
+        text = path.read_text(encoding="utf-8")
+        assert "手写笔记" in text and len(task["deliverables"]) == 2
+        if _PRINTED in second:
+            assert "17:00" in text and "28-29日" in text and task["needs_review"]
+        else:
+            assert task["due_time"] == "18:00" and not task["date_conflict"]
+            assert "17:00" not in text
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "reduced"),
+    [
+        ("请提交不少于2000字的WORD文档。", "请用WORD文档提交，字数不低于3000字。", False),
+        ("Submit a 1,500 word PDF.", "Submit a PDF.", True),
+        (_PRINTED, _PRINTED + _ELECTRONIC, False),
+        (_ELECTRONIC + _PRINTED, _PRINTED + _ELECTRONIC.replace("17:00", ""), True),
+        (_ELECTRONIC + _PRINTED, _PRINTED.replace("2026年", "") + _ELECTRONIC, True),
+        (_ELECTRONIC + _PRINTED, _PRINTED.replace("28-29", "29-30") + _ELECTRONIC, False),
+        (_ELECTRONIC + _PRINTED, _PRINTED.replace("28-29", "28") + _ELECTRONIC, True),
+        (_ELECTRONIC + _PAPER_CLOCK, _PAPER_CLOCK + _ELECTRONIC.replace("17:00", ""), True),
+    ],
+)
+def test_content_recheck_preserves_step_and_constraint_types(before, after, reduced):
+    def task(body):
+        return parse_content_tasks([replace(paper_entry(_COURSE), body_text=body)], _COURSE)[0]
+
+    assert service._content_reduced(task(before), task(after)) is reduced
+
+
+@pytest.mark.parametrize(
+    ("after", "reduced"),
+    [
+        ("请于2026年12月27日17:00前上传电子版。", True),
+        ("请于2026年12月27日前上传电子版。", True),
+        ("请在第13周课堂上提交电子版。", True),
+        ("请于12月27日17:00:36前上传电子版。", True),
+        ("请于2026年12月27日19:30:15前上传电子版。", False),
+        ("请于2026年12月28日前上传电子版。", False),
+    ],
+)
+def test_recheck_keeps_first_clock_precision(after, reduced):
+    paper = paper_entry(_COURSE)
+
+    def parse(body):
+        [item] = parse_content_tasks([replace(paper, body_text=body)], _COURSE, today=_TODAY)
+        return item
+
+    first = parse("请于2026年12月27日17:00:36前上传电子版。")
+    assert service._content_reduced(first, parse(after)) is reduced
+
+
+@pytest.mark.parametrize("day", [27, 28])
+def test_recheck_compares_distinct_deadlines_per_entry(day):
+    first = "请于2026年12月27日17:00前上传电子版。"
+    second = f"请于2026年12月{day}日18:00前提交纸质版。"
+    items = [
+        parse_content_tasks([replace(paper_entry(_COURSE), body_text=first + suffix)], _COURSE)[0]
+        for suffix in (second, second.replace("18:00", ""), "请提交纸质版。")
+    ]
+    assert items[0].date_conflict and items[0].due_time == ""
+    assert all(service._content_reduced(items[0], revised) for revised in items[1:])
+    assert not service._content_reduced(items[1], items[0])
+    if day == 27:
+        moved = replace(paper_entry(_COURSE), body_text=first + second.replace("27日", "28日"))
+        [rescheduled] = parse_content_tasks([moved], _COURSE)
+        assert not service._content_reduced(items[0], rescheduled)
+
+
+def test_recheck_retains_provider_and_explicit_window_year():
+    paper = paper_entry(_COURSE)
+    [task] = parse_content_tasks([paper], _COURSE)
+    assert service._content_reduced(task, replace(task, provider="content"))
+    assert service._content_reduced(task, replace(task, window_year_inferred=True))
+    assert not service._content_reduced(replace(task, provider="content"), task)
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
 def test_retained_instructions_and_real_deadlines_in_preview_and_markdown(
     cli, command, courses, tmp_path, monkeypatch
 ):
@@ -1579,3 +2050,146 @@ def test_coordinated_project_stages(first):
 def test_another_sentence_cannot_lend_its_destination_to_video(body):
     [task] = _plain_assignment("Project 1 Guidelines", body)
     assert task.title == "Project 1 · 视频提交" and task.needs_review
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "请于2026年12月27日17:00前上传电子版，纸质版请于2026年12月28日提交\n18:00:30",
+        "请于2026年12月27日17:00前上传电子版，纸质版请于2026年12月28日提交。现延期至12月29日17:00。",
+        "Submit a digital copy by Dec 27, 2026 and submit a hard copy by Dec 28, 2026. "
+        "The hard copy deadline has been extended to Dec 29, 2026.",
+        # 两种副本经改期落到同一时刻，展示的日期可以合并，但两种交付仍需核对。
+        "请于2026年12月29日17:00前上传电子版，纸质版请于2026年12月28日提交。纸质版延期至2026年12月29日17:00。",
+    ],
+)
+def test_saved_steps_recover_final_clock_for_each_copy(body, tmp_path):
+    """旧清单的子步骤与时间原文来自同一段正文，回读不能重复计算或丢掉改期。"""
+    [item] = parse_content_tasks([_entry("期末论文", body)], _COURSE, today=_TODAY)
+    assert item.content_snapshot and len(item.content_snapshot.steps) == 2
+    path = tmp_path / "due.md"
+    assert write_due_markdown(path, [_COURSE], [item])
+    saved = due.pending_content_details(path)[_COURSE.bb_id][item.content_id]
+    steps = saved_content_steps(saved.delivery, saved.excerpt, _TODAY, _COURSE.title)
+    assert steps == item.content_snapshot.steps
+    assert due.update_due_markdown(path, [_COURSE], [item]).value == "unchanged"
+
+
+def test_saved_steps_keep_copy_absent_from_legacy_excerpt():
+    """旧版同日时间摘录只保留一份，仍需从子步骤补回另一种交付。"""
+    digital = "请于2026年12月27日17:00前上传电子版"
+    printed = "纸质版请于2026年12月27日17:00提交"
+    steps = saved_content_steps([f"{digital}，{printed}"], digital, _TODAY, _COURSE.title)
+    assert [(s.channel, s.day.day, s.time) for s in steps] == [
+        ("电子版", 27, "17:00"),
+        ("纸质版", 27, "17:00"),
+    ]
+
+
+_PAIR = "请于2026年12月27日和12月28日分别提交纸质版和电子版"
+_EN_PAIR = "Submit a hard copy by December 27, 2026 and a digital copy by December 28, 2026."
+_ORIGINAL_STEPS = {("纸质版", 27, ""), ("电子版", 28, "")}
+
+
+@pytest.mark.parametrize(
+    ("body", "revision", "target"),
+    [
+        (_PAIR, "现延期至2026年12月29日17:00", ""),
+        (_PAIR, "提交截止时间统一延期至2026年12月29日17:00", "两份"),
+        (_PAIR, "现统一延期至2026年12月29日17:00", "两份"),
+        (_PAIR, "纸质版与电子版均延期至2026年12月29日17:00", "两份"),
+        (_PAIR, "均延期至2026年12月29日17:00", "两份"),
+        (_PAIR, "两份作业均延期至2026年12月29日17:00", "两份"),
+        (_PAIR, "纸质版延期至2026年12月29日17:00", "纸质版"),
+        (_PAIR, "电子版截止时间改为2026年12月29日17:00", "电子版"),
+        (_EN_PAIR, "It has been extended to December 29, 2026 at 17:00.", ""),
+        (_EN_PAIR, "Both copies are now due December 29, 2026 at 17:00.", "两份"),
+        (_EN_PAIR, "The hard copy has been extended to December 29, 2026 at 17:00.", "纸质版"),
+    ],
+)
+def test_paired_copy_revision_preserves_scope_and_evidence(body, revision, target):
+    """只更新明确指向的副本。省略对象的改期保留为独立证据，不能把原期限全部冲掉。"""
+    [item] = parse_content_tasks(
+        [_entry("期末论文", body + "\n" + revision)], _COURSE, today=_TODAY
+    )
+    assert item.content_snapshot
+    expected = {(c, d, t) for c, d, t in _ORIGINAL_STEPS if target not in {c, "两份"}}
+    for c in ("纸质版", "电子版") if target == "两份" else (target,):
+        expected.add((c, 29, "17:00"))
+    assert {(s.channel, s.day.day, s.time) for s in item.content_snapshot.steps} == expected
+    assert {(e.day.day, e.time) for e in item.deadline_evidence if e.day} == {
+        (d, t) for _, d, t in expected
+    }
+    assert body in item.content_due_text and revision in item.content_due_text
+    assert any(revision in e.text for e in item.deadline_evidence)
+    if target == "两份":
+        assert not item.date_conflict and not item.needs_review
+        assert (item.due_date, item.due_time) == (date(2026, 12, 29), "17:00")
+    else:
+        assert item.date_conflict and item.needs_review and item.due_date is None
+    steps = []
+    restored = saved_content_deadlines(item.content_due_text, _TODAY, steps=steps)
+    assert {(s.channel, s.day.day, s.time) for s in steps} == expected
+    assert [(e.day, e.time) for e in restored] == [(e.day, e.time) for e in item.deadline_evidence]
+
+
+@pytest.mark.parametrize(
+    "prefix", ["讲座延期至", "答疑时间改为", "考试延期至", "不延期至", "可能改为"]
+)
+def test_unrelated_change_cannot_revise_copy_pair(prefix):
+    text = f"{_PAIR}。{prefix}2026年12月29日17:00。"
+    [item] = parse_content_tasks([_entry("期末论文", text)], _COURSE, today=_TODAY)
+    assert item.content_snapshot and item.needs_review
+    assert {(s.channel, s.day.day, s.time) for s in item.content_snapshot.steps} == _ORIGINAL_STEPS
+    assert "29日" not in item.content_due_text
+
+
+@pytest.mark.parametrize("separator", ["。", "，"])
+@pytest.mark.parametrize("second", ["均", "纸质版"])
+def test_two_consecutive_copy_revisions(separator, second):
+    text = f"{_PAIR}。电子版延期至2026年12月29日17:00{separator}{second}延期至2026年12月30日18:00。"
+    [item] = parse_content_tasks([_entry("期末论文", text)], _COURSE, today=_TODAY)
+    assert item.content_snapshot
+    digital = ("电子版", 30, "18:00") if second == "均" else ("电子版", 29, "17:00")
+    assert {(s.channel, s.day.day, s.time) for s in item.content_snapshot.steps} == {
+        ("纸质版", 30, "18:00"),
+        digital,
+    }
+    assert item.needs_review == (second != "均")
+    assert saved_content_deadlines(item.content_due_text, _TODAY) == tuple(
+        replace(e, url="") for e in item.deadline_evidence
+    )
+
+
+def test_repeated_channel_cannot_introduce_another_copy():
+    text = _PAIR.replace("电子版", "纸质版") + "。均延期至2026年12月29日17:00。"
+    [item] = parse_content_tasks([_entry("期末论文", text)], _COURSE, today=_TODAY)
+    assert item.content_snapshot
+    assert {s.channel for s in item.content_snapshot.steps} == {"纸质版"}
+
+
+@pytest.mark.parametrize(
+    ("prefix", "revision", "expected"),
+    [
+        (_PAIR, "，纸质版延期至2026年12月29日17:00", {("电子版", 28), ("纸质版", 29)}),
+        (_PAIR, ", 现延期至2026年12月29日17:00", {("纸质版", 27), ("电子版", 28), ("", 29)}),
+        (_PAIR, "，均延期至2026年12月29日17:00", {("纸质版", 29), ("电子版", 29)}),
+        (
+            _EN_PAIR.rstrip("."),
+            ", the hard copy has been extended to December 29, 2026 at 17:00.",
+            {("电子版", 28), ("纸质版", 29)},
+        ),
+    ],
+)
+def test_copy_revision_after_comma(prefix, revision, expected):
+    body = prefix + revision
+    [item] = parse_content_tasks([_entry("期末论文", body)], _COURSE, today=_TODAY)
+    assert item.content_snapshot
+    assert {(s.channel, s.day.day) for s in item.content_snapshot.steps} == expected
+    assert item.needs_review == (len({d for _, d in expected}) > 1)
+    assert any(r.day and r.day.day == 29 and r.time == "17:00" for r in item.deadline_evidence)
+    assert body in item.content_due_text
+    steps = saved_content_steps(
+        list(item.deliverables), item.content_due_text, _TODAY, _COURSE.title
+    )
+    assert steps == item.content_snapshot.steps

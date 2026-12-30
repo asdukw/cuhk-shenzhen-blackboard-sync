@@ -7,13 +7,16 @@ from collections import Counter
 from collections.abc import Callable, Hashable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date
 from typing import Concatenate, ParamSpec, TypeVar
 
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
+from bb_sync.blackboard.models import DueItem
 from bb_sync.browser.errors import is_target_closed
+from bb_sync.core.deadline_time import clock_coverage
 from bb_sync.core.errors import NetworkError
 
 _NETWORK_FAILURE = re.compile(
@@ -30,6 +33,37 @@ class ReadCoverage:
 
     def __init__(self) -> None:
         self._seen: Counter[Hashable] = Counter()
+        # 同一次 To Do 读取（含重新导航）中，每个分组最多尝试展开一次。
+        self.attempted_expansions: set[str] = set()
+        # 仅在同一次主页访问内比较完整的分区快照。跨导航只保留覆盖记录和展开记录。
+        self.todo_snapshot: object | None = None
+        # 尚无计数和叶子行的组必须在后续取样中得到确认，已确认的空组可正常撤下。
+        self.pending_groups: set[tuple[str, str]] = set()
+        self._todo_counts: Counter[tuple[str, str]] = Counter()
+        self._todo_clocks: dict[tuple[str, date], tuple[int, int]] = {}
+
+    def missing_todos(self, items: list[DueItem]) -> list[str]:
+        """核对同一课程去重后的 To Do。改期可换日，同日可改时但不能少读时刻。"""
+        counts: Counter[tuple[str, str]] = Counter()
+        lost: set[str] = set()
+        for item in items:
+            counts[item.title, "total"] += 1
+            if not item.due_date:
+                continue
+            counts[item.title, "dated"] += 1
+            # 同名同日的冲突会合成一项，展示时刻为空。核对原始的独立钟点和秒级数量。
+            clocks = {e.time for e in item.deadline_evidence if e.source == "todo" and e.time}
+            if item.due_time:
+                clocks.add(item.due_time)
+            key = item.title, item.due_date
+            previous, seconds = self._todo_clocks.get(key, (0, 0))
+            distinct, precise = clock_coverage(clocks)
+            if distinct < previous or precise < seconds:
+                lost.add(item.title)
+            self._todo_clocks[key] = max(previous, distinct), max(seconds, precise)
+        lost.update(title for title, _ in self._todo_counts - counts)
+        self._todo_counts |= counts
+        return sorted(lost)
 
     def covers(self, keys: Iterable[Hashable]) -> bool:
         # 也可传入已计数的 Counter，避免按分组声明数构造重复标识。
@@ -54,6 +88,9 @@ class PageReader:
 
     page: Page
     retries: int = 0
+    # 共用课程主页时，菜单的重新导航也要延续 To Do 已见的条目与点击记录。
+    coverage: ReadCoverage | None = None
+    allow_retry: bool = True
 
     def read(
         self, fn: Callable[Concatenate[Page, _P], _T], /, *args: _P.args, **kwargs: _P.kwargs
@@ -64,12 +101,12 @@ class PageReader:
         self, fn: Callable[Concatenate[Page, bool, _P], _T], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _T:
         """第二个参数指示本次是否为重试，供目录页在最后一次读取时保留可用的链接。"""
-        token = _coverage.set(ReadCoverage())
+        token = _coverage.set(self.coverage or ReadCoverage())
         try:
             try:
                 return fn(self.page, False, *args, **kwargs)
             except Exception as exc:
-                if not is_transient(exc):
+                if not self.allow_retry or not is_transient(exc):
                     raise
             self.page.wait_for_timeout(500)
             self.retries += 1

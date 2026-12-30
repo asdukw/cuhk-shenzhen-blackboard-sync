@@ -2499,7 +2499,9 @@ def test_run_sync_fetches_announcements_once_and_distributes(monkeypatch, tmp_pa
 
     seen: dict[str, list[str]] = {}
 
-    def fake_sync_course(page, course, course_dir, options, stats, downloads, announcements=None):
+    def fake_sync_course(
+        page, course, course_dir, options, stats, downloads, announcements=None, *, on_home=None
+    ):
         seen[course.bb_id] = [entry["title"] for entry in announcements or []]
         return service.ContentScan(pages=1)
 

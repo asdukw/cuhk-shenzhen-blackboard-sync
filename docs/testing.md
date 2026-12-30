@@ -31,12 +31,22 @@ Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
 
 | 文件 | 核对重点 |
 | --- | --- |
-| `test_due_protection.py` | `due` 与 `run` 的扫描范围、缺项复查、旧清单保护、勾选与手写笔记保留 |
-| `test_content_scan.py` | 目录遍历、深度限制、附件、公告与 To Do 的分批加载和局部重试 |
+| `test_due_protection.py` | `due` 与 `run` 的扫描范围、缺项复查、多来源冲突与迁移、勾选与手写笔记保留 |
+| `test_content_scan.py` | 课程发现、目录深度、附件、共用主页、分批加载与局部重试 |
 | `test_content_tasks.py` | 正文、VeriGuide 与公告里的作业、交付步骤、免交范围和资料误判 |
-| `test_deadline_time.py` | 截止日期与时刻、跨年区间、改期和多来源冲突 |
-| `test_announcement_events.py` | 公告归属、测验和考试场次、改期与取消、只依赖公告的命令行输出 |
+| `test_deadline_time.py` | 截止日期与时刻、跨年区间、真实延期与否定表达、多来源冲突 |
+| `test_announcement_events.py` | 公告归属、测验和考试场次、旧通知撤回、改期与取消对象、只依赖公告的命令行输出 |
 | `test_columns_and_deadlines.py` | 评分列分页与归属、My Grades 截止栏、详情回读与加速条件 |
+
+## 可选的离线浏览器验收
+
+本机已装 Chrome 或 Edge 时，可在仓库根目录显式运行以下命令。默认测试及 CI 均不收集这个文件。
+
+```shell
+uv run --no-sync pytest tests/offline_due_pages.py -v
+```
+
+`tests/fixtures/due_async.html` 模拟无计数折叠组、按需加载、悬停后立即或延迟改变按钮用途、遮罩、延迟分组与假空列表。测试使用一次性浏览器配置、离线上下文和内存路由，未登记的请求会被阻断并判为失败。无需账号，也不使用日常目录。它跨刷新记录点击次数，检查 `due` 和 `run` 首扫及复扫的预览、文件内容与修改时间，另测课程链接参数顺序、课程模块内嵌的加载提示、隐藏加载模板、同日多项公告缩减及空目录晚到的正文与附件。共用主页的用例检验正常路径只导航一次，在等待或重试菜单时能发现晚到的任务、丢失的行和时刻变化，并核对折叠组的点击次数。另测同课首页直达目录时保留正文预览、阻止不完整清单写入。耗时只作诊断，不用绝对秒数判定通过。
 
 ## 可选的线上只读核对
 
@@ -89,4 +99,4 @@ SIS 查询的真实站点验证使用只读命令，例如
   没有把它们导回来；新增 help 逻辑时不要触发真实导入。
 - `bb-sync doctor` 的诊断输出走 stderr，stdout 只留给 `--json`；断言输出时先确认通道。
 - GitHub Actions 的 run 默认 `set -e`，断言非零退出码需用 `|| true` 兜住（见 `ci.yml` 注释）。
-- 不要在测试里真的拉起浏览器进程；`browser` 子命令的用例都用 monkeypatch 假造实例状态。
+- 不要在默认测试里真的拉起浏览器进程；`browser` 子命令的用例都用 monkeypatch 假造实例状态。

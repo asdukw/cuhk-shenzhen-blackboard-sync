@@ -240,7 +240,7 @@ def test_unstable_views_exhaust_only_the_affected_page(url):
     result = _scan(page)
     assert result.errors and not result.entries
     assert result.retries == 1 and page.visits.count(url) == 2
-    assert reads == 12
+    assert reads == 2 * 12  # 初读与一次局部重试都必须耗尽各自的取样预算
 
 
 def test_truncated_depth_and_child_timeout_preserve_preview():
@@ -337,6 +337,75 @@ def test_body_failure_does_not_discard_attachment_traversal():
     page.evaluate.side_effect = unreadable
     result = _scan(page, files=True)
     assert result.errors and [f.url for f in result.files] == [_FILE]
+
+
+def test_shared_menu_cannot_leave_the_directory_while_waiting():
+    page = _page()
+    original = page.goto.side_effect
+
+    def redirect(url, **kwargs):
+        response = original(url, **kwargs)
+        page.url = _ROOT
+        return response
+
+    def moved(*args):
+        page.url = _ROOT.replace("listContent.jsp", "contentWrapper.jsp")
+        return [(_CHILD, "Week 1")]
+
+    page.goto.side_effect = redirect
+    page.evaluate.side_effect = moved
+    home = service._HomeTodos(Console(quiet=True), {})
+    result = scan_content_tree(
+        page, _COURSE, max_depth=3, keywords={}, collect_files=True, on_home=home.read
+    )
+    assert result.errors and page.visits == [_HOME]
+    assert not result.entries and not result.files
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        _ROOT,
+        _ROOT.replace("_1_1", "_8_1"),
+        _ROOT.replace(BASE, "https://example.org"),
+        _ROOT.replace("course_id=_1_1&", ""),
+        _ROOT + "&course_id=_1_1",
+        _ROOT.replace("_2_1", "bad"),
+        _ROOT + "&content_id=_3_1",
+        _ROOT.replace("listContent.jsp", "contentWrapper.jsp"),
+    ],
+)
+def test_shared_home_accepts_only_a_valid_same_course_directory(target):
+    page = _page(folders=[(_CHILD, "Week 1")])
+    original = page.goto.side_effect
+    evaluate = page.evaluate.side_effect
+
+    def redirect(url, **kwargs):
+        response = original(url, **kwargs)
+        if url == _HOME:
+            page.url = target
+        return response
+
+    def read(script, *args):
+        if page.visits[-1] == _HOME:
+            return [(_ROOT, "Content")]
+        return evaluate(script, *args)
+
+    page.goto.side_effect = redirect
+    page.evaluate.side_effect = read
+    home = service._HomeTodos(Console(quiet=True), {})
+    result = scan_content_tree(
+        page, _COURSE, max_depth=3, keywords={}, collect_files=True, on_home=home.read
+    )
+    if target == _ROOT:
+        assert not result.errors and page.visits == [_HOME, _ROOT, _CHILD]
+        assert [item.url for item in result.files] == [_FILE]
+        items, error, retries = home.results[_COURSE.bb_id]
+        assert error and not items and not retries
+    else:
+        assert result.errors and page.visits == [_HOME]
+        assert not result.entries and not result.files
+        page.eval_on_selector_all.assert_not_called()
 
 
 @pytest.mark.parametrize("target", [_CHILD, _ROOT.replace("_1_1", "_8_1")])
@@ -690,6 +759,157 @@ def test_login_redirect_and_browser_close_not_retried():
     assert not is_transient(PWError("net::ERR_CERT_AUTHORITY_INVALID"))
 
 
+# 课程发现
+
+
+def test_portal_waits_for_all_ids_and_keeps_nonempty_titles():
+    page = _visiting_page()
+    first = (_HOME, "TST1001")
+    second = (_HOME.replace("_1_1", "_2_1"), "TST1002")
+    full = {"busy": False, "links": [(_HOME, ""), first, second]}
+    page.eval_on_selector_all.side_effect = [
+        {"busy": True, "links": [first, second]},
+        {"busy": False, "links": [first]},
+        {"busy": False, "links": [first]},
+        full,
+        full,
+    ]
+    courses = scraper.scrape_courses(page, "all", Console(quiet=True))
+    assert [c.code for c in courses] == ["TST1001", "TST1002"]
+    assert page.visits == [scraper._PORTAL_COURSES]
+
+
+@pytest.mark.parametrize("disappears", ["before_idle", "during_idle"])
+def test_portal_keeps_ids_seen_while_waiting_for_network(disappears):
+    page = _visiting_page()
+    first = (_HOME, "TST1001")
+    second = (_HOME.replace("_1_1", "_2_1"), "TST1002")
+    links: list[tuple[str, str]] = [first, second] if disappears == "before_idle" else [first]
+
+    def wait(state, timeout):
+        if disappears == "during_idle" and page.wait_for_load_state.call_count == 1:
+            links.append(second)
+            raise PWTimeout("网络仍忙")
+        links[:] = [first]
+
+    page.wait_for_load_state.side_effect = wait
+    page.eval_on_selector_all.side_effect = lambda *_: {"busy": False, "links": list(links)}
+    with pytest.raises(TransientReadError, match="课程列表"):
+        scraper.scrape_courses(page, "all", Console(quiet=True))
+    assert page.visits == [scraper._PORTAL_COURSES]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_portal_uses_course_name_for_filtered_scan(reverse):
+    page = _visiting_page()
+    url = f"{BASE}/webapps/blackboard/execute/launcher?id=_1_1&type=Course"
+    links = [
+        (_HOME, "打开课程"),
+        (url, "TST1001: Introduction"),
+        (_HOME.replace(BASE, "https://example.invalid"), "TST1002"),
+        (_HOME.replace("Course", "Organization"), "TST1003"),
+        (_HOME.replace("blackboard", "other"), "TST1004"),
+    ]
+    page.eval_on_selector_all.return_value = {
+        "busy": False,
+        "links": links[::-1] if reverse else links,
+    }
+    found = scraper.scrape_courses(page, ["TST1001"], Console(quiet=True))
+    assert [(c.bb_id, c.title) for c in found] == [("_1_1", "TST1001: Introduction")]
+
+
+def test_portal_losing_course_code_cannot_return_a_generic_link():
+    page = _visiting_page()
+    page.eval_on_selector_all.side_effect = chain(
+        [{"busy": True, "links": [(_HOME, "TST1001")]}],
+        repeat({"busy": False, "links": [(_HOME, "打开课程")]}),
+    )
+    with pytest.raises(TransientReadError, match="课程列表"):
+        scraper.scrape_courses(page, ["TST1001"], Console(quiet=True))
+    assert page.visits == [scraper._PORTAL_COURSES]
+
+
+@pytest.mark.parametrize("status", [206, 403, 503])
+def test_portal_error_response_does_not_accept_a_partial_list(status):
+    page = _visiting_page()
+    page.goto.side_effect = None
+    page.goto.return_value = SimpleNamespace(status=status)
+    page.url = scraper._PORTAL_COURSES
+    page.eval_on_selector_all.return_value = {"busy": False, "links": [(_HOME, "TST1001")]}
+    with pytest.raises(NetworkError, match=f"HTTP {status}"):
+        scraper.scrape_courses(page, "all", Console(quiet=True))
+    page.goto.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing"])
+def test_unconfirmed_portal_load_is_not_an_empty_list(failure):
+    page = _visiting_page()
+    page.goto.side_effect = PWTimeout("加载超时") if failure == "timeout" else None
+    page.goto.return_value = None
+    page.url = scraper._PORTAL_COURSES
+    with pytest.raises(TransientReadError, match="门户"):
+        scraper.scrape_courses(page, "all", Console(quiet=True))
+    page.goto.assert_called_once()
+    page.eval_on_selector_all.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        BASE + "/webapps/login/",
+        scraper._PORTAL_HOME,
+        scraper._PORTAL_COURSES + "&tab_tab_group_id=_1_1",
+        scraper._PORTAL_COURSES.replace(BASE, "https://example.invalid"),
+    ],
+)
+def test_portal_redirect_while_reading_cannot_return_courses(destination):
+    page = _visiting_page()
+
+    def change(*_):
+        page.url = destination
+        return {"busy": False, "links": [(_HOME, "TST1001")]}
+
+    page.eval_on_selector_all.side_effect = change
+    with pytest.raises(NetworkError, match="门户"):
+        scraper.scrape_courses(page, "all", Console(quiet=True))
+    assert page.visits == [scraper._PORTAL_COURSES]
+
+
+@pytest.mark.parametrize("other", ["", "_2_1extra", "_2_1&id=_3_1", "_2_1&id="])
+def test_invalid_course_id_never_silently_narrows_the_list(other):
+    page = _visiting_page()
+    page.eval_on_selector_all.return_value = {
+        "busy": False,
+        "links": [(_HOME, "TST1001"), (_HOME.replace("_1_1", other), "TST1002")],
+    }
+    with pytest.raises(TransientReadError, match="课程列表"):
+        scraper.scrape_courses(page, "all", Console(quiet=True))
+    assert page.visits == [scraper._PORTAL_COURSES]
+
+
+@pytest.mark.parametrize("link", [_HOME, _HOME.replace("_1_1", "")])
+def test_portal_partial_list_cannot_be_replaced_by_homepage(link):
+    page = _visiting_page()
+    course = (link, "TST1001")
+    page.eval_on_selector_all.side_effect = chain(
+        [{"busy": True, "links": [course]}], repeat({"busy": False, "links": []})
+    )
+    with pytest.raises(TransientReadError, match="课程列表"):
+        scraper.scrape_courses(page, "all", Console(quiet=True))
+    assert page.visits == [scraper._PORTAL_COURSES]
+
+
+def test_empty_portal_allows_homepage_fallback():
+    page = _visiting_page()
+    page.eval_on_selector_all.side_effect = lambda *_: {
+        "busy": False,
+        "links": [(_HOME, "TST1001")] if page.url == scraper._PORTAL_HOME else [],
+    }
+    courses = scraper.scrape_courses(page, "all", Console(quiet=True))
+    assert [c.code for c in courses] == ["TST1001"]
+    assert page.visits == [scraper._PORTAL_COURSES, scraper._PORTAL_HOME]
+
+
 # To Do 和公告的加载状态
 
 
@@ -751,6 +971,195 @@ def test_partial_group_survives_as_preview(cli, monkeypatch, previous):
     assert result.json()["due_complete"] is False
     assert result.json()["items"][0]["title"] == "小作业"
     assert file_snapshot(previous) == before
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_lazy_group_clicked_at_most_once_across_retries(blocked):
+    """无法补齐时仍返回可识别的预览，同页复查也不重复点击原组。"""
+    page = _notice_page()
+    view = dict(_section("dueView", "Report"), collapsed=True, counts=[[1, 1], [1, 0]])
+    page.eval_on_selector_all.return_value = [_section("pastDueView"), view]
+    button = page.evaluate_handle.return_value.get_property.return_value.as_element.return_value
+    button.get_attribute.return_value = "future"
+    if blocked:
+        page.evaluate.return_value = False
+    reader = PageReader(page)
+    with pytest.raises(scraper.IncompleteDueError, match="分组标有") as captured:
+        reader.read(scrape_due_items, _COURSE, Console(quiet=True))
+    assert reader.retries == 1
+    assert [item.title for item in captured.value.items] == ["Report"]
+    button.hover.assert_called_once_with(timeout=500)
+    page.evaluate.assert_called_once_with(
+        scraper._COLLAPSED_GROUP, [_HOME, "dueView", [], page.evaluate_handle.return_value]
+    )
+    button.click.assert_not_called()
+
+
+@pytest.mark.parametrize("after_hover", ["changed", "redirect", "blocked"])
+def test_expansion_rechecks_the_original_button_after_hover(after_hover):
+    page = _notice_page()
+    page.url = _HOME
+    button = page.evaluate_handle.return_value.get_property.return_value.as_element.return_value
+    button.get_attribute.return_value = "future"
+    if after_hover == "redirect":
+        button.hover.side_effect = lambda **kw: setattr(page, "url", _HOME.replace("_1_1", "_2_1"))
+    elif after_hover == "blocked":
+        button.hover.side_effect = PWTimeout("控件已被遮挡")
+    else:
+        page.evaluate.return_value = False
+    attempted: set[str] = set()
+    with pytest.raises(NetworkError) if after_hover == "redirect" else nullcontext():
+        scraper._expand_due_group(page, _COURSE, "dueView", attempted)
+    assert attempted == {"future"}
+    button.hover.assert_called_once_with(timeout=500)
+    assert page.evaluate.call_count == int(after_hover == "changed")
+    button.click.assert_not_called()
+
+
+@pytest.mark.parametrize("resolution", ["lost", "replaced", "zero", "loaded", "skeleton"])
+def test_unknown_group_must_be_accounted_for_across_retries(resolution):
+    page = _notice_page()
+    past = _section("pastDueView")
+    first = _section("dueView", "HW 1")
+    ids = ["week", "future"]
+    unknown = dict(
+        first, counts=[[1, 1], [None, 0]], group_ids=[] if resolution == "skeleton" else ids
+    )
+    next_view = {
+        "lost": first,
+        "replaced": dict(first, counts=[[1, 1], [0, 0]], group_ids=["week", "today"]),
+        "zero": dict(first, counts=[[1, 1], [0, 0]], group_ids=ids),
+        "skeleton": dict(first, counts=[[1, 1], [0, 0]], group_ids=ids),
+        "loaded": dict(_section("dueView", "HW 1", "HW 2"), counts=[[1, 1], [1, 1]], group_ids=ids),
+    }[resolution]
+    page.eval_on_selector_all.side_effect = chain([[past, unknown]], repeat([past, next_view]))
+    reader = PageReader(page)
+    if resolution in {"lost", "replaced"}:
+        with pytest.raises(scraper.IncompleteDueError, match="分组消失"):
+            reader.read(scrape_due_items, _COURSE, Console(quiet=True))
+        assert reader.retries == 1
+    else:
+        items = reader.read(scrape_due_items, _COURSE, Console(quiet=True))
+        assert [item.title for item in items] == (
+            ["HW 1", "HW 2"] if resolution == "loaded" else ["HW 1"]
+        )
+        assert reader.retries == 0
+
+
+def test_rechecking_pending_todo_keeps_expanded_group(tmp_path):
+    page = _notice_page()
+    past = _section("pastDueView")
+    collapsed = dict(_section("dueView", "HW 1"), collapsed=True, counts=[[1, 1], [1, 0]])
+    open_group = dict(_section("dueView", "HW 1", "HW 2"), counts=[[1, 1], [1, 1]])
+    complete = dict(_section("dueView", "HW 1", "HW 2", "HW 3"), counts=[[1, 1]] * 3)
+    page.eval_on_selector_all.side_effect = [
+        [past, collapsed],
+        [past, open_group],
+        [past, open_group],
+        [past, complete],
+        [past, complete],
+    ]
+    button = page.evaluate_handle.return_value.get_property.return_value.as_element.return_value
+    button.get_attribute.return_value = "future"
+    path = tmp_path / "due.md"
+    old = scraper.parse_due_entries([{"title": "HW 3", "due_text": "Due 04/15/2098"}], _COURSE)
+    due.write_due_markdown(path, [_COURSE], old)
+    expected = due.pending_todos(path)[_COURSE.bb_id]
+    reader = PageReader(page)
+    rows, error = service._read_todos(reader, _COURSE, Console(quiet=True), expected)
+    assert not error and {i.title for i in rows} == {"HW 1", "HW 2", "HW 3"}
+    assert reader.retries == 1 and page.goto.call_count == 1
+    button.hover.assert_called_once_with(timeout=500)
+    page.evaluate.assert_called_once_with(
+        scraper._COLLAPSED_GROUP, [_HOME, "dueView", [], page.evaluate_handle.return_value]
+    )
+    button.click.assert_not_called()
+
+
+_TODO_REFRESH = [
+    pytest.param(["26 23:59:59"], ["26 23:59"], False, id="seconds-lost"),
+    pytest.param(["26 23:59"], ["26"], False, id="minutes-lost"),
+    pytest.param(["26", "27"], ["26", "26"], False, id="duplicate-day"),
+    pytest.param(["26 17:00", "26 18:00"], ["26 18:00", "26 18:00"], False, id="duplicate-time"),
+    pytest.param(["26 17:00", "26 18:00"], ["26 17:00", "26 17:00:00"], False, id="same-minute"),
+    pytest.param(["26 17:00", "26 17:00:00"], ["26 17:00:00"] * 2, True, id="more-precise"),
+    pytest.param(["26 17:00:01", "26 17:00:02"], ["26 17:00:01"] * 2, False, id="distinct-seconds"),
+    pytest.param(["26 17:00"], ["26 18:00"], True, id="changed-clock"),
+    pytest.param(["26 17:00"], ["27"], True, id="rescheduled"),
+]
+
+
+def _lab_view(stamps):
+    view = _section("dueView", *(["Lab 2"] * len(stamps)))
+    for entry, stamp in zip(view["entries"], stamps, strict=True):
+        day, _, clock = stamp.partition(" ")
+        entry["due_text"] = f"Due 04/{day}/2098 {clock}".strip()
+    return view
+
+
+@pytest.mark.parametrize(("first", "revised", "intact"), _TODO_REFRESH)
+def test_todo_poll_checks_distinct_deadlines(first, revised, intact):
+    """首帧已读到的同日时刻和同名多项不能被后续稳定的重复行抵消。"""
+    page = _notice_page()
+    past = _section("pastDueView")
+    later = _lab_view(revised)
+    page.eval_on_selector_all.side_effect = chain([[past, _lab_view(first)]], repeat([past, later]))
+    if intact:
+        items = scrape_due_items(page, _COURSE, Console(quiet=True))
+        assert items == scraper.parse_due_entries(later["entries"], _COURSE)
+    else:
+        with pytest.raises(scraper.IncompleteDueError):
+            scrape_due_items(page, _COURSE, Console(quiet=True))
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize(("first", "revised", "intact"), _TODO_REFRESH)
+def test_todo_recheck_cannot_trade_new_deadlines_for_old_task(
+    cli, courses, tmp_path, monkeypatch, command, first, revised, intact
+):
+    """跳过 DOM 轮询，单独验证服务层复查找回 Lab 1 后仍保护首读的 Lab 2。"""
+    courses[:] = courses[:1]
+    course = courses[0]
+    path = tmp_path / "due.md"
+    old = scraper.parse_due_entries(_section("dueView", "Lab 1")["entries"], course)
+    path.write_text("手写笔记\n", encoding="utf-8")
+    due.write_due_markdown(path, courses, old)
+    before = file_snapshot(path)
+    initial = scraper.parse_due_entries(_lab_view(first)["entries"], course)
+    recovered = old + scraper.parse_due_entries(_lab_view(revised)["entries"], course)
+    read = Mock(side_effect=[initial, recovered])
+    monkeypatch.setattr(scraper, "scrape_due_items", read)
+    result = cli(["--json", command, "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    [coverage] = data["due_coverage"]
+    assert read.call_count == 2 and coverage["page_retries"] == 1
+    assert coverage["todo_ok"] is intact and data["due_complete"] is intact
+    rows = data["items" if command == "due" else "due_items"]
+    assert rows == [item.as_dict() for item in (recovered if intact else initial)]
+    if intact:
+        assert not coverage["todo_error"] and data["due_file_status"] == "written"
+        assert "Lab 2" in path.read_text(encoding="utf-8")
+    else:
+        assert coverage["todo_error"] and data["due_file_status"] == "skipped_incomplete"
+        assert file_snapshot(path) == before
+
+
+def test_lazy_group_checks_course_before_click():
+    page = _notice_page()
+    view = dict(_section("dueView", "Report"), collapsed=True, counts=[[1, 1], [1, 0]])
+    page.eval_on_selector_all.return_value = [_section("pastDueView"), view]
+    button = page.evaluate_handle.return_value.get_property.return_value.as_element.return_value
+
+    def redirect(_attribute):
+        page.url = _HOME.replace("_1_1", "_2_1")
+        return "future"
+
+    button.get_attribute.side_effect = redirect
+    with pytest.raises(NetworkError, match="离开了当前课程"):
+        scrape_due_items(page, _COURSE, Console(quiet=True))
+    page.evaluate.assert_not_called()
+    button.click.assert_not_called()
 
 
 def test_mixed_empty_groups_are_not_an_empty_section():
@@ -1395,6 +1804,9 @@ def test_content_rewrite_keeps_only_final_frame(retry):
         (_FULL, "We meet on April 1, 2098 at 17:00."),
         ("Please upload your video. Deadline: April 1, 2098.", "Deadline: April 1, 2098."),
         ("请在2098年4月1日晚上8点前提交报告。", "请在2098年4月1日前提交报告。"),
+        ("Class on April 1, 2098. Quiz 1 on April 1, 2098.", "Class on April 1, 2098."),
+        ("Quiz 1 and Quiz 2 on April 1, 2098.", "Quiz 2 on April 1, 2098."),
+        ("Submit HW1 and HW2 by April 1, 2098.", "Submit HW1 by April 1, 2098."),
     ],
 )
 def test_announcement_cannot_borrow_evidence_from_another_notice(courses, old, new):
@@ -1407,6 +1819,23 @@ def test_announcement_cannot_borrow_evidence_from_another_notice(courses, old, n
     with pytest.raises(TransientReadError):
         PageReader(page).read(scrape_announcement_entries)
     assert page.goto.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "task,reminder",
+    [
+        ("Quiz 1 on", "Quiz #1 on"),
+        ("Final exam on", "The final exam is on"),
+        ("Assignment 1 due", "Assignment #1 due"),
+    ],
+)
+def test_notice_may_remove_duplicate_reminder_and_revise_date(task, reminder):
+    page = _notice_page()
+    original = f"{task} April 1, 2098. {reminder} April 1, 2098."
+    row = {"posted_to": "CSC5010", "title": "Reminder", "body_markdown": original}
+    revised = [dict(row, body_markdown=f"{task} April 3, 2098.")]
+    page.eval_on_selector_all.side_effect = [[row], revised, revised]
+    assert scrape_announcement_entries(page) == revised
 
 
 @pytest.mark.parametrize("command", ["due", "run"])
@@ -1547,3 +1976,93 @@ def test_content_preview_even_when_both_other_sources_fail(cli, courses, monkeyp
     assert result.exit_code == 0, result.stderr
     assert result.json()["total"] == 2 and not result.json()["due_complete"]
     assert not (tmp_path / "due.md").exists()
+
+
+@pytest.mark.parametrize("change", ["added", "lost", "precision"])
+def test_shared_menu_retry_revalidates_todo(change):
+    """菜单复查时不能沿用首次 To Do，也不能用第二次不完整的结果覆盖首次预览。"""
+    page = _page({"entries": [], "empty": True, "busy": False})
+    evaluate = page.evaluate.side_effect
+
+    def menu(*args):
+        if page.url == _HOME and page.visits.count(_HOME) == 1:
+            return None
+        return evaluate(*args)
+
+    def poll(*args):
+        first = page.visits.count(_HOME) == 1
+        if change == "precision":
+            now = _lab_view(["26 22:00" if first else "26"])
+        else:
+            now = _section("dueView", "HW 1")
+            if first == (change == "lost"):
+                now = _section("dueView", "HW 1", "HW 2")
+        return [_section("pastDueView"), now]
+
+    page.evaluate.side_effect = menu
+    page.eval_on_selector_all.side_effect = poll
+    home = service._HomeTodos(Console(quiet=True), {})
+    result = scan_content_tree(
+        page, _COURSE, max_depth=3, keywords={}, collect_files=False, on_home=home.read
+    )
+    assert not result.errors and result.retries == 1
+    assert page.visits == [_HOME, _HOME, _ROOT]
+    items, error, retries = home.results[_COURSE.bb_id]
+    assert bool(error) == (change != "added")
+    assert retries == 0
+    if change == "precision":
+        assert items[0].due_time == "22:00"
+    else:
+        assert [i.title for i in items] == ["HW 1", "HW 2"]
+
+
+@pytest.mark.parametrize("case", ["unchanged", "clock", "brief", "recovered", "menu"])
+def test_shared_home_checks_late_todo_without_reopening(case):
+    """菜单等待期间，短暂出现的任务也要纳入覆盖检查，两处重绘不能互相遮蔽。"""
+    page = _page({"entries": [], "empty": True, "busy": False})
+    evaluate = page.evaluate.side_effect
+    polling = False
+    samples = 0
+    waits = []
+
+    def wait(selector, **kwargs):
+        nonlocal polling
+        if "listContent.jsp" in selector and page.url == _HOME:
+            polling = True
+
+    def poll(*args):
+        nonlocal samples
+        if polling:
+            samples += 1
+        stamp = "26 22:00:30"
+        if samples and (case == "clock" or (case == "recovered" and samples == 1)):
+            stamp = "26 22:00"
+        now = _lab_view([stamp])
+        if (case == "brief" and samples == 1) or (case == "menu" and samples):
+            now = _lab_view([stamp, "27 17:00"])
+        return [_section("pastDueView"), now]
+
+    def menu(*args):
+        if page.url == _HOME and case == "menu" and samples >= 2:
+            return [*evaluate(*args), (_CHILD, "Labs")]
+        return evaluate(*args)
+
+    page.wait_for_selector.side_effect = wait
+    page.wait_for_timeout.side_effect = lambda ms: waits.append(ms) if page.url == _HOME else None
+    page.eval_on_selector_all.side_effect = poll
+    page.evaluate.side_effect = menu
+    home = service._HomeTodos(Console(quiet=True), {})
+    result = scan_content_tree(
+        page, _COURSE, max_depth=3, keywords={}, collect_files=False, on_home=home.read
+    )
+    assert not result.errors and result.retries == 0
+    assert page.visits == ([_HOME, _ROOT, _CHILD] if case == "menu" else [_HOME, _ROOT])
+    items, error, retries = home.results[_COURSE.bb_id]
+    assert bool(error) == (case in {"brief", "clock"})
+    assert retries == 0
+    assert sorted(i.due_time for i in items) == (
+        ["17:00", "22:00:30"] if case == "menu" else ["22:00:30"]
+    )
+    if case == "unchanged":
+        # To Do 首读三帧，菜单两帧。核对未变化的内容不另加延时。
+        assert waits == [300, 300, 300]

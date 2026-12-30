@@ -21,6 +21,7 @@ from bb_sync.blackboard.models import (
 )
 from bb_sync.core.deadline_time import (
     SOURCE_NAMES,
+    clock_coverage,
     dates_for,
     extract_time,
     extract_times,
@@ -351,34 +352,60 @@ def merge_due_items(
     return _merge_content(merged, content_items) if content_items else merged
 
 
+def content_task_title(course: Course, raw: str) -> str:
+    """Content 显示名可能省去紧贴中文的课程号或末尾的「提交入口」。"""
+    title = raw.strip()
+    if course.code:
+        title = re.sub(rf"^{re.escape(course.code)}(?![a-z0-9])[\s:：_-]*", "", title, flags=re.I)
+    return re.sub(r"(?:\s+[-_]\s*|[：:]\s*)?提交入口$", "", title).strip() or raw or "未命名作业"
+
+
+def grade_title_key(course: Course, title: str) -> str:
+    """跨来源补日期时仅剥离带明确分隔符的课程号。"""
+    if course.code:
+        title = re.sub(
+            rf"^{re.escape(course.code)}(?:\s*[:：_-]\s*|\s+)", "", title.strip(), flags=re.I
+        )
+    return _task_title(title)
+
+
+def grade_title_keys(course: Course, title: str) -> frozenset[str]:
+    """宽松的显示名仅用于判重，不能单凭它补日期。"""
+    display = _task_title(content_task_title(course, title))
+    return frozenset(filter(None, (grade_title_key(course, title), display)))
+
+
 def merge_grade_deadlines(
     course: Course,
     items: list[DueItem],
     rows: list[tuple[str, DeadlineEvidence]],
+    *,
+    unverified_native: Collection[str] = (),
 ) -> list[DueItem]:
     """只在本课程内按唯一名称补日期。遇到重名保留候选，禁止按行序号猜测。"""
     merged = list(items)
 
-    def key(title: str) -> str:
-        if course.code:
-            title = re.sub(
-                rf"^{re.escape(course.code)}(?:\s*[:：_-]\s*|\s+)", "", title.strip(), flags=re.I
-            )
-        return _task_title(title)
-
-    counts = Counter(key(title) for title, _ in rows)
-    for title, record in rows:
-        label = key(title)
-        matches = [
-            i
-            for i, t in enumerate(items)
-            if t.course_id == course.bb_id and label and key(t.title) == label
-        ]
-        indices = [i for i in matches if items[i].kind not in _EVENT_KINDS]
+    names = [grade_title_keys(course, title) for title, _ in rows]
+    counts = Counter(k for keys in names for k in keys)
+    tasks = {}
+    for i, task in enumerate(items):
+        if task.course_id != course.bb_id or task.kind in _EVENT_KINDS:
+            continue
+        tasks[i] = grade_title_keys(course, task.title)
+        if task.content_snapshot and task.content_snapshot.original_title:
+            tasks[i] |= grade_title_keys(course, task.content_snapshot.original_title)
+    for (title, record), keys in zip(rows, names, strict=True):
+        label = grade_title_key(course, title)
+        unique = not record.grade_title_ambiguous and all(counts[k] == 1 for k in keys)
+        indices = [i for i, aliases in tasks.items() if aliases & keys]
         notes = []
-        for i in matches:
+        for i, original in enumerate(items):
+            if original.course_id != course.bb_id or original.kind not in _EVENT_KINDS:
+                continue
             event = merged[i]
-            if event.kind not in _EVENT_KINDS or not event.due_date or event.due_date == record.day:
+            if not label or grade_title_key(course, event.title) != label:
+                continue
+            if not event.due_date or event.due_date == record.day:
                 continue
             note = (
                 f"同名{kind_label(event.kind)}举行日 {event.due_date}，"
@@ -388,17 +415,34 @@ def merge_grade_deadlines(
             merged[i] = replace(
                 event, review_reasons=tuple(dict.fromkeys((*event.review_reasons, note)))
             )
-        if len(indices) == 1 and counts[label] == 1:
+        if len(indices) == 1 and unique and label:
             i = indices[0]
             task = items[i]
-            merged[i] = resolve_deadline(
-                replace(task, review_reasons=tuple(dict.fromkeys((*task.review_reasons, *notes)))),
-                record,
+            exact_native = (
+                task.provider == "blackboard"
+                and task.content_id
+                and task.content_snapshot
+                and task.content_snapshot.original_title == title
             )
-            continue
+            # 同一入口的原名和显示名也不能分别接收两行不同的成绩日期。
+            other_rows = any(counts[k] for k in tasks[i] - keys)
+            if (
+                not other_rows
+                and task.content_id not in unverified_native
+                and (exact_native or grade_title_key(course, task.title) == label)
+            ):
+                merged[i] = resolve_deadline(
+                    replace(
+                        task,
+                        grade_title=title,
+                        review_reasons=tuple(dict.fromkeys((*task.review_reasons, *notes))),
+                    ),
+                    record,
+                )
+                continue
         reason = (
             "My Grades 存在同名候选，请核对归属"
-            if indices or counts[label] > 1
+            if indices or not unique
             else "仅在 My Grades 找到，请核对作业入口"
         )
         merged.append(
@@ -463,58 +507,85 @@ _CONTENT_MARK = re.compile(r"<!-- bb-sync:item ([A-Za-z0-9_]+) ([A-Za-z0-9_]+) -
 
 @dataclass
 class PendingContent:
-    """只保存旧清单里可直接核实的正文结构，不复制原文，不冻结老师对措辞和日期的修改。"""
+    """按旧清单中的交付步骤与时间摘录核对信息是否减少，允许改期。"""
 
     window: bool = False
-    timing: bool = False
-    steps: int = 0
     rules: int = 0
     day: date | None = None
-    content_dated: bool = False
-    timed_day: date | None = None
+    delivery: list[str] = field(default_factory=list)
+    excerpt: str = ""
+    clock: str = ""
+    external: set[str] = field(default_factory=set)
     conflict: bool = False
     conflict_sources: set[str] = field(default_factory=set)
-
-    def record_timing(self, text: str) -> None:
-        """正文时间有时只出现在交付步骤中，复用解析器确认其来源，不把评分日期归给正文。"""
-        if not self.day:
-            return
-        from bb_sync.core.content_tasks import saved_content_deadlines
-
-        records = saved_content_deadlines(text, self.day)
-        self.content_dated |= any(e.day for e in records)
-        if any(e.day == self.day and e.time for e in records):
-            self.timed_day = self.day
+    conflict_clocks: dict[tuple[str, date], int] = field(default_factory=dict)
 
     def reduced(self, item: DueItem, *, merged: bool = False) -> bool:
-        # 合并前只能核对正文自身的日期。来自其他来源的日期在写入前一起核对。
-        if self.content_dated and not item.due_window:
-            dates = [e for e in dates_for(item) if e.day and e.source == "content"]
-            if not dates:
-                return True
-            # 同日从明确时刻退化到仅日期时复查。老师真的改期时不能沿用原时刻。
-            if self.timed_day and all(e.day == self.timed_day and not e.time for e in dates):
-                return True
-        # 来源消失不能作为冲突解除的依据。允许各方修订到同一日期。
+        from bb_sync.core.content_tasks import (
+            delivery_time_loss,
+            missing_delivery,
+            saved_content_steps,
+        )
+
         if (
-            merged
-            and self.conflict
-            and not item.date_conflict
-            and self.conflict_sources - {e.source for e in dates_for(item) if e.day}
+            (self.excerpt and not item.content_due_text)
+            or missing_delivery(self.delivery, item)
+            or self.rules > len(item.requirements)
         ):
             return True
-        if merged and self.day and not (item.due_date or item.due_window or item.date_conflict):
+
+        # 混合期限没有统一的主日期。独立成绩、公告等来源也不能替代正文中的某一步。
+        mixed = False
+        dated = False
+        current = item.content_snapshot.steps if item.content_snapshot else ()
+        if self.delivery or self.excerpt:
+            previous = saved_content_steps(
+                self.delivery, self.excerpt, self.day or date.today(), item.course_title
+            )
+            if delivery_time_loss(previous, current):
+                return True
+            windows = {(s.day, s.end) for s in current if s.end}
+            mixed = len(windows) > 1 or bool(windows and any(not s.end for s in current))
+            dated = any(not s.end and s.day == self.day for s in previous)
+        if self.window and not (item.due_window or mixed):
             return True
-        return (
-            (self.window and not item.due_window)
-            or (self.timing and not item.content_due_text)
-            or self.steps > len(item.deliverables)
-            or self.rules > len(item.requirements)
-        )
+        if not merged:
+            return False
+        # 各方修订到同一日期可解除冲突，丢失其中一种来源则不行。
+        if self.conflict:
+            records = dates_for(item)
+            sources = {e.source for e in records if e.day}
+            if mixed:
+                sources.add("content")
+            if not item.date_conflict and self.conflict_sources - sources:
+                return True
+            # 即使仍有别的日期冲突，同一来源留在原日的时刻也不能降级。
+            for (source, day), precision in self.conflict_clocks.items():
+                same_day = [e for e in records if e.source == source and e.day == day]
+                if same_day and max(len(e.time) for e in same_day) < precision:
+                    return True
+        # 外部来源补出的单日不能退回正文区间。同日允许改时刻，但不能丢掉分钟或秒。
+        # 时间冲突时主行不显示时刻，改用各来源保留的实际证据。
+        if self.clock and self.day == item.due_date and len(item.due_time) < len(self.clock):
+            records = [e for e in dates_for(item) if e.day]
+            if not any(
+                (e.day != self.day and e.source in self.external)
+                or (e.day == self.day and len(e.time) >= len(self.clock))
+                for e in records
+            ):
+                # 单日和区间并存时，单日时刻只保存在正文步骤中。
+                return not any(
+                    not s.end and s.day == self.day and len(s.time) >= len(self.clock)
+                    for s in current
+                )
+        if self.day and not (item.due_date or item.date_conflict):
+            # 仅在旧主日期有正文依据、且未依赖外部来源时允许新增区间。
+            return not (mixed and dated and not self.external)
+        return False
 
 
 def _pending_content(markdown: str) -> dict[str, dict[str, PendingContent]]:
-    """只读生成区内未勾选的主任务，已勾选的子步骤仍计入原有步骤数。"""
+    """只读生成区内未勾选的主任务，已勾选的子步骤仍参与日期核对。"""
     _, begin, tail = markdown.partition(_BLOCK_BEGIN)
     managed, end, _ = tail.partition(_BLOCK_END)
     pending: dict[str, dict[str, PendingContent]] = {}
@@ -534,6 +605,8 @@ def _pending_content(markdown: str) -> dict[str, dict[str, PendingContent]]:
                 if day := re.match(r"- \[ \] \*\*(\d{4}-\d\d-\d\d)\*\*", line):
                     try:
                         active.day = date.fromisoformat(day[1])
+                        if relative := _RELATIVE_TIME_RE.search(line):
+                            active.clock = extract_time(relative[0])
                     except ValueError:
                         active.day = None
                 pending.setdefault(match[1], {})[match[2]] = active
@@ -544,15 +617,31 @@ def _pending_content(markdown: str) -> dict[str, dict[str, PendingContent]]:
                         active.conflict_sources.add(key)
             if line.startswith("  - Content 交付区间 · "):
                 active.window = True
+            elif line.startswith("  - 来源 · "):
+                sources = line.removeprefix("  - 来源 · ").partition(" · ")[0].split("、")
+                active.external = {
+                    key
+                    for key, label in SOURCE_NAMES.items()
+                    if key != "content" and label in sources
+                }
+            elif line.startswith("  - **待核对** · "):
+                # 空白 To Do 等只提供入口，不是旧主日期的依据。
+                active.external = {
+                    key
+                    for key in active.external
+                    if f"{SOURCE_NAMES[key]} 的日期待确认" not in line
+                }
+                # 旧冲突行没有主时刻，只能逐来源读结构化提示，不解析公告或评分原文。
+                if active.conflict:
+                    for key in active.external:
+                        for stamp, clock in _conflict_dates(line, key):
+                            if clock:
+                                clocks = active.conflict_clocks
+                                clocks[key, stamp] = max(clocks.get((key, stamp), 0), len(clock))
             elif line.startswith("  - 时间原文 · "):
-                active.timing = True
-                # 独立原文优先于单个步骤。多日期和区间并存时，某一步的日期不能代表整项。
-                active.content_dated = False
-                active.timed_day = None
-                active.record_timing(line.removeprefix("  - 时间原文 · "))
+                active.excerpt = line.removeprefix("  - 时间原文 · ")
             elif line.startswith(("  - [ ] ", "  - [x] ", "  - [X] ")):
-                active.steps += 1
-                active.record_timing(line[len("  - [ ] ") :])
+                active.delivery.append(line[len("  - [ ] ") :])
             elif line.startswith("    - "):
                 active.rules += 1
     return pending
@@ -654,6 +743,7 @@ class _PendingNotice:
     checked: bool = False
     timed: bool = False
     result_excerpt: str = ""
+    seconds: bool = False
 
 
 def _notice_title(kind: str, title: str) -> str:
@@ -736,6 +826,31 @@ def _lost_notice_times(
     return lost
 
 
+def _multiple_notice_dates(
+    course_id: str, title: str, rows: list[_PendingNotice], items: Collection[DueItem]
+) -> bool:
+    """旧版把不同截止日写成多行。新版允许合成一行，但每个日期仍需独立的公告依据。"""
+    available: dict[date, list[str]] = defaultdict(list)
+    for item in items:
+        if item.course_id != course_id or item.kind in _EVENT_KINDS:
+            continue
+        if _notice_title("assignment", _escape_markdown(item.title)) != title:
+            continue
+        for record in dates_for(item):
+            if record.source == "announcement" and record.day:
+                available[record.day].append(record.time)
+    for day in {r.day for r in rows if not r.checked}:
+        if day is None or day not in available:
+            return False
+        old = [r for r in rows if r.day == day and not r.checked]
+        distinct, precise = clock_coverage(available[day])
+        if len(old) > max(1, distinct) or sum(r.timed for r in old) > distinct:
+            return False
+        if sum(r.seconds for r in old) > precise:
+            return False
+    return True
+
+
 def missing_announcements(
     course_id: str,
     expected: list[_PendingNotice],
@@ -754,9 +869,15 @@ def missing_announcements(
         missing["assignment", name] = max(1, missing["assignment", name])
     for key in required:
         kind, title = key
-        if kind not in _EVENT_KINDS:
-            continue
         prior = [r for r in expected if (r.kind, r.title) == key]
+        if kind not in _EVENT_KINDS:
+            # 原始公告与最终归并后的清单共用这一判断。重复的相同摘录不能补足另一日期。
+            if len(prior) > 1 and all(r.day for r in prior):
+                if _multiple_notice_dates(course_id, title, prior, items):
+                    missing.pop(key, None)
+                else:
+                    missing[key] = max(1, missing[key])
+            continue
         active = Counter(
             t.due_date
             for t in items
@@ -786,7 +907,7 @@ def missing_announcements(
     ]
     for row in expected:
         key = row.kind, row.title
-        if not missing[key] or not row.excerpts or required[key] != 1:
+        if row.checked or not missing[key] or not row.excerpts or required[key] != 1:
             continue
         matches = [item for item in remaining if row.title in _former_notice_titles(item)]
         texts = {
@@ -801,8 +922,448 @@ def missing_announcements(
     return missing
 
 
+@dataclass(frozen=True)
+class _TodoRow:
+    title: str  # 保留转义后的原名，区分同一规范名下的 Assignment 1 和 HW 1
+    day: date | None
+    clocks: tuple[int, int] = (0, 0)
+
+    @classmethod
+    def from_item(cls, item: DueItem) -> _TodoRow:
+        title = _escape_markdown(item.title)
+        if "todo" in item.sources and (item.deadline_evidence or len(item.sources) > 1):
+            # 原始截止栏的 TBD 也有意义。不能让成绩页或 Content 补出的日期改变该行身份。
+            records = [e for e in item.deadline_evidence if e.source == "todo"]
+            days = {e.day for e in records}
+            day = next(iter(days)) if len(days) == 1 else None
+            return cls(title, day, clock_coverage(e.time for e in records))
+        # 唯一来源迁移可接受明确的改期，但交付区间的起点只是排序依据。
+        if "grades" in item.sources:
+            records = [e for e in item.deadline_evidence if e.source != "grades" and e.day]
+            if not any(e.day == item.due_date for e in records):
+                return cls(title, None)
+            return cls(
+                title,
+                item.due_date,
+                clock_coverage(e.time for e in records if e.day == item.due_date),
+            )
+        return cls(title, item.due_date, clock_coverage([item.due_time]))
+
+
+def _covers_todos(
+    required: list[_TodoRow], reserved: list[_TodoRow], current: list[_TodoRow]
+) -> bool:
+    """同课同规范标题下，每条新记录只能使用一次。先匹配原名，再考虑等价名称。"""
+    available = current.copy()
+    pending = required.copy()
+    retired = reserved.copy()
+    for exact in (True, False):
+        for group in (retired, pending):
+            for old in group.copy():
+                matches = [
+                    row
+                    for row in available
+                    if row.day == old.day and (not exact or row.title == old.title)
+                ]
+                if not matches:
+                    continue
+                # 不能猜测多个别名中哪一行是原任务，或把已完成项的时刻借给未完成项。
+                if len(set(matches)) != 1:
+                    return False
+                row = matches[0]
+                if (
+                    group is pending
+                    and old.day
+                    and any(a > b for a, b in zip(old.clocks, row.clocks, strict=True))
+                ):
+                    return False
+                available.remove(row)
+                group.remove(old)
+        if exact and retired:
+            # 同一个规范标题下可能同时存在多个原名。优先识别原名改期，避免已勾选的
+            # Assignment 1 改期后冒充 HW 1，也避免 HW 1 改期到旧日期时被误扣。
+            retired_only = {r.title for r in retired} - {r.title for r in pending}
+            available = [r for r in available if r.title not in retired_only]
+            for old in sorted(pending, key=lambda r: r.day is None):
+                match = next(
+                    (r for r in available if r.title == old.title and (r.day or not old.day)), None
+                )
+                if match:
+                    available.remove(match)
+                    pending.remove(old)
+
+    # 同日行已逐个消耗。余下允许改期和给待定项补日期，不能把明确日期改为待定。
+    return len(available) >= len(pending) and sum(r.day is not None for r in available) >= sum(
+        r.day is not None for r in pending
+    )
+
+
+@dataclass
+class _MixedTask:
+    """无 Content ID 的合并行。汇总日期不能当作每个来源都提供的日期。"""
+
+    name: str
+    sources: set[str]
+    day: date | None
+    clock: str
+    conflict: dict[str, list[tuple[date, str]]]
+    clock_sources: set[str]
+    undated: set[str]
+
+    def lost_evidence(self, source: str, records: Collection[DeadlineEvidence]) -> bool:
+        """冲突双方可各自改期，但每一方都要给出日期，且同日不能丢失时刻。"""
+        old = self.conflict.get(source)
+        dates = [e for e in records if e.source == source and e.day]
+        if not old:
+            if not self.day or self.conflict:
+                return False
+            if not dates:
+                return source not in self.undated
+            return source in self.clock_sources and all(
+                e.day == self.day and len(e.time) < len(self.clock) for e in dates
+            )
+        if not dates:
+            return True
+        for day in {d for d, _ in old}:
+            current = [e.time for e in dates if e.day == day]
+            prior = clock_coverage(t for d, t in old if d == day)
+            if current and any(a > b for a, b in zip(prior, clock_coverage(current), strict=True)):
+                return True
+        return False
+
+    def missing(self, item: DueItem | None) -> set[str]:
+        if item is None:
+            return self.sources - {"grades"}
+        records = dates_for(item)
+        if self.conflict:
+            return {s for s in self.conflict if self.lost_evidence(s, records)}
+        if self.day:
+            if not item.due_date and not item.date_conflict:
+                return self.sources - {"grades"}
+            expected = self.sources - self.undated - {"grades"}
+            if expected and {e.source for e in records if e.day} == {"grades"}:
+                return expected
+            if self.day == item.due_date and len(self.clock) > max(
+                (len(e.time) for e in records if e.day == self.day), default=len(item.due_time)
+            ):
+                return self.sources - {"grades"}
+        return set()
+
+
+def _mixed_task(
+    name: str, badge: str, detail: str, day: date | None, clock: str
+) -> _MixedTask | None:
+    # 旧清单仅在含成绩时展示来源行。普通 To Do 合并公告后只有公告摘录，没有【作业】。
+    label = re.search(r"^  - 来源 · (.+)$", detail, re.M)
+    names = label[1].split("、") if label else []
+    sources = {s for s, text in SOURCE_NAMES.items() if text in names}
+    if not badge and not label and re.search(r"^  - 公告 · ", detail, re.M):
+        sources = {"todo", "announcement"}
+    if len(sources) < 2 or not sources <= {"todo", "announcement", "grades"}:
+        return None
+    conflict = {s: dates for s in sources if (dates := _conflict_dates(detail, s))}
+    # 无冲突时原文只用于选择需要复查的页面，最终精度仍按合并后的实际证据判断。
+    clocks = set()
+    if clock:
+        for source in sources:
+            texts = re.findall(rf"^  - {SOURCE_NAMES[source]} · (.*)$", detail, re.M)
+            if any(clock in extract_times(text) for text in texts):
+                clocks.add(source)
+        if not clocks and "todo" in sources:
+            clocks.add("todo")
+    review = next(
+        (line for line in detail.splitlines() if line.startswith("  - **待核对** · ")), ""
+    )
+    undated = {s for s in sources if f"{SOURCE_NAMES[s]} 的日期待确认" in review}
+    return _MixedTask(name, sources, day, clock, conflict, clocks, undated)
+
+
+@dataclass
+class PendingTodos:
+    """按课程、规范标题分组，保留各条原名、原始日期和同日时刻精度。"""
+
+    required: dict[str, list[_TodoRow]] = field(default_factory=dict)
+    reserved: dict[str, list[_TodoRow]] = field(default_factory=dict)
+    other: set[str] = field(default_factory=set)
+    content_ids: set[str] = field(default_factory=set)
+    mixed: dict[str, _MixedTask] = field(default_factory=dict)
+    grades: list[_TodoRow] = field(default_factory=list)
+    checked_grades: set[tuple[str, date]] = field(default_factory=set)
+    content_dates: dict[str, tuple[str, _TodoRow]] = field(default_factory=dict)
+
+    def _missing_grades(
+        self, rows: list[_TodoRow], *, standalone: Collection[_TodoRow] = ()
+    ) -> list[str]:
+        """先核对同日的评分证据，再允许剩余独立项改期。每条记录只用一次。"""
+        available = [(r, False) for r in rows] + [(r, True) for r in standalone]
+        unmatched = []
+        missing = []
+        for old in sorted(self.grades, key=lambda r: r.clocks, reverse=True):
+            same = [
+                (r, single) for r, single in available if r.title == old.title and r.day == old.day
+            ]
+            if not same:
+                unmatched.append(old.title)
+                continue
+            for row, single in same:
+                if all(a <= b for a, b in zip(old.clocks, row.clocks, strict=True)):
+                    available.remove((row, single))
+                    break
+            else:
+                missing.append(old.title)
+        # 迁移到原生入口的另一项、仍在的已勾选记录，都不能替代失踪的独立评分项。
+        revised = Counter(
+            r.title
+            for r, single in available
+            if single and r.day and (r.title, r.day) not in self.checked_grades
+        )
+        return missing + list((Counter(unmatched) - revised).elements())
+
+    def recheck_source(self, source: str, items: Collection[DueItem]) -> bool:
+        """首读按来源发现缺口，最终是否允许迁移留给合并后的核对。"""
+        for origin, prior in self.content_dates.values():
+            if source != origin:
+                continue
+            if not any(
+                e.source == source
+                and e.day
+                and (e.day != prior.day or clock_coverage([e.time]) >= prior.clocks)
+                for item in items
+                if _task_title(_escape_markdown(item.title)) == prior.title
+                for e in dates_for(item)
+            ):
+                return True
+        for title, old in self.mixed.items():
+            if source not in old.sources:
+                continue
+            matching = [
+                t
+                for t in items
+                if t.kind not in _EVENT_KINDS and _task_title(_escape_markdown(t.title)) == title
+            ]
+            if not matching or old.lost_evidence(
+                source, [e for t in matching for e in dates_for(t)]
+            ):
+                return True
+        return False
+
+    def recheck_grades(self, course: Course, rows: list[tuple[str, DeadlineEvidence]]) -> bool:
+        # Markdown 把课程号后的下划线转义了，需先还原再剥离课程前缀。
+        names = [(_escape_markdown(name).replace(r"\_", "_"), e) for name, e in rows]
+        if self.grades and self._missing_grades(
+            [
+                _TodoRow(
+                    grade_title_key(course, name),
+                    e.day,
+                    clock_coverage(extract_times(e.text) or [e.time]),
+                )
+                for name, e in names
+                if e.day
+            ]
+        ):
+            return True
+        for old in self.mixed.values():
+            if "grades" not in old.sources:
+                continue
+            title = old.name.replace(r"\_", "_")
+            keys = grade_title_keys(course, title)
+            matches = [(name, e) for name, e in names if grade_title_keys(course, name) & keys]
+            if (
+                len(matches) != 1
+                or grade_title_key(course, matches[0][0]) != grade_title_key(course, title)
+                or matches[0][1].grade_title_ambiguous
+                or old.lost_evidence("grades", [matches[0][1]])
+            ):
+                return True
+        return False
+
+    def missing_mixed(self, course_id: str, items: Collection[DueItem]) -> dict[str, list[str]]:
+        """核对同课的唯一任务。独立成绩行、同名测验或分散在不同条目中的证据不能补缺。"""
+        missing: dict[str, list[str]] = defaultdict(list)
+        if self.grades:
+            standalone, merged = [], []
+            for task in items:
+                if task.course_id != course_id or "grades" not in task.sources:
+                    continue
+                records = [e for e in dates_for(task) if e.source == "grades" and e.day]
+                if not records:
+                    continue
+                course = Course(course_id, task.course_code)
+                name = _escape_markdown(task.grade_title or task.title).replace(r"\_", "_")
+                row = _TodoRow(
+                    grade_title_key(course, name),
+                    records[0].day,
+                    clock_coverage(e.time for e in records),
+                )
+                (standalone if task.sources == ("grades",) else merged).append(row)
+            if lost := self._missing_grades(merged, standalone=standalone):
+                missing["grades"].extend(lost)
+        for title, old in self.mixed.items():
+            matching = [
+                t
+                for t in items
+                if t.course_id == course_id
+                and t.kind not in _EVENT_KINDS
+                and _task_title(_escape_markdown(t.title)) == title
+                and t.content_id not in self.content_ids
+                and (t.content_id or "todo" in t.sources or "announcement" in t.sources)
+            ]
+            item = matching[0] if len(matching) == 1 else None
+            for source in sorted(old.missing(item)):
+                missing[source].append(old.name)
+        return dict(missing)
+
+    def missing(self, course_id: str, items: Collection[DueItem]) -> list[str]:
+        active: dict[str, list[_TodoRow]] = defaultdict(list)
+        migrated: dict[str, list[_TodoRow]] = defaultdict(list)
+        for item in items:
+            if item.course_id != course_id or item.kind in _EVENT_KINDS:
+                continue
+            row = _TodoRow.from_item(item)
+            title = _task_title(row.title)
+            if title not in self.required:
+                continue
+            if "todo" in item.sources or (not item.sources and item.kind == "task"):
+                active[title].append(row)
+            elif title not in self.other and (item.content_id or "announcement" in item.sources):
+                migrated[title].append(row)
+
+        missing = []
+        for title, required in self.required.items():
+            # 只允许唯一旧项迁移到唯一新入口。评分记录和同名考试均不能作证。
+            if len(required) == len(migrated[title]) == 1:
+                active[title].extend(migrated[title])
+            if not _covers_todos(required, self.reserved.get(title, []), active[title]):
+                missing.append(required[0].title)
+        return missing
+
+
+# 旧清单中只有独立评分行的首条明细恰好是这个来源。混合来源仍归原任务。
+_GRADE_ONLY_LINE = "  - 来源 · " + SOURCE_NAMES["grades"]
+_GRADE_KEY_PREFIX = "grades:"
+
+
+def _pending_todos(markdown: str, today: date) -> dict[str, PendingTodos]:
+    _, begin, rest = markdown.partition(_BLOCK_BEGIN)
+    managed, end, _ = rest.partition(_BLOCK_END)
+    if not begin or not end:
+        return {}
+    groups: dict[str, PendingTodos] = defaultdict(PendingTodos)
+    for block in re.split(r"(?m)(?=^- \[)", managed):
+        line, _, detail = block.partition("\n")
+        if not (box := _CHECKBOX_LINE_RE.match(line)):
+            continue
+        body = box["body"].rstrip()
+        tag = _CONTENT_MARK.search(body)
+        if tag:
+            body = body[: tag.start()].rstrip()
+        row = _COURSE_ROW.fullmatch(_RELATIVE_TIME_RE.sub("", body, count=1))
+        if not row:
+            continue
+        group = groups[row["id"]]
+        if tag:
+            group.content_ids.add(tag[2])
+        if _NOTICE_KINDS.get(row["badge"]) in _EVENT_KINDS:
+            continue
+        name = _ALIAS_NOTE_RE.sub("", row["title"])
+        title = _task_title(name)
+        try:
+            day = date.fromisoformat(row["day"])
+        except ValueError:
+            day = None
+        relative = _RELATIVE_TIME_RE.search(body)
+        clocks = list(extract_times(relative[0])) if relative and day else []
+        if not tag and detail.partition("\n")[0].rstrip() == _GRADE_ONLY_LINE:
+            # 独立评分行不占同名 To Do 的迁移名额，但其未完成日期仍需逐条核对。
+            if day:
+                course = Course(row["id"], row["course"])
+                key = grade_title_key(course, name.replace(r"\_", "_"))
+                if box["mark"] == " ":
+                    group.grades.append(_TodoRow(key, day, clock_coverage(clocks)))
+                else:
+                    group.checked_grades.add((key, day))
+            continue
+        if tag or row["badge"] or re.search(r"^  - (?:来源|公告) · ", detail, re.M):
+            group.other.add(title)
+            # 仅在正文之外有唯一可复查的日期来源时重读该页。最终保护仍按内容 ID
+            # 和全部来源核对，不能用标题判断一项作业是否已撤下。
+            if (
+                tag
+                and box["mark"] == " "
+                and day
+                and (clocks or "  - Content 交付区间 · " in detail)
+            ):
+                label = re.search(r"^  - 来源 · (.+)$", detail, re.M)
+                sources = label[1].partition(" · ")[0].split("、") if label else []
+                external = [
+                    s for s, text in SOURCE_NAMES.items() if text in sources and s != "content"
+                ]
+                if (
+                    len(external) == 1
+                    and external[0] in ("announcement", "todo")
+                    and f"{SOURCE_NAMES[external[0]]} 的日期待确认" not in detail
+                    and not any(
+                        clock in extract_times(text)
+                        for text in detail.splitlines()
+                        if text.startswith(("  - 时间原文 · ", "  - ["))
+                        for clock in clocks
+                    )
+                ):
+                    group.content_dates[tag[2]] = (
+                        external[0],
+                        _TodoRow(title, day, clock_coverage(clocks)),
+                    )
+            if not tag and box["mark"] == " ":
+                mixed = _mixed_task(
+                    name, row["badge"], detail, day, max(clocks, key=len, default="")
+                )
+                if mixed:
+                    group.mixed[title] = mixed
+            continue
+        # 同日时刻冲突时，标题行不显示时刻，只能从 To Do 原始证据核对。
+        for text in re.findall(r"^  - To Do · (.*)$", detail, re.M):
+            clocks.extend(extract_times(text))
+        retired = box["mark"] != " " or (day and day < today)
+        target = group.reserved if retired else group.required
+        target.setdefault(title, []).append(_TodoRow(name, day, clock_coverage(clocks)))
+    return {
+        cid: group
+        for cid, group in groups.items()
+        if group.required or group.mixed or group.grades or group.content_dates
+    }
+
+
+def pending_todos(path: Path) -> dict[str, PendingTodos]:
+    return _pending_todos(_read_previous(path), date.today())
+
+
+def _conflict_dates(detail: str, source: str) -> list[tuple[date, str]]:
+    """仅读取生成区的结构化冲突说明。摘录中的发布日期、其他来源的日期均不计入。"""
+    header = "  - **待核对** · 截止时间冲突，"
+    line = next((s for s in detail.splitlines() if s.startswith(header)), "")
+    stamps: dict[date, set[str]] = defaultdict(set)
+    for stamp, clock in re.findall(
+        "，"
+        + re.escape(SOURCE_NAMES[source])
+        + r" (\d{4}-\d\d-\d\d)(?: (\d\d:\d\d(?::\d\d)?))?(?=，|$)",
+        line,
+    ):
+        try:
+            stamps[date.fromisoformat(stamp)].add(clock)
+        except ValueError:
+            continue
+    result = []
+    for day, times in stamps.items():
+        # 无时刻与同日明确时刻可以共存。同一分钟的粗细两种写法只算一次。
+        seconds = {t[:5] for t in times if len(t) > 5}
+        for clock in sorted(times):
+            if (clock or len(times) == 1) and clock not in seconds:
+                result.append((day, clock))
+    return result
+
+
 def _pending_announcements(markdown: str, today: date) -> dict[str, list[_PendingNotice]]:
-    """旧版清单只有课程链接和类别可辨认公告。已勾选的事件仅用来识别同日场次。"""
+    """已勾选行用于区分同名、不同日期的旧记录，不要求它们继续出现。"""
     _, begin, rest = markdown.partition(_BLOCK_BEGIN)
     managed, end, _ = rest.partition(_BLOCK_END)
     if not begin or not end:
@@ -812,16 +1373,30 @@ def _pending_announcements(markdown: str, today: date) -> dict[str, list[_Pendin
     for block in re.split(r"(?m)(?=^- \[)", managed):
         line, _, detail = block.partition("\n")
         box = _CHECKBOX_LINE_RE.match(line)
-        if not box or _CONTENT_MARK.search(line.rstrip()):
-            continue
-        if re.search(r"^  - 来源 · ", detail, re.M):
+        if not box:
             continue
         body = box["body"].rstrip()
         checked = box["mark"].lower() == "x"
+        tag = _CONTENT_MARK.search(body)
+        if tag:
+            body = body[: tag.start()].rstrip()
         row = _COURSE_ROW.fullmatch(_RELATIVE_TIME_RE.sub("", body, count=1))
-        if not row or not (kind := _NOTICE_KINDS.get(row["badge"])):
+        if not row or (tag and tag[1] != row["id"]):
             continue
-        if checked and kind not in _EVENT_KINDS:
+        # 公告归并到 To Do、正文或成绩后，来源标识和类别可能变化。先核对冲突依据。
+        stamps = _conflict_dates(detail, "announcement")
+        if len(stamps) > 1:
+            title = _notice_title("assignment", _ALIAS_NOTE_RE.sub("", row["title"]))
+            pending.setdefault(row["id"], []).extend(
+                _PendingNotice(
+                    "assignment", title, frozenset(), d, checked, bool(t), seconds=len(t) > 5
+                )
+                for d, t in stamps
+            )
+            continue
+        if tag or re.search(r"^  - 来源 · ", detail, re.M):
+            continue
+        if not (kind := _NOTICE_KINDS.get(row["badge"])):
             continue
         try:
             day = date.fromisoformat(row["day"])
@@ -881,6 +1456,10 @@ class _SavedTask:
     checked: bool
     event: bool = False
 
+    @property
+    def grade_only(self) -> bool:
+        return self.key.startswith(_GRADE_KEY_PREFIX)
+
 
 def _manual_task(body: str) -> _SavedTask | None:
     """兼容旧手写完成行。缺失课程 ID 时，仅有明确日期才有可能匹配。"""
@@ -915,7 +1494,8 @@ def _saved_checks(markdown: str) -> tuple[list[_SavedTask], set[str], set[str]]:
         ):
             rows.append(task)
     active = ""
-    for line in managed.splitlines():
+    lines = managed.splitlines()
+    for index, line in enumerate(lines):
         if active and line.startswith("  - "):
             if line.startswith("  - **待核对**") and _CHECK_REVIEW in line:
                 pending.add(active)
@@ -939,6 +1519,8 @@ def _saved_checks(markdown: str) -> tuple[list[_SavedTask], set[str], set[str]]:
         if not row or (tag and tag[1] != row["id"]):
             continue
         active = tag[0] if tag else signature
+        if not tag and index + 1 < len(lines) and lines[index + 1].rstrip() == _GRADE_ONLY_LINE:
+            active = _GRADE_KEY_PREFIX + signature
         rows.append(
             _SavedTask(
                 active,
@@ -954,12 +1536,15 @@ def _saved_checks(markdown: str) -> tuple[list[_SavedTask], set[str], set[str]]:
 
 
 def _check_key(item: DueItem) -> str:
-    return _content_marker(item) or _item_signature(item)
+    if marker := _content_marker(item):
+        return marker
+    signature = _item_signature(item)
+    return _GRADE_KEY_PREFIX + signature if item.sources == ("grades",) else signature
 
 
 def _can_migrate_check(row: _SavedTask, item: DueItem, course_ids: set[str]) -> bool:
     """仅迁移能核对日期的旧勾选。已带内容 ID 的任务只认原 ID。"""
-    if _CONTENT_MARK.fullmatch(row.key) or item.date_conflict:
+    if row.grade_only or _CONTENT_MARK.fullmatch(row.key) or item.date_conflict:
         return False
     try:
         day = date.fromisoformat(row.day)
@@ -967,6 +1552,11 @@ def _can_migrate_check(row: _SavedTask, item: DueItem, course_ids: set[str]) -> 
         return False
     if item.due_date != day and not (
         not item.due_date and item.due_window and item.due_window[0] <= day <= item.due_window[1]
+    ):
+        return False
+    # 评分行按名字匹配，不能独自证明新入口就是旧 To Do。
+    if "grades" in item.sources and not any(
+        e.source != "grades" and e.day == day for e in dates_for(item)
     ):
         return False
     if row.course_id:
@@ -991,7 +1581,9 @@ def _restore_checks(courses: list[Course], items: list[DueItem], previous: str) 
     candidates: dict[tuple[str, str], list[DueItem]] = defaultdict(list)
     for item in items:
         candidates[item.course_code, _task_title(_escape_markdown(item.title))].append(item)
-    old_titles = Counter((r.course_id, r.code, r.title) for r in rows if not r.event)
+    old_titles = Counter(
+        (r.course_id, r.code, r.title) for r in rows if not r.event and not r.grade_only
+    )
     for row in rows:
         if not row.checked:
             continue
@@ -1008,6 +1600,7 @@ def _restore_checks(courses: list[Course], items: list[DueItem], previous: str) 
         if (
             row.course_id
             and ("project" in row.title or row.title.startswith("未命名提交 · "))
+            and not row.grade_only
             and not _CONTENT_MARK.fullmatch(row.key)
         ):
             for task in items:
@@ -1021,13 +1614,14 @@ def _restore_checks(courses: list[Course], items: list[DueItem], previous: str) 
                     pending.add(_check_key(task))
         matches = candidates[row.code, row.title]
         same = [t for t in matches if row.course_id == t.course_id] if row.course_id else matches
-        for item in same or matches:
+        tasks = [t for t in same if t.sources != ("grades",)]
+        for item in tasks or same or matches:
             key = _check_key(item)
             if key in old_keys or item.kind in _EVENT_KINDS:
                 # 用户明确取消的勾选优先于手写区和其他历史条目。
                 continue
             if (
-                len(same) == 1
+                len(tasks) == 1
                 and old_titles[row.course_id, row.code, row.title] == 1
                 and _can_migrate_check(row, item, courses_by_code[row.code])
             ):
@@ -1330,7 +1924,11 @@ def update_due_markdown(
             item = current.get((course, content_id))
             if item is None or old.reduced(item, merged=True):
                 return DueFileStatus.SKIPPED_INCOMPLETE
-    for course, expected in _pending_announcements(previous, today or date.today()).items():
+    day = today or date.today()
+    for course, todos in _pending_todos(previous, day).items():
+        if todos.missing(course, items) or todos.missing_mixed(course, items):
+            return DueFileStatus.SKIPPED_INCOMPLETE
+    for course, expected in _pending_announcements(previous, day).items():
         if missing_announcements(course, expected, items, (event_changes or {}).get(course, ())):
             return DueFileStatus.SKIPPED_INCOMPLETE
     done = _restore_checks(courses, items, previous)
@@ -1363,6 +1961,9 @@ def update_due_markdown(
 __all__ = [
     "build_due_markdown",
     "display_date",
+    "content_task_title",
+    "grade_title_key",
+    "grade_title_keys",
     "kind_label",
     "merge_due_items",
     "merge_grade_deadlines",

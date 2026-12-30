@@ -732,6 +732,84 @@ def _read_deadline(source: str, body: str) -> DueItem:
 
 @pytest.mark.parametrize("source", ["announcement", "content"])
 @pytest.mark.parametrize(
+    "suffix",
+    [
+        ". The deadline for Assignment 1 will not be extended to December 29, 2026.",
+        ". Assignment 1 will not be extended to December 29 at 18:00.",
+        ". The deadline has not been moved to December 29 at 18:00.",
+        ". We will not extend the deadline for Assignment 1 to December 29.",
+        " despite the lecture being moved to December 29 at 18:00.",
+        "并不会延期至12月29日18:00。",
+        " and will not be extended to December 29 at 18:00.",
+        ". The deadline may be extended to December 29 at 18:00.",
+        " even though the lecture on Assignment 1 has been moved to December 29 at 18:00.",
+        " because the tutorial has moved to December 29 at 18:00.",
+        ". Feedback on your submission will be available on December 29 at 8pm.",
+        " and feedback on your submission will be published on December 29 at 8pm.",
+        "。作业截止时间不会延期至12月29日18:00。",
+        "，不延期至12月29日18:00。",
+        "，但当天的讲座改至12月29日18:00。",
+        "。作业提交反馈将于12月29日20:00公布。",
+    ],
+)
+def test_unrelated_or_unconfirmed_change_keeps_deadline(source, suffix):
+    original = "Assignment 1 is due December 27, 2026 at 17:00"
+    item = _read_deadline(source, original + suffix)
+    assert (item.due_date, item.due_time) == (date(2026, 12, 27), "17:00")
+    assert not item.date_conflict and not item.needs_review
+    [stamp] = item.deadline_evidence
+    assert "17:00" in stamp.text and (stamp.day, stamp.time) == (item.due_date, item.due_time)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The deadline for Assignment 1 will not be extended to December 29, 2026.",
+        "Feedback on your submission will be available on December 29 at 8pm.",
+        "We will release feedback on your submission on December 29.",
+        "作业提交反馈将于12月29日20:00公布。",
+    ],
+)
+def test_non_deadline_date_does_not_create_a_task(text):
+    notice = {"title": "Assignment 1", "body": text}
+    assert not parse_announcement_due_items([notice], _COURSE, today=_TODAY)
+    entry = ContentEntry(_COURSE.bb_id, "_2_1", "Assignment 1", text, "https://example.invalid/")
+    assert not parse_content_tasks([entry], _COURSE, today=_TODAY)
+    [native] = parse_content_tasks(
+        [replace(entry, icon_alt="Veriguide Assignment")], _COURSE, today=_TODAY
+    )
+    assert native.due_date is None and native.needs_review
+
+
+def test_no_extension_does_not_remove_a_submission_without_a_date():
+    text = "Please submit your report as the deadline will not be extended to December 29."
+    entry = ContentEntry(_COURSE.bb_id, "_2_1", "Assignment 1", text, "https://example.invalid/")
+    [item] = parse_content_tasks([entry], _COURSE, today=_TODAY)
+    assert item.needs_review and item.due_date is None and not item.due_time
+
+
+@pytest.mark.parametrize("source", ["announcement", "content"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Assignment 1 due December 27 at 17:00. This has now been moved to December 29 at 18:00.",
+        "Assignment 1 due December 27 at 17:00. The deadline has been extended to December 29 at 18:00. It will not be extended to December 30.",
+        "Feedback on your submission will be available December 27. Assignment 1 is due December 29 at 18:00.",
+        "Please submit your peer feedback by December 29 at 18:00.",
+        "Feedback on your submission will be available on December 30. Due December 29 at 18:00.",
+        "Due December 29 at 18:00. The deadline will not be extended to December 30.",
+        "Your feedback on your submission will be due December 29 at 18:00.",
+    ],
+)
+def test_valid_change_or_feedback_delivery_keeps_its_own_date(source, body):
+    item = _read_deadline(source, body)
+    assert not item.needs_review and not item.date_conflict
+    [stamp] = item.deadline_evidence
+    assert stamp.day == date(2026, 12, 29) and stamp.time == "18:00" and "29" in stamp.text
+
+
+@pytest.mark.parametrize("source", ["announcement", "content"])
+@pytest.mark.parametrize(
     ("body", "clock"),
     [
         (

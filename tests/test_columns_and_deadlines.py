@@ -27,6 +27,7 @@ from bb_sync.blackboard.retry import PageReader, TransientReadError
 from bb_sync.blackboard.status import GRADEBOOK_PATH
 from bb_sync.core import due, service
 from bb_sync.core.column_plan import plan_columns
+from bb_sync.core.content_tasks import parse_content_tasks
 from bb_sync.core.deadline_time import resolve_deadline
 from bb_sync.core.errors import AuthError, NetworkError, UsageError
 from conftest import file_snapshot, native_assignment, paper_entry, raise_timeout
@@ -381,6 +382,266 @@ def test_grades_explicit_empty_and_totals_only():
     assert (
         read_grade_deadlines(_deadline_page([["Weighted Total", ""], ["Total", ""]]), _COURSE) == []
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "activity"),
+    [
+        ("Report", "Due: No Due Date"),
+        ("report", ""),
+        ("TST1001_Report", "Last Activity: Dec 28, 2026"),
+    ],
+)
+def test_undated_grade_counts_for_title_matching_only(name, activity):
+    page = _deadline_page([[name, activity], ["Report", "Due: Dec 27, 2026"]])
+    rows = read_grade_deadlines(page, _COURSE)
+    assert len(rows) == 1 and "grade_title_ambiguous" not in rows[0][1].as_dict()
+    native = DueItem(_COURSE.bb_id, _COURSE.code, _COURSE.title, "Report", None, content_id="_2_1")
+    untouched, separate = due.merge_grade_deadlines(_COURSE, [native], rows)
+    assert untouched == native
+    assert not separate.content_id and separate.sources == ("grades",)
+    assert separate.due_date == DAY and "同名" in "".join(separate.review_reasons)
+
+
+@pytest.mark.parametrize(
+    "raw", ["TST1001期末论文", "期末论文提交入口", "TST1001期末论文：提交入口"]
+)
+@pytest.mark.parametrize("other", ["Due: None", "Due: Dec 28, 2026"])
+def test_grade_display_alias_blocks_binding_even_if_only_one_row_has_a_date(raw, other):
+    [native] = parse_content_tasks([native_assignment(_COURSE, title=raw)], _COURSE)
+    assert native.title == "期末论文"
+    rows = read_grade_deadlines(
+        _deadline_page([["期末论文", "Due: Dec 27, 2026"], [raw, other]]), _COURSE
+    )
+    assert len(rows) == (1 if other == "Due: None" else 2)
+    assert all(e.grade_title_ambiguous for _, e in rows)
+    unchanged, *manual = due.merge_grade_deadlines(_COURSE, [native], rows)
+    assert unchanged == native and unchanged.due_date is None
+    assert [t.title for t in manual] == [name for name, _ in rows]
+    assert all(not t.content_id and "同名" in "".join(t.review_reasons) for t in manual)
+
+
+@pytest.mark.parametrize("grade", ["TST1001期末论文提交入口", "期末论文"])
+def test_grade_matches_unique_native_original_or_display_title(grade):
+    raw = "TST1001期末论文提交入口"
+    [native] = parse_content_tasks([native_assignment(_COURSE, title=raw)], _COURSE)
+    rows = read_grade_deadlines(_deadline_page([[grade, "Due: Dec 27, 2026"]]), _COURSE)
+    [bound] = due.merge_grade_deadlines(_COURSE, [native], rows)
+    assert bound.content_id == native.content_id and bound.title == "期末论文"
+    assert bound.due_date == DAY and "grades" in bound.sources
+
+
+@pytest.mark.parametrize("grade", ["TST1001期末论文", "期末论文"])
+def test_grade_cannot_choose_between_prefixed_todo_and_native(grade):
+    [native] = parse_content_tasks([native_assignment(_COURSE, title="期末论文")], _COURSE)
+    todo = DueItem(_COURSE.bb_id, _COURSE.code, _COURSE.title, "TST1001期末论文", None)
+    tasks = due.merge_due_items([todo], [], [native])
+    rows = read_grade_deadlines(_deadline_page([[grade, "Due: Dec 27, 2026"]]), _COURSE)
+    first, second, candidate = due.merge_grade_deadlines(_COURSE, tasks, rows)
+    assert [first, second] == tasks
+    assert (
+        candidate.sources == ("grades",) and candidate.due_date == DAY and not candidate.content_id
+    )
+
+
+def test_grade_display_alias_without_exact_native_name_cannot_supply_a_date():
+    [native] = parse_content_tasks([native_assignment(_COURSE, title="期末论文")], _COURSE)
+    rows = read_grade_deadlines(
+        _deadline_page([["期末论文提交入口", "Due: Dec 27, 2026"]]), _COURSE
+    )
+    unchanged, manual = due.merge_grade_deadlines(_COURSE, [native], rows)
+    assert unchanged == native and not unchanged.due_date
+    assert manual.title == "期末论文提交入口" and manual.due_date == DAY and not manual.content_id
+
+
+def test_grade_alias_rechecked_even_when_rows_have_no_duplicate_flag(tmp_path):
+    todo = DueItem(_COURSE.bb_id, _COURSE.code, _COURSE.title, "期末论文", DAY, sources=("todo",))
+    stamp = DeadlineEvidence("grades", DAY, "Due: Dec 27, 2026")
+    rows = [("期末论文", stamp)]
+    items = due.merge_grade_deadlines(_COURSE, [todo], rows)
+    path = tmp_path / "due.md"
+    assert due.write_due_markdown(path, [_COURSE], items, today=DAY)
+    old = due.pending_todos(path)[_COURSE.bb_id]
+    assert not old.recheck_grades(_COURSE, rows)
+    rows.append(("TST1001期末论文提交入口", stamp))
+    first, second, third = due.merge_grade_deadlines(_COURSE, [todo], rows)
+    assert first == todo and second.sources == third.sources == ("grades",)
+    assert old.recheck_grades(_COURSE, rows)
+
+
+@pytest.mark.parametrize("namesake", ["TST1001_Assignment 1", "TST1001_Assignment 1提交入口"])
+def test_grade_redraw_cannot_replace_undated_namesake_with_another_row(namesake):
+    page = _deadline_page(None)
+    record = ["HW 1", "Due: Dec 27, 2026"]
+    first = [record, [namesake, "Due: None"]]
+    page.evaluate.side_effect = chain([first], repeat([record, ["Essay", ""]]))
+    reader = PageReader(page)
+    with pytest.raises(TransientReadError):
+        reader.read(read_grade_deadlines, _COURSE)
+    assert reader.retries == 1
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize("case", ["manual", "same_name", "unique"])
+def test_grade_title_must_be_unique_before_skipping_detail(
+    command, case, cli, courses, native_deadlines, monkeypatch, tmp_path
+):
+    api, detail = native_deadlines
+    [column] = api.return_value
+    if case == "manual":
+        detail.return_value = None
+        # 原生作业无日期，另一个手工评分项有截止日期。
+        api.return_value = [
+            replace(column, due_at=None, raw=""),
+            replace(column, column_id="_99_1", content_id=""),
+        ]
+    name = "HW 2" if case == "unique" else "CSC5010_HW 1"
+    page = _deadline_page([["Assignment 1", "Due: Dec 27, 2026"], [name, "Due: None"]])
+    monkeypatch.setattr(
+        service.deadlines,
+        "read_grade_deadlines",
+        lambda p, c: read_grade_deadlines(page, c) if c == courses[0] else [],
+    )
+    result = cli(["--json", command, "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    coverage = data["due_coverage"][0]
+    assert data["due_complete"] and coverage["grade_dates"] == 1
+    items = data["items" if command == "due" else "due_items"]
+    if case != "unique":
+        assert detail.call_count == 1 and coverage["columns_used"] == 0
+        assert len(items) == 2
+        native = next(i for i in items if i["content_id"])
+        separate = next(i for i in items if not i["content_id"])
+        assert "grades" not in native["sources"]
+        assert native["due_date"] == (None if case == "manual" else "2026-12-27")
+        assert separate["due_date"] == "2026-12-27" and separate["needs_review"]
+    else:
+        assert detail.call_count == 0 and coverage["columns_used"] == 1
+        [item] = items
+        assert item["due_time"] == "23:59" and not item["needs_review"]
+
+
+def _seed_grade_and_todo(path, courses, title, rows, checked=""):
+    """用真实清单格式保留同一课程的 To Do 和独立评分行。"""
+    course = courses[0]
+    todo = scraper.parse_due_entries([{"title": title, "due_text": "Due: Dec 27, 2026"}], course)
+    grades = read_grade_deadlines(_deadline_page(rows), course)
+    tasks = due.merge_grade_deadlines(course, todo, grades)
+    assert len(tasks) == 2 and tasks[1].sources == ("grades",)
+    assert due.write_due_markdown(path, courses, tasks)
+    if checked:
+        text = path.read_text(encoding="utf-8")
+        [line] = [s for s in text.splitlines() if s.startswith("- [ ] **") and checked in s]
+        path.write_text(text.replace(line, line.replace("[ ]", "[x]", 1)), encoding="utf-8")
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize("native_name", ["Final Paper", "CSC5010期末论文-提交入口", ""])
+def test_manual_grade_cannot_supply_native_date_or_check(
+    command, native_name, cli, courses, native_deadlines, fixed_scan_day, monkeypatch, tmp_path
+):
+    """手工评分项与 Content 原名完全相同，原生评分行另有名称或未在成绩页显示。"""
+    course = courses[0]
+    entry = native_assignment(course, title=f"{course.code}期末论文提交入口")
+    rows = [[entry.title, "Due: Dec 27, 2026"]]
+    path = tmp_path / "due.md"
+    _seed_grade_and_todo(path, courses, "期末论文", rows, " — 期末论文")
+
+    if native_name:
+        rows.append([native_name, "Due: No Due Date"])
+    monkeypatch.setattr(
+        deadlines,
+        "read_grade_deadlines",
+        lambda p, c: read_grade_deadlines(_deadline_page(rows), c) if c == course else [],
+    )
+    monkeypatch.setattr(
+        service.content,
+        "scan_content_tree",
+        lambda p, c, **kw: ContentScan(entries=[entry] if c == course else [], pages=1),
+    )
+    api, detail = native_deadlines
+    page = _columns_page(
+        {
+            "courseId": course.bb_id,
+            "id": "_50_1",
+            "contentId": entry.content_id,
+            "name": native_name or "Final Paper",
+            "dueDate": None,
+        },
+        {
+            "courseId": course.bb_id,
+            "id": "_99_1",
+            "name": entry.title,
+            "dueDate": "2026-12-27T15:59:00.000Z",
+        },
+    )
+    api.return_value = read_columns(page, course)
+    detail.return_value = read_detail_deadline(_deadline_page([]), course, entry.content_id)
+    result = cli(["--json", command, "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    coverage = data["due_coverage"][0]
+    assert data["due_complete"] and coverage["columns_status"] == "inconsistent"
+    assert detail.call_count == 1 and coverage["detail_dates"] == 0
+    items = data["items" if command == "due" else "due_items"]
+    [native] = [i for i in items if i["content_id"] == entry.content_id]
+    assert native["due_date"] is None and native["sources"] == ["content"]
+    [manual] = [i for i in items if i["sources"] == ["grades"]]
+    assert manual["due_date"] == "2026-12-27" and manual["needs_review"]
+    [line] = [s for s in path.read_text(encoding="utf-8").splitlines() if entry.content_id in s]
+    assert line.startswith("- [ ] ")
+
+
+@pytest.mark.parametrize("command", ["due", "run"])
+@pytest.mark.parametrize("case", ["missing", "restored", "present", "checked"])
+def test_independent_grade_survives_todo_migration(
+    command, case, cli, courses, native_deadlines, fixed_scan_day, monkeypatch, tmp_path
+):
+    """27 日的 To Do 迁移到原生入口时，不能顺带抹掉 28 日的独立成绩行。"""
+    course = courses[0]
+    path = tmp_path / "due.md"
+    title = "Assignment 1"
+    manual = [title, "Due: Dec 28, 2026"]
+    checked = "2026-12-28" if case == "checked" else ""
+    _seed_grade_and_todo(path, courses, title, [manual, [title, "Due: None"]], checked)
+    before = file_snapshot(path)
+    api, _ = native_deadlines
+    [column] = api.return_value
+    api.return_value.append(
+        replace(
+            column,
+            column_id="_99_1",
+            content_id="",
+            due_at=column.due_at.replace(day=28),
+            raw="2026-12-28T15:59:00.000Z",
+        )
+    )
+    native = [title, "Due: Dec 27, 2026"]
+    full = [native, manual]
+    page = _deadline_page(full if case == "present" else [native])
+
+    def grades(p, c):
+        if c != course:
+            return []
+        if case == "restored" and page.goto.called:
+            page.evaluate.return_value = full
+        return read_grade_deadlines(page, c)
+
+    monkeypatch.setattr(deadlines, "read_grade_deadlines", grades)
+    result = cli(["--json", command, "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    data = result.json()
+    assert page.goto.call_count == (2 if case in {"missing", "restored"} else 1)
+    if case == "missing":
+        assert not data["due_complete"] and data["due_file_status"] == "skipped_incomplete"
+        assert not data["due_coverage"][0]["grades_ok"] and file_snapshot(path) == before
+    else:
+        assert data["due_complete"] and data["due_file_status"] == "written"
+        text = path.read_text(encoding="utf-8")
+        assert column.content_id in text and "**2026-12-27**" in text
+        assert ("**2026-12-28**" in text) == (case != "checked")
+        assert "- [x] **" not in text
 
 
 def test_grades_late_batch_after_network_timeout():
