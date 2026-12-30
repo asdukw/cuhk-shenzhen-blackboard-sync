@@ -16,7 +16,7 @@ import pytest
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from bb_sync.blackboard import scraper
+from bb_sync.blackboard import scraper, todos
 from bb_sync.blackboard.content import scan_content_tree
 from bb_sync.blackboard.models import (
     BASE,
@@ -65,6 +65,12 @@ if sys.argv[2] == "True":
     from bb_sync.blackboard import scraper
 else:
     from bb_sync.blackboard import scraper, content
+from bb_sync.blackboard import announcement_tasks, announcements, portal, todos
+assert scraper.IncompleteDueError is todos.IncompleteDueError
+assert scraper.scrape_due_items is todos.scrape_due_items
+assert scraper.scrape_courses is portal.scrape_courses
+assert scraper.scrape_announcement_entries is announcements.scrape_announcement_entries
+assert scraper.parse_announcement_due_items is announcement_tasks.parse_announcement_due_items
 assert scraper.find_files is content.find_files
 assert scraper.collect_menu_links is content.collect_menu_links
 """
@@ -1018,7 +1024,7 @@ def test_lazy_group_clicked_at_most_once_across_retries(blocked):
     assert [item.title for item in captured.value.items] == ["Report"]
     button.hover.assert_called_once_with(timeout=500)
     page.evaluate.assert_called_once_with(
-        scraper._COLLAPSED_GROUP, [_HOME, "dueView", [], page.evaluate_handle.return_value]
+        todos._COLLAPSED_GROUP, [_HOME, "dueView", [], page.evaluate_handle.return_value]
     )
     button.click.assert_not_called()
 
@@ -1037,7 +1043,7 @@ def test_expansion_rechecks_the_original_button_after_hover(after_hover):
         page.evaluate.return_value = False
     attempted: set[str] = set()
     with pytest.raises(NetworkError) if after_hover == "redirect" else nullcontext():
-        scraper._expand_due_group(page, _COURSE, "dueView", attempted)
+        todos._expand_due_group(page, _COURSE, "dueView", attempted)
     assert attempted == {"future"}
     button.hover.assert_called_once_with(timeout=500)
     assert page.evaluate.call_count == int(after_hover == "changed")
@@ -1099,7 +1105,7 @@ def test_rechecking_pending_todo_keeps_expanded_group(tmp_path):
     assert reader.retries == 1 and page.goto.call_count == 1
     button.hover.assert_called_once_with(timeout=500)
     page.evaluate.assert_called_once_with(
-        scraper._COLLAPSED_GROUP, [_HOME, "dueView", [], page.evaluate_handle.return_value]
+        todos._COLLAPSED_GROUP, [_HOME, "dueView", [], page.evaluate_handle.return_value]
     )
     button.click.assert_not_called()
 

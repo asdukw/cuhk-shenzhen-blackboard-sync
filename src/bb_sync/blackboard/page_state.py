@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import time
+from functools import cache
+from importlib.resources import files
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page
@@ -53,6 +56,13 @@ _LIST_STATE = """
 def list_snapshot(script: str) -> str:
     """在同一次 DOM 取样中判断首屏和空提示，避免跨帧拼接。"""
     return "arg => {" + _LIST_STATE + "return (" + script + ")(arg);}"
+
+
+@cache
+def snapshot_script(name: Literal["todo_snapshot.js", "announcement_entries.js"]) -> str:
+    """首次采集时才读随包分发的箭头函数，首屏与空提示仍在同一帧取样。"""
+    resource = files("bb_sync.blackboard") / "js" / name
+    return list_snapshot(resource.read_text(encoding="utf-8"))
 
 
 def check_module_location(page: Page, course: Course | None = None) -> None:

@@ -16,7 +16,7 @@ from time import monotonic
 import pytest
 from playwright.sync_api import Browser, Page, Route, sync_playwright
 
-from bb_sync.blackboard import scraper
+from bb_sync.blackboard import scraper, todos
 from bb_sync.blackboard.content import scan_content_tree
 from bb_sync.blackboard.models import ANNOUNCEMENT_URL, BASE, PORTAL_COURSES, Course
 from bb_sync.blackboard.retry import TransientReadError
@@ -519,6 +519,25 @@ def _paper(number: int, body: str = "") -> str:
     </li>"""
 
 
+def test_announcement_markdown_preserves_breaks_lists_and_links(page: Page, pages: _Pages) -> None:
+    """运行随包脚本，检查换行转义、列表续行缩进和相对链接解析。"""
+    pages[ANNOUNCEMENT_URL] = (
+        '<ul id="announcementList"><li><h3>课程提醒</h3>'
+        '<div class="details"><p>December 10, 2098</p><div class="vtbegenerated">'
+        '<p>第一行<br>第二行</p><ol start="3"><li>阅读'
+        '<a href="/webapps/guide?part=1&amp;lang=zh">课程说明</a><br>续行</li>'
+        "<li>准备报告</li></ol><ul><li>附录</li></ul></div></div>"
+        '<div class="announcementInfo"><p>教师</p><p>Posted to: TST1001</p></div></li></ul>'
+    )
+    [entry] = scraper.scrape_announcement_entries(page)
+    assert entry["posted_by"] == "教师\nPosted to: TST1001"
+    assert entry["body_markdown"] == (
+        "第一行\n第二行\n\n"
+        f"3. 阅读[课程说明]({BASE}/webapps/guide?part=1&lang=zh)\n   续行\n"
+        "4. 准备报告\n\n- 附录"
+    )
+
+
 @pytest.mark.parametrize(
     "kept,lost",
     [
@@ -745,7 +764,7 @@ def test_ambiguous_expansion_is_skipped(page: Page, pages: _Pages, change: str) 
         + "}"
     )
     attempted: set[str] = set()
-    scraper._expand_due_group(page, Course("_1_1", "TST1001"), "dueView", attempted)
+    todos._expand_due_group(page, Course("_1_1", "TST1001"), "dueView", attempted)
     assert not attempted
     assert page.locator("body").get_attribute("data-clicked") is None
     assert page.url == _HOME
@@ -780,9 +799,9 @@ def test_group_changed_during_hover(page: Page, pages: _Pages, change: str):
         + "});}"
     )
     attempted: set[str] = set()
-    scraper._expand_due_group(page, Course("_1_1", "TST1001"), "dueView", attempted)
+    todos._expand_due_group(page, Course("_1_1", "TST1001"), "dueView", attempted)
     assert "future" in attempted
-    scraper._expand_due_group(page, Course("_1_1", "TST1001"), "dueView", attempted)
+    todos._expand_due_group(page, Course("_1_1", "TST1001"), "dueView", attempted)
     assert page.locator("body").get_attribute("data-clicks") == "0"
 
 
