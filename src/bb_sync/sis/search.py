@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -69,6 +70,14 @@ class _Detail:
     section: Section
 
 
+def _course_pattern(code: CourseCode) -> re.Pattern[str]:
+    """结果与详情可显示 ``MDS5111``、``MDS 5111`` 或 ``MDS-5111``，不能串到 ``MDS5111A``。"""
+    return re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(code.subject)}[\s-]*{re.escape(code.number)}(?![A-Za-z0-9])",
+        re.I,
+    )
+
+
 class SisSearch:
     """SIS Class Search 表单交互与课程详情抓取器。"""
 
@@ -89,26 +98,36 @@ class SisSearch:
                     raise
         return False
 
+    @staticmethod
+    def _advance_search_form(frame: Frame, clicked: set[str]) -> None:
+        """只读导航一次只触发一个动作，旧帧上的同一按钮可能在切换期间一直可见。"""
+        for selector in (BACK_TO_RESULTS, NEW_SEARCH, MODIFY_SEARCH):
+            control = frame.locator(selector)
+            if not control.count():
+                continue
+            if selector in clicked:
+                return
+            clicked.add(selector)
+            try:
+                control.first.click(timeout=5000)
+            except (PWTimeout, PWError):
+                # 旧帧已失效才允许替换帧接手；普通超时仍须等待，不能据此重复点击。
+                if frame.is_detached():
+                    clicked.discard(selector)
+                raise
+            return
+
     def wait_for_form(self, timeout_ms: int = 20000) -> Frame:
         """等待（或自动点回）Class Search 查询表单所在 iframe。"""
         deadline = time.monotonic() + timeout_ms / 1000
+        clicked: set[str] = set()
         while time.monotonic() < deadline:
             frame = self._session.frame()
             if frame is not None:
                 try:
                     if frame.locator(CATALOG_INPUT).count():
                         return frame
-                    if frame.locator(BACK_TO_RESULTS).count() and self.click_back_to_results(frame):
-                        self._session.page.wait_for_timeout(500)
-                        continue
-                    if frame.locator(NEW_SEARCH).count():
-                        frame.locator(NEW_SEARCH).first.click(timeout=5000)
-                        self._session.page.wait_for_timeout(500)
-                        continue
-                    if frame.locator(MODIFY_SEARCH).count():
-                        frame.locator(MODIFY_SEARCH).first.click(timeout=5000)
-                        self._session.page.wait_for_timeout(500)
-                        continue
+                    self._advance_search_form(frame, clicked)
                 except (PWTimeout, PWError) as exc:
                     if is_target_closed(exc):
                         raise
@@ -118,46 +137,97 @@ class SisSearch:
             "SIS 页面可能改版；先加 --headed --keep-open 观察",
         )
 
-    def wait_for_results(self, code: CourseCode, *, timeout_ms: int = 18000) -> Frame:
-        """等待指定课程的搜索结果列表渲染完成。"""
-
-        def _probe() -> Frame | None:
+    def wait_for_results(
+        self,
+        code: CourseCode,
+        *,
+        expected: list[str] | None = None,
+        timeout_ms: int = 18000,
+    ) -> tuple[Frame, list[str]]:
+        """同一帧内核对结果区的课程号和教学班，避免把上一门课的链接当成本课。"""
+        pattern = _course_pattern(code)
+        previous: list[str] | None = None
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
             frame = self._session.frame()
-            if frame is None:
-                return None
-            has_links = frame.locator(SECTION_ANCHORS).count() > 0
-            has_results = "The following classes match" in clean_text(
-                frame.locator("body").inner_text()
+            current: list[str] | None = None
+            if frame is not None:
+                try:
+                    snapshot = frame.eval_on_selector_all(
+                        SECTION_ANCHORS,
+                        """els => ({
+                            body: document.body?.innerText || '',
+                            labels: els.map(e => (e.innerText || '').trim())
+                        })""",
+                    )
+                    if isinstance(snapshot, dict):
+                        # 过滤条件也有课程号，不能把它用作结果列表已更新的凭据。
+                        _, _, results = clean_text(str(snapshot.get("body", ""))).partition(
+                            "The following classes match"
+                        )
+                        raw_labels = snapshot.get("labels")
+                        labels = (
+                            [clean_text(str(label)) for label in raw_labels]
+                            if isinstance(raw_labels, list)
+                            else []
+                        )
+                        if labels and all(labels) and pattern.search(results):
+                            # 初次读取等到连续两次一致，回到列表后核对已知班次及其顺序。
+                            if labels == (expected if expected is not None else previous):
+                                return frame, labels
+                            current = labels
+                except (PWTimeout, PWError) as exc:
+                    if is_target_closed(exc):
+                        raise
+            previous = current
+            self._session.page.wait_for_timeout(300)
+        if expected is not None:
+            raise SisError(
+                "返回搜索结果后找不到原教学班列表",
+                "先加 --headed --keep-open 观察页面",
             )
-            return frame if (has_links and has_results) else None
-
-        return self._session.poll(
-            _probe,
-            timeout_ms=timeout_ms,
-            interval_ms=300,
-            timeout_error=NotFoundError(
-                f"SIS 没有返回 {code.code} 的课程结果",
-                "检查 --term、--career 和课程代码；也可加 --headed --keep-open 查看页面",
-            ),
+        raise NotFoundError(
+            f"SIS 没有返回 {code.code} 的课程结果",
+            "检查 --term、--career 和课程代码；也可加 --headed --keep-open 查看页面",
         )
 
-    def wait_for_detail(self, timeout_ms: int = 20000) -> Frame:
-        """等待 Class Detail 页面标题元素出现。"""
-
-        def _probe() -> Frame | None:
+    def wait_for_detail(
+        self,
+        code: CourseCode | None = None,
+        heading: SectionHeading | None = None,
+        *,
+        timeout_ms: int = 20000,
+    ) -> Frame:
+        """等待 Class Detail 页面并按需校验目标课程与班次，防止旧结果串台。"""
+        pattern = _course_pattern(code) if code is not None else None
+        section_re = (
+            re.compile(rf"\b{re.escape(heading.section)}\b", re.I) if heading is not None else None
+        )
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
             frame = self._session.frame()
-            if frame is not None and frame.locator(DETAIL_TITLE).count():
-                return frame
-            return None
-
-        return self._session.poll(
-            _probe,
-            timeout_ms=timeout_ms,
-            interval_ms=300,
-            timeout_error=SisError(
-                "SIS 没有打开 Class Detail 页面",
+            if frame is not None:
+                try:
+                    title = self._text(frame, DETAIL_TITLE)
+                    if title:
+                        if pattern is None or heading is None or section_re is None:
+                            return frame
+                        if pattern.match(title) and section_re.search(title):
+                            number = self._text(frame, DETAIL_CLASS_NUMBER)
+                            if not number or number == heading.class_number:
+                                return frame
+                except (PWTimeout, PWError) as exc:
+                    if is_target_closed(exc):
+                        raise
+            self._session.page.wait_for_timeout(300)
+        if code is not None and heading is not None:
+            raise SisError(
+                f"SIS 没有打开 {code.code} {heading.section} 的 Class Detail 页面",
                 "先加 --headed --keep-open 观察页面",
-            ),
+            )
+        raise SisError(
+            "SIS 没有打开 Class Detail 页面",
+            "先加 --headed --keep-open 观察页面",
         )
 
     def wait_for_sections(self, count: int, *, timeout_ms: int = 15000) -> Frame:
@@ -186,8 +256,8 @@ class SisSearch:
         term_value: str,
         career_value: str,
         code: CourseCode,
-    ) -> Frame:
-        """填写并提交 Class Search 表单，返回结果页所在 iframe。"""
+    ) -> tuple[Frame, list[str]]:
+        """填写并提交 Class Search 表单，返回结果页所在 iframe 与稳定教学班标签列表。"""
         try:
             frame.select_option(TERM_SELECT, term_value)
             frame.select_option(SUBJECT_SELECT, code.subject)
@@ -206,7 +276,6 @@ class SisSearch:
                 "SIS 搜索表单提交失败",
                 "先加 --headed --keep-open 观察页面；SIS 页面可能改版",
             ) from exc
-        self._session.page.wait_for_timeout(800)
         return self.wait_for_results(code)
 
     @staticmethod
@@ -268,21 +337,12 @@ class SisSearch:
         """查询单门课程的全部教学班详情。"""
         self._session.console.log(f"[sis] 查询 {code.code} ...")
         frame = self.wait_for_form()
-        frame = self.search(
+        frame, labels = self.search(
             frame,
             term_value=term_value,
             career_value=career_value,
             code=code,
         )
-        labels = frame.eval_on_selector_all(
-            SECTION_ANCHORS,
-            "els => els.map(e => (e.innerText || '').trim()).filter(Boolean)",
-        )
-        if not labels:
-            raise NotFoundError(
-                f"SIS 没有返回 {code.code} 的教学班",
-                "检查 --term、--career 和课程代码",
-            )
 
         sections: list[Section] = []
         first_detail: _Detail | None = None
@@ -294,20 +354,19 @@ class SisSearch:
                     f"SIS 教学班标题结构异常：{raw_label!r}",
                     "先加 --headed --keep-open 观察页面",
                 ) from exc
-            frame = self.wait_for_sections(index + 1)
             frame.locator(SECTION_ANCHORS).nth(index).click()
-            detail = self._read_detail(self.wait_for_detail(), heading)
+            detail_frame = self.wait_for_detail(code, heading)
+            detail = self._read_detail(detail_frame, heading)
             if first_detail is None:
                 first_detail = detail
             sections.append(detail.section)
 
-            frame = self._session.frame()
-            if frame is None or not self.click_back_to_results(frame):
+            if not self.click_back_to_results(detail_frame):
                 raise SisError(
                     "SIS 详情页缺少返回搜索结果的入口",
                     "先加 --headed --keep-open 观察页面",
                 )
-            self._session.page.wait_for_timeout(400)
+            frame, _ = self.wait_for_results(code, expected=labels, timeout_ms=15000)
 
         if first_detail is None:
             raise NotFoundError(f"SIS 没有返回 {code.code} 的课程详情")

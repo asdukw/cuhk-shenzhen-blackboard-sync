@@ -300,7 +300,10 @@ def test_poll_propagates_target_closed_immediately_without_spinning() -> None:
 def test_search_wait_loops_propagate_target_closed_without_spinning() -> None:
     """Class Search 的全部 _wait_for_* 遇到断线应立刻抛出，绝不空转或错报。"""
     closed = TargetClosedError("closed")
-    broken_frame = _FakeFrame(default_locator=_FakeLocator(on_count=closed))
+    broken_frame = _FakeFrame(
+        default_locator=_FakeLocator(on_count=closed),
+        on_eval_all=closed,
+    )
     page = _FakePage(target_frame=broken_frame)
     search = SisSearch(_session(page))
     code = CourseCode(subject="MDS", number="5111")
@@ -354,7 +357,10 @@ def test_click_back_to_results_and_search_and_lookup_propagate_target_closed() -
 def test_cart_wait_loops_and_helpers_propagate_target_closed() -> None:
     """购物车与选课窗口的所有等待/表单/动作辅助函数都必须即时传播断线。"""
     closed = TargetClosedError("closed")
-    broken_frame = _FakeFrame(default_locator=_FakeLocator(on_count=closed))
+    broken_frame = _FakeFrame(
+        default_locator=_FakeLocator(on_count=closed),
+        on_eval_all=closed,
+    )
     page = _FakePage(
         target_frame=broken_frame,
         default_locator=_FakeLocator(on_count=closed),
@@ -667,3 +673,162 @@ def test_importing_sis_parsing_does_not_pull_in_playwright(tmp_path: Path) -> No
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == ""
+
+
+# ------------------------------------------------------------ 换帧核对与目标课程防串台
+
+
+def _mock_clock_page(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """用模拟时钟推进 SisSearch 轮询，保证换帧测试瞬间完成。"""
+    from unittest.mock import Mock
+
+    from bb_sync.sis import search as sis_search_mod
+
+    page = Mock(spec=Page)
+    elapsed_ms = 0
+
+    def advance(milliseconds: int) -> None:
+        nonlocal elapsed_ms
+        elapsed_ms += milliseconds
+        assert elapsed_ms <= 25_000
+
+    clock = Mock()
+    clock.monotonic.side_effect = lambda: elapsed_ms / 1000
+    monkeypatch.setattr(sis_search_mod, "time", clock)
+    page.wait_for_timeout.side_effect = advance
+    return page
+
+
+def _results_frame(course: str, labels: list[str] | None = None) -> Any:
+    from unittest.mock import Mock
+
+    frame = Mock(spec=Frame)
+    frame.eval_on_selector_all.return_value = {
+        "body": f"MDS5111 The following classes match your search criteria: {course}",
+        "labels": labels if labels is not None else ["L01-LEC (1124)"],
+    }
+    return frame
+
+
+def _detail_frame(title: str, number: str) -> Any:
+    from unittest.mock import Mock
+
+    from bb_sync.sis.search import DETAIL_CLASS_NUMBER, DETAIL_TITLE
+
+    frame = Mock(spec=Frame)
+
+    def locator(selector: str) -> Any:
+        value = {DETAIL_TITLE: title, DETAIL_CLASS_NUMBER: number}.get(selector, "")
+        control = Mock()
+        control.count.return_value = int(bool(value))
+        control.first.inner_text.return_value = value
+        return control
+
+    frame.locator.side_effect = locator
+    return frame
+
+
+@pytest.mark.parametrize("course_text", ["MDS 5111", "MDS-5111", "MDS5111"])
+def test_search_waits_for_target_course_across_frame_swap(
+    monkeypatch: pytest.MonkeyPatch, course_text: str
+) -> None:
+    """搜索结果换帧时必须跳过旧课程结果，直到目标课程连续两次稳定一致。"""
+    from unittest.mock import Mock
+
+    page = _mock_clock_page(monkeypatch)
+    form = Mock(spec=Frame)
+    current = _results_frame(course_text)
+    page.frame.side_effect = [_results_frame("MDS 5112"), None, current, current]
+
+    search = SisSearch(SisSession(page, Console(quiet=True), credentials=_creds()))
+    result, labels = search.search(
+        form, term_value="2620", career_value="TPG", code=CourseCode("MDS", "5111")
+    )
+    assert result is current
+    assert labels == ["L01-LEC (1124)"]
+    form.locator.return_value.click.assert_called_once()
+
+
+@pytest.mark.parametrize("stale", ["MDS5111A", "AMDS5111", "MDS5112", ""])
+def test_wait_for_results_ignores_stale_or_prefix_course_codes(
+    monkeypatch: pytest.MonkeyPatch, stale: str
+) -> None:
+    page = _mock_clock_page(monkeypatch)
+    page.frame.return_value = _results_frame(stale)
+    search = SisSearch(SisSession(page, Console(quiet=True), credentials=_creds()))
+    with pytest.raises(NotFoundError, match="MDS5111"):
+        search.wait_for_results(CourseCode("MDS", "5111"), timeout_ms=600)
+
+
+def test_wait_for_form_clicks_once_and_retries_only_when_frame_detached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from playwright.sync_api import TimeoutError as PWTimeout
+
+    from bb_sync.sis.search import CATALOG_INPUT, NEW_SEARCH
+
+    for detached in (True, False):
+        page = _mock_clock_page(monkeypatch)
+        old, replacement, form = (Mock(spec=Frame) for _ in range(3))
+        absent = Mock()
+        absent.count.return_value = 0
+        first, second, field = Mock(), Mock(), Mock()
+        for control in (first, second, field):
+            control.count.return_value = 1
+        old.locator.side_effect = lambda s, _f=first, _a=absent: _f if s == NEW_SEARCH else _a
+        replacement.locator.side_effect = lambda s, _s=second, _a=absent: (
+            _s if s == NEW_SEARCH else _a
+        )
+        form.locator.side_effect = lambda s, _fd=field, _a=absent: _fd if s == CATALOG_INPUT else _a
+        old.is_detached.return_value = detached
+        first.first.click.side_effect = (
+            PWError("Frame was detached") if detached else PWTimeout("slow")
+        )
+        page.frame.side_effect = [old, None, replacement, replacement, form]
+
+        search = SisSearch(SisSession(page, Console(quiet=True), credentials=_creds()))
+        assert search.wait_for_form() is form
+        first.first.click.assert_called_once()
+        assert second.first.click.call_count == int(detached)
+
+
+def test_wait_for_results_return_and_late_frame_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = _mock_clock_page(monkeypatch)
+    code = CourseCode("MDS", "5111")
+    first = _results_frame("MDS 5111", ["L01-LEC (1124)"])
+    updated = _results_frame("MDS 5111", ["L01-LEC (1124)", "L02-LEC (1125)"])
+    page.frame.side_effect = [first, None, first, updated, updated]
+
+    search = SisSearch(SisSession(page, Console(quiet=True), credentials=_creds()))
+    frame, labels = search.wait_for_results(code)
+    assert frame is updated
+    assert labels == ["L01-LEC (1124)", "L02-LEC (1125)"]
+
+    # 返回结果页时必须等回原来的教学班列表
+    page.frame.side_effect = [_results_frame("MDS5111", ["L02-LEC (1125)"]), first]
+    returned, returned_labels = search.wait_for_results(code, expected=["L01-LEC (1124)"])
+    assert returned is first
+    assert returned_labels == ["L01-LEC (1124)"]
+
+
+@pytest.mark.parametrize("number", ["1124", ""])
+def test_wait_for_detail_verifies_course_section_and_class_number(
+    monkeypatch: pytest.MonkeyPatch, number: str
+) -> None:
+    from bb_sync.sis.parsing import parse_section_label
+
+    page = _mock_clock_page(monkeypatch)
+    current = _detail_frame("MDS 5111 - L01 Python Programming", number)
+    page.frame.side_effect = [
+        _detail_frame("MDS 5112 - L01 Other", "1124"),
+        _detail_frame("MDS 5111 - L02 Python Programming", ""),
+        _detail_frame("MDS 5111 - L01 Python Programming", "1125"),
+        current,
+    ]
+    search = SisSearch(SisSession(page, Console(quiet=True), credentials=_creds()))
+    frame = search.wait_for_detail(CourseCode("MDS", "5111"), parse_section_label("L01-LEC (1124)"))
+    assert frame is current
