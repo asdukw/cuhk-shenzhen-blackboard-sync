@@ -6,8 +6,8 @@
 ## 离线红线
 
 默认测试套件**不登录、不下载、不起浏览器、不碰真实钥匙串**。
-只有真实运行 `run` / `due` / `course list` / `doctor`（未加 `--skip-network`）才需要本机的
-Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
+默认测试与质量检查完全离线。可选的[离线浏览器验收](#可选的离线浏览器验收)使用本机 Chrome 或 Edge，无需学校账号。
+`doctor` 探测本地环境并默认检查 Blackboard 连通性，不执行学校登录。`--skip-network` 只跳过该连通性检查，离线运行时还应关闭版本检查。
 
 `tests/conftest.py` 自动把这些边界隔离掉，新测试直接用既有 fixture，不要连接真实环境：
 
@@ -71,7 +71,7 @@ uv run --no-sync pytest tests/offline_due_pages.py -v
 
 ## 可选的线上只读核对
 
-在获得授权后，用 `bb-sync --json due --root <新的私人目录>` 与真实页面比对。核对各课的 `due_coverage`，检查同正文、不同课程的入口各出现一次，分开核对日期区间与交付步骤。检查评分列替代数与实际详情页数，并分别记录登录和数据读取耗时。对照 My Grades 的 Due 和详情里的 Due Date，记录冲突并检查是否误用了 Last Activity。若 `due_complete` 为假，应保留原清单并查看预览。请勿把真实课程内容或结果文件加入测试仓库。
+在获得授权后，用 `bb-sync --json due --root "~/bb-sync-private-check"`（请换成新的私人目录）与真实页面比对。核对各课的 `due_coverage`，检查同正文、不同课程的入口各出现一次，分开核对日期区间与交付步骤。检查评分列替代数与实际详情页数，并分别记录登录和数据读取耗时。对照 My Grades 的 Due 和详情里的 Due Date，记录冲突并检查是否误用了 Last Activity。若 `due_complete` 为假，应保留原清单并查看预览。请勿把真实课程内容或结果文件加入测试仓库。
 
 ## 提交前门禁（改动必须全绿）
 
@@ -118,6 +118,6 @@ SIS 查询的真实站点验证使用只读命令，例如
 - 冷启动回归用例（`test_root_help_lists_subcommands_without_importing_them`、
   `test_help_does_not_import_rich`）会先清掉 `bb_sync.commands.*` / `rich` 再断言 `--help`
   没有把它们导回来；新增 help 逻辑时不要触发真实导入。
-- `bb-sync doctor` 的诊断输出走 stderr，stdout 只留给 `--json`；断言输出时先确认通道。
+- `bb-sync doctor` 的诊断走 stderr。`bb-sync --json doctor` 会在必查项失败时先输出体检报告再退出 7，`bb-sync doctor --list` 会把检查项列表写到 stdout。
 - GitHub Actions 的 run 默认 `set -e`，断言非零退出码需用 `|| true` 兜住（见 `ci.yml` 注释）。
 - 不要在默认测试里真的拉起浏览器进程；`browser` 子命令的用例都用 monkeypatch 假造实例状态。

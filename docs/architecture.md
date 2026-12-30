@@ -14,14 +14,14 @@
 | `src/bb_sync/commands/` | 子命令，一个命令一个模块：run / due / doctor / config / auth / course / sis / cte / submit / status / skill / browser |
 | `src/bb_sync/core/` | config（分层加载）、config_store（行级 YAML 编辑）、service（同步编排）、content_tasks（正文作业解析）、submission（提交与免交表达）、project（项目阶段标识）、deadline_text（日期与分句）、deadline_time（多来源截止时间比对）、column_plan（评分列与详情回读决策）、due（待办兼容入口与写入）、timeouts（共享时限与轮询间隔）、status（提交状态纯解析）、skill（随包技能安装 / 更新）、doctor、output（Console 与语义色板）、errors（退出码）、help（help 样式）、update（版本检查） |
 | `src/bb_sync/blackboard/` | login（ADFS SSO）、scraper（抓取兼容入口）、portal（课程）、todos（To Do）、announcements（公告读取与分发）、announcement_tasks 和 announcement_text（公告解析）、events（测验与考试场次变更）、content（目录遍历）、content_text（正文证据、分类和文件名）、page_state 和 js/（页面取样）、deadlines（My Grades 及原生作业的只读截止栏）、columns（课程评分列）、retry（只读单页重试）、downloader、submitter（作业代提交）、status（提交状态 / 回执只读查询）、models |
-| `src/bb_sync/sis/` | SIS 课程查询：VPN + ADFS 登录、Class Search / Class Detail 只读抓取、结果模型与纯解析 |
+| `src/bb_sync/sis/` | SIS 经 VPN 与 ADFS 登录，只读查询课程与教学班，查看及增删购物车条目，解析站点结果 |
 | `src/bb_sync/octe/` | 评教客户端与回答构造，预览不调用提交接口 |
 | `skills/` | 标准 agent skill 源（供 GitHub、skills.sh、Magpie 发现）；wheel 构建时复制到 `bb_sync/skills/` |
 | `src/bb_sync/browser/launcher.py` | 本机浏览器探测 / 分离启动 / CDP 接入、持久 profile、会话租约与实例控制锁 |
 | `src/bb_sync/browser/errors.py` | 不导入 Playwright 的 `TargetClosedError` 识别 helper（守住入口冷启动） |
 | `tests/` | 离线单元测试与进程内 CLI 测试。待办同步各模块的覆盖范围见[测试分层](testing.md#测试分层) |
 | `scripts/debug_*.py` | 手工调试脚本，会真实登录 / 访问站点；不属于测试，不要在 CI 或非必要时运行 |
-| `docs/` | 用户与开发者文档：`config.md`、`scripting.md`、`architecture.md`（本文）、`testing.md` |
+| `docs/` | [常见操作](usage.md)、[待办清单](due.md)、[配置](config.md)、[脚本](scripting.md)、架构（本文）和[测试](testing.md) |
 
 ## 待办列表与复查
 
@@ -80,7 +80,7 @@
   不要在调用点新造颜色名。
 - **不要打开 Rich markup**——诊断里到处是 `[new]`、`[作业]` 这类方括号文本，会被当成标签吃掉。
   着色在非 TTY、`NO_COLOR`、`--json` 下自动关闭。
-- `--json` 时 stdout 有且仅有一个 JSON 文档；出错时 stdout 保持为空，错误走 stderr。
+- 非交互业务命令使用 `--json` 时，stdout 只放一个 JSON 文档，失败时留空，错误走 stderr。已有例外须保持兼容，例如 `config path` 输出纯文本，`doctor` 会在必查项失败时先输出体检报告再退出。详见[脚本约定](scripting.md#输出通道)。
 - 新增命令或字段时，同步更新 [scripting.md](scripting.md) 的 JSON 结构表与对应测试。
 
 ## 2. 退出码语义化
@@ -111,7 +111,7 @@
 ## 4. 配置：四层优先级 + 注释保留
 
 - 优先级：CLI 参数 > `BB_SYNC_<KEY>` 环境变量 > config.yaml > 内置默认。
-- 配置文件查找：CWD 优先，其次 `BB_SYNC_HOME/config.yaml`；完整配置项见 [config.md](config.md)。
+- 配置文件优先使用 `--config` 指定的路径，其次是工作目录的 `config.yaml`，最后是 `BB_SYNC_HOME/config.yaml`。完整配置项见 [config.md](config.md)。
 - `config set/unset` 通过 `core/config_store.py` 做**行级编辑**，必须保留注释与未知键；
   不要改成整份 YAML 重写。
 - 路径常量在 import 时快照，测试靠 monkeypatch 覆盖。

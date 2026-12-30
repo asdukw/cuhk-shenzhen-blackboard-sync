@@ -1,110 +1,92 @@
 # bb-sync 配置详解
 
-`bb-sync` 的所有行为都由一份 `config.yaml` 控制。本文档介绍每个配置项的作用、默认值和常见改法。
+第一次使用可以直接按[快速上手指南](../README.md#首次使用)运行。想改下载位置、同步范围或归档规则时，再调整 `config.yaml`。账号和密码通过 `bb-sync auth login` 录入，请勿写入这份文件。
 
 ## 配置文件在哪
 
-- **默认位置**：`~/.bb-sync/config.yaml`（Windows 即
-  `C:\Users\<你>\.bb-sync\config.yaml`，macOS 即 `/Users/<你>/.bb-sync/config.yaml`）
-- **自动生成**：首次执行同步（`bb-sync run`）或修改配置时，如果找不到配置，
-  会自动生成一份默认配置到上述位置
-- **优先级**：当前工作目录下的 `config.yaml` 优先于 `~/.bb-sync/` 里的（方便项目内覆盖）；
-  `--config <路径>` 可以指定任意配置文件
-- **环境变量**：整个运行时目录（配置、浏览器数据等）可用 `BB_SYNC_HOME` 重定向
+在平时运行同步的目录里执行以下命令。示例适用于 Windows PowerShell 和 macOS 的 zsh / bash。
 
-## 配置优先级
-
-一个配置项的值按以下顺序确定，**上面覆盖下面**：
-
-```
-1. 命令行参数      bb-sync run --root ~/University/courses
-2. 环境变量        BB_SYNC_ROOT=~/University/courses
-3. 配置文件        ~/.bb-sync/config.yaml
-4. 内置默认值      root: ~/courses
+```shell
+bb-sync config path
+bb-sync config init
+bb-sync config get root
 ```
 
-环境变量名 = `BB_SYNC_` + 配置项名的大写形式，支持全部配置项：
+`path` 显示目标文件路径。`init` 只在文件缺失时生成默认配置。`get root` 显示当前下载位置的设置值，可能仍包含 `~` 或相对路径。
 
-Windows PowerShell：
+程序按顺序选择**一份**配置文件，不合并多个文件。
 
-```powershell
-$env:BB_SYNC_ROOT = "~/University/courses"
-$env:BB_SYNC_MAX_DEPTH = "2"
-bb-sync run
+1. 全局参数 `--config` 指定的文件，例如 `bb-sync --config "./term.yaml" config path`。
+2. 当前工作目录下的 `config.yaml`。在源码仓库根目录运行时，[仓库配置](../config.yaml)将下载位置设为 `~/workspace`。
+3. 用户配置 `~/.bb-sync/config.yaml`。首次创建的默认配置将下载位置设为 `~/courses`。
+
+`~` 在 Windows 通常对应 `C:\Users\<用户名>`，在 macOS 通常对应 `/Users/<用户名>`。设置 `BB_SYNC_HOME` 可更改用户配置、浏览器数据和更新缓存所在的运行目录。当前工作目录的配置仍然优先。
+
+没有指定 `--config` 且找不到配置时，首次 `run` 或 `due` 会自动创建用户配置。若用 `--config` 指定文件，请在同步前确认文件已存在。想按学期独立管理，可以这样做。
+
+```shell
+bb-sync --config "./term.yaml" config init
+bb-sync --config "./term.yaml" config set root "./term-courses" --no-sync-home
+bb-sync --config "./term.yaml" run --dry-run
 ```
 
-macOS zsh / bash：
-
-```bash
-export BB_SYNC_ROOT="$HOME/University/courses"
-export BB_SYNC_MAX_DEPTH=2
-bb-sync run
-```
-
-自动更新检查不读取 config.yaml；如需在脚本 / CI 中关闭，可设置
-`BB_SYNC_NO_UPDATE_CHECK=1`。
+最后一步会登录 Blackboard 预览，不下载附件、不写公告或待办，但可能创建下载根目录。确认目录和课程无误后，去掉 `--dry-run` 即可同步。
 
 ## 用命令行改配置（bb-sync config）
 
-不想手动编辑 YAML 时，可以用 `config` 子命令直接读写配置文件（编辑会保留原有注释）：
+| 想做什么 | 命令 |
+| --- | --- |
+| 查看原始 YAML 和注释 | `bb-sync config show` |
+| 校验配置，查看包含默认值和环境变量的结果 | `bb-sync --json config show` |
+| 查看单项设置 | `bb-sync config get max_depth` |
+| 调整本次同步位置 | `bb-sync run --root "~/University/courses"` |
+| 保存下载位置，仅改当前配置 | `bb-sync config set root "~/University/courses" --no-sync-home` |
+| 只同步两门课 | `bb-sync config set include "[CSC5010, DDA5002]"` |
+| 恢复同步全部课程 | `bb-sync config set include all` |
+| 指定课程目录名 | `bb-sync config set course_dirs.CSC5010 CSC5010_AI` |
+| 删除上述映射，恢复自动命名 | `bb-sync config unset course_dirs.CSC5010` |
+| 手动编辑整份 YAML | `bb-sync config edit` |
 
-```shell
-bb-sync config path                            # 显示实际生效的配置文件路径
-bb-sync config init                            # 生成一份默认配置（已存在则不覆盖）
-bb-sync config show                            # 显示整份配置
-bb-sync config get root                        # 读取某一项
-bb-sync config set root ~/University/courses   # 修改默认下载目录（永久生效）
-bb-sync config set root ~/University --no-sync-home # 只改当前生效文件
-bb-sync config set include "[CSC5010, DDA5002]"     # 值含空格/列表时记得加引号
-bb-sync config set course_dirs.CSC5010 CSC5010_AI   # 点号写法修改嵌套键
-bb-sync config unset root                      # 删除某项（恢复内置默认值）
-bb-sync config edit                            # 用系统编辑器打开配置文件
-```
+**修改 `root` 要留意影响范围。** 对当前目录的配置或 `--config` 指定的文件执行 `config set root`、`config unset root` 时，默认也会更新用户配置里的 `root`。相对路径会先按目标配置所在目录转换成绝对路径，再同步到用户配置。加 `--no-sync-home` 可只改目标文件。其他字段不自动同步。
 
-`config` 操作的是「实际生效」的那份配置：当前目录有 `config.yaml` 就改它，
-否则改 `~/.bb-sync/config.yaml`；用 `--config <路径>` 可以显式指定别的文件。
-
-修改或删除 `root`（默认下载目录）时，默认还会同步更新
-`~/.bb-sync/config.yaml`，这样从其它目录运行 `bb-sync` 时也会使用新的默认目录。
-若 `root` 是相对路径，会在同步前按当前配置文件的目录解析成绝对路径，避免换目录后
-指向错误位置；只改当前生效文件可加 `--no-sync-home`。
-
-加 `--json` 可让输出机器可读，例如 `bb-sync --json config get root`。
+`set` 和 `unset` 逐行编辑，适合单行标量、单行列表及分行书写的一级子键。含空格或方括号的值请加引号。若手写了多行列表或将多个映射放在同一行，建议用 `config edit` 手改，避免丢失原值。修改后运行 `bb-sync --json config show` 校验。
 
 ## 配置项一览
 
-| 配置项 | 默认值 | 作用 |
+| 配置项 | 内置默认值 | 影响范围 |
 | --- | --- | --- |
-| `root` | `~/courses` | 课程资源下载根目录 |
-| `include` | `all` | 同步哪些课程 |
-| `course_dirs` | `{}` | 课程代码 → 本地文件夹名的映射 |
-| `keywords` | 见下文 | 内容归类关键词 |
-| `announcements` | `true` | 是否同步公告 |
-| `max_depth` | `3` | 内容子文件夹递归深度 |
+| `root` | `~/courses` | 课程目录和总清单 `due.md` 的存放位置 |
+| `include` | `all` | `run` 和 `due` 扫描的课程 |
+| `course_dirs` | `{}` | `course list` 和 `run` 的课程文件夹名 |
+| `keywords` | 见下方示例 | `run` 下载附件的分类 |
+| `announcements` | `true` | `run` 是否保存每门课的 `announcements.md` |
+| `max_depth` | `3` | `run` 和 `due` 读取课程内容的目录层数 |
 
 ## root — 下载根目录
 
-```yaml
-root: ~/courses
-```
+`run` 在根目录下为每门课建立文件夹。`run` 和 `due` 共用根目录里的 `due.md`。更换根目录不会搬迁原有文件、勾选或笔记。
 
-- 支持 `~`（用户主目录）和相对路径；相对路径以 **配置文件所在目录** 为基准
-- 每门课会在 `root` 下建一个课程文件夹（命名规则见 `course_dirs`）
-- **命令行 `--root` 参数优先于这里的值**：`bb-sync run --root ~/University/courses`（仅本次有效）；
-  要永久修改默认目录用 `bb-sync config set root ~/University/courses`。当前目录有项目配置时，
-  它会同时同步到用户级配置，避免换目录后失效；只想改当前文件用 `--no-sync-home`
+| 写法 | 如何确定位置 |
+| --- | --- |
+| `root: ~/courses` | 用户主目录下的 `courses` |
+| `root: ./courses` | 配置文件所在目录下的 `courses` |
+| `bb-sync run --root "./courses"` | 本次命令运行目录下的 `courses` |
+| `bb-sync due --root "~/University"` | 本次清单写入 `~/University/due.md` |
+
+绝对路径可以写成 Windows 的 `D:/University/courses` 或 macOS 的 `/Volumes/Study/courses`。如果外接盘未连接，先挂载磁盘，或使用 `--root` 临时切换到可用目录。
 
 ## include — 同步范围
 
-```yaml
-include: all                # 同步全部课程
+先运行 `bb-sync course list` 确认课程代码。可以用 `include: all` 同步全部，用 `include: CSC5010` 指定一门，或用 `include: [CSC5010, DDA5002]` 指定多门。请将示例代码替换为自己的课程。
 
-include: [CSC5010, DDA5002] # 只同步列表里的课程代码
+```shell
+bb-sync run --course CSC5010 --course DDA5002 --dry-run
+bb-sync due --course CSC5010 --root "~/University/CSC5010"
 ```
 
-- `all`：同步 Blackboard 上的所有课程
-- 列表：按课程代码过滤（课程代码即标题里的 `CSC5010` 这类编号），写错的代码会被忽略
-- 命令行 `bb-sync run --course CSC5010`（可重复多次）优先于这里的值
+`--course` 可重复，覆盖当次的 `include`。默认情况下，`course list` 和 `status` 都查询全部课程，需要时可分别使用 `--course` 筛选。
+
+如果指定课程找不到，或本次范围未覆盖旧清单中的课程，程序会保护原来的 `due.md`。想长期保留单课清单，可以像第二行一样指定独立的根目录。脚本应检查[待办扫描状态](scripting.md#待办扫描状态)。
 
 ## course_dirs — 课程文件夹命名
 
@@ -114,15 +96,13 @@ course_dirs:
   DDA5002: DDA5002_Optimization
 ```
 
-- 键是课程代码，值是本地文件夹名；未列出的课程自动命名为 `课程代码_标题关键词`
-  （如 `MDS5122_Deep_Learning`）
-- 已经在用的目录想保持原名不变，就把它显式写进这里
-- 自动目录重名或已有其他课程标题的公告时，程序会给目录名加上 BB 课程 ID，例如 `TST1001_Writing_bb_12345_1`。以后单独同步该课程也会复用这个目录，原目录不搬迁。可通过 `bb-sync course list` 查看分配结果。
-- 自定义映射造成最终路径冲突时，同步会在写课程文件前停止并提示调整 `course_dirs`。同一课程代码跨学期重名时可移除该映射，改用自动目录。
+键使用 `course list` 中的课程代码，值填写本地文件夹名。已有自己的归档目录时，可直接填写原目录名。未配置的课程按课程代码和标题关键词自动命名。
+
+自动目录重名或已有其他课程标题的公告时，程序会尝试给目录名加上 Blackboard 课程 ID，例如 `TST1001_Writing_bb_12345_1`，以后单独同步时也会复用该目录。若自定义映射导致冲突，程序会在写入课程文件前停止。跨学期同名课程可移除对应映射，再用 `bb-sync course list` 核对分配结果。
 
 ## keywords — 内容归类
 
-下载的文件按 **标题关键词** 自动归入课程文件夹下的三个子目录：
+默认按下列关键词将附件归入三个子目录。
 
 ```yaml
 keywords:
@@ -131,62 +111,70 @@ keywords:
   lectures: ["lecture", "课件", "讲义", "slides", "notes", "note"]
 ```
 
-| 子目录 | 命中的文件归入 |
-| --- | --- |
-| `assignments/` | 作业类；且按 `hwN` 再建子文件夹（如 `hw1/`） |
-| `tutorials/` | 实验/指导类 |
-| `lectures/` | 其余全部（未命中任何关键词的兜底分类） |
+1. 先看附件链接标题，标题未命中时再看内容区文件夹路径（含父目录）。
+2. 对同一段文本依次匹配 `assignments`、`tutorials`、`lectures`。都未命中时归入 `lectures/`。
+3. 作业附件的文件名中有可识别的编号时，再建子目录，例如 `HW2.pdf` 会放进 `assignments/hw2/`。
 
-- 匹配大小写不敏感；英文关键词按**整词**匹配（允许复数 `-s` / `-es` 以及紧跟数字，
-  如 `hw1`、`lectures`），避免 `lab` 误命中 `Syllabus` 这类单词内部子串；中文关键词按包含匹配
-- 匹配顺序：assignments → tutorials → lectures
-- 优先看 **文件标题**，标题没命中再看 **内容区文件夹路径**（含父级子文件夹名称），
-  都没命中归 `lectures/`
-- 想让某类文件换目录，加关键词即可，比如把 `quiz` 归入 tutorials：
-  `tutorials: [..., "quiz"]`
+英文关键词忽略大小写，按词匹配，支持常见复数、紧跟数字和部分驼峰拼写。`lab` 能匹配 `Lab1`，不会命中 `Syllabus`。中文按包含关系匹配。
+
+自定义 `keywords` 时，整组设置会替换内置关键词。建议保留三类列表，再增删需要的词。下方示例将 `quiz` 加入指导与实验类。
 
 ## announcements — 公告同步
 
-```yaml
-announcements: true
-```
+默认开启。执行 `run` 时，有公告且归属和读取结果可确认的课程会保存 `announcements.md`。没有公告时不会创建空文件。
 
-- `true`：每门课的公告写入课程目录下的 `announcements.md`
-- `false`：跳过公告抓取（公告失败不影响主流程）
+设为 `announcements: false` 只关闭公告文件的写入。`run` 和 `due` 仍会读取公告来核对作业、考试和改期，公告读取不完整时仍可能跳过待办写入。`due` 始终不写公告文件。
 
 ## max_depth — 递归深度
 
-```yaml
-max_depth: 3
-```
+可设为 1 到 10 的整数。顶层课程内容区算第 1 层，默认扫描到第 3 层。设为 `1` 时不会进入子文件夹。
 
-- 抓取内容区时，下钻子文件夹的最大层数（1–10）
-- `1` = 只下载内容区第一层的文件；课程内容嵌套很深时调大即可
+若提示还有目录未扫描，`run` 仍会处理已发现的附件，但 `run` 和 `due` 都会跳过此次清单写入。可先执行 `bb-sync config set max_depth 5`，再重新扫描。
 
 ## 完整示例
 
+以下配置把两门课程分别归入 `AI` 和 `DL`，将两门课的待办汇总到 `~/University/courses/due.md`。请按自己的课程和目录调整。
+
 ```yaml
 root: ~/University/courses
-
 include: [CSC5010, MDS5122]
-
 course_dirs:
   CSC5010: AI
   MDS5122: DL
-
 keywords:
   assignments: ["assignment", "assessment", "group project", "homework", "作业", "hw"]
-  tutorials: ["tutorial", "lab", "实验", "指导"]
-  lectures: ["lecture", "课件", "slides"]
-
+  tutorials: ["tutorial", "lab", "实验", "指导", "recitation", "quiz"]
+  lectures: ["lecture", "课件", "讲义", "slides", "notes", "note"]
 announcements: true
-
-max_depth: 2
+max_depth: 5
 ```
+
+## 配置优先级
+
+选定配置文件后，同一项设置依次以**命令行参数 → 环境变量 → 配置文件 → 内置默认值**为准。例如 `--root` 会覆盖 `BB_SYNC_ROOT` 和配置中的 `root`。
+
+环境变量适合临时切换下载位置或扫描深度。在 Windows PowerShell 中执行以下命令。
+
+```powershell
+$env:BB_SYNC_ROOT = "$HOME/University/courses"
+$env:BB_SYNC_MAX_DEPTH = "5"
+bb-sync --json config show
+```
+
+在 macOS 的 zsh / bash 中执行以下命令。
+
+```bash
+export BB_SYNC_ROOT="$HOME/University/courses"
+export BB_SYNC_MAX_DEPTH=5
+bb-sync --json config show
+```
+
+以上变量对当前终端及其子进程生效。`BB_SYNC_ROOT` 使用相对路径时，也以配置文件所在目录为起点。还可用 `BB_SYNC_ANNOUNCEMENTS=false` 关闭公告归档，用 `BB_SYNC_INCLUDE=CSC5010` 选择一门课。环境变量按字符串读取，多个课程代码请用 YAML 列表或重复的 `--course`。`course_dirs` 和 `keywords` 这样的映射请在配置文件中设置。
+
+如需关闭版本更新检查，设置环境变量 `BB_SYNC_NO_UPDATE_CHECK=1`。此开关独立于 YAML 配置。
 
 ## 常见问题
 
-- **改了配置不生效** → 确认改的是实际生效的那份：当前目录和 `~/.bb-sync/` 可能各有一份，
-  优先读当前目录的。`bb-sync config path` 可确认。
-- **`--root` 和 `root` 都写了用哪个** → 命令行 `--root` 优先。
-- **恢复默认配置** → 先运行 `bb-sync config path` 确认实际文件，再按需删除用户配置；下次运行会自动重新生成。当前目录存在 `config.yaml` 时，应先检查该文件，而不是只处理 `~/.bb-sync/`。
+- **换个终端目录后配置变了？** 在两个目录分别运行 `bb-sync config path`。如需固定配置文件，使用绝对路径的 `--config`。
+- **文件里的值和同步结果不一致？** 对照 `bb-sync config show` 和 `bb-sync --json config show`，检查环境变量、命令行覆盖及相对路径的起点。
+- **想恢复内置默认值？** 单独删除标量项，例如 `bb-sync config unset max_depth`。若有环境变量覆盖，也要在新终端中确认设置。恢复全部课程时请用 `bb-sync config set include all`。当前版本对列表执行 `bb-sync config unset include` 可能留下无效的 `include: {}`。如果已经出现这项校验错误，执行同一条 `set include all` 命令即可恢复，再用 `bb-sync config get include` 确认。

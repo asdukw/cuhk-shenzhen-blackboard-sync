@@ -5,14 +5,7 @@
 
 ## 开发环境
 
-需要：
-
-- Python 3.11 或更高版本；
-- [uv](https://docs.astral.sh/uv/)；
-- Git；
-- Chrome 或 Edge（只有真实跑 `run` / `course list` 时才用到）
-
-macOS 可用 `brew install git uv`；Windows 可按 README 用 `winget` 安装。
+开发环境使用 Python 3.11+、[uv](https://docs.astral.sh/uv/) 和 Git。默认测试无需浏览器。离线页面验收和访问学校站点的命令还需要 Chrome 或 Edge。Windows 与 macOS 的准备步骤见[安装](README.md#安装)。
 
 初始化并安装开发依赖：
 
@@ -48,7 +41,7 @@ uv run pyright
 - `tests/test_update_e2e.py`：自动更新提示的通道行为。
 
 测试环境通过 `tests/conftest.py` 隔离 `BB_SYNC_HOME`、工作目录、系统钥匙串和浏览器 profile 路径，
-不应访问真实网站、下载文件或读取真实凭据，也不应真的拉起浏览器进程。fixture 清单与测试相关坑见
+不得访问真实网站、下载文件或读取真实凭据。默认套件不启动浏览器，单独运行的离线页面验收使用隔离浏览器。fixture 清单与测试相关坑见
 [docs/testing.md](docs/testing.md)。
 
 ## CI
