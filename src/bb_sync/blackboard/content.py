@@ -20,6 +20,7 @@ from bb_sync.blackboard.content_text import (
 from bb_sync.blackboard.models import BASE, ContentEntry, ContentScan, Course, FileItem
 from bb_sync.blackboard.page_state import check_module_location, list_snapshot, wait_for_content
 from bb_sync.blackboard.retry import (
+    LIST_SNAPSHOT_ATTEMPTS,
     PageReader,
     http_error,
     is_transient,
@@ -28,6 +29,11 @@ from bb_sync.blackboard.retry import (
 )
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import AuthError, BbSyncError, NetworkError
+from bb_sync.core.timeouts import NAVIGATION_MS
+
+_DIRECTORY_READY_MS = 3_000
+_MENU_READY_MS = 2_500
+_FILE_LINK_READY_MS = 1_000
 
 _LIST = "/webapps/blackboard/content/listContent.jsp"
 _ENTRY_ID = re.compile(r"contentListItem:(_\d+_1)")
@@ -134,7 +140,7 @@ def _check_location(page: Page, url: str, course_id: str) -> None:
 
 
 def _visit(page: Page, url: str, course_id: str | None) -> None:
-    response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    response = page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_MS)
     if response and response.status >= 400:
         if page.url != url:
             raise NetworkError(f"HTTP {response.status}")
@@ -188,8 +194,8 @@ def _read_entries(
             return None
         return snapshot["entries"], snapshot["folders"]
 
-    settled = wait_for_content(page, _READY, 3000, settle_ms=0)
-    rows, folders = stable_view(page, read, settled, attempts=12)
+    settled = wait_for_content(page, _READY, _DIRECTORY_READY_MS, settle_ms=0)
+    rows, folders = stable_view(page, read, settled, attempts=LIST_SNAPSHOT_ATTEMPTS)
     for row in rows:
         match = _ENTRY_ID.fullmatch(row["id"])
         if not match or not row["title"]:
@@ -244,7 +250,7 @@ def _read_folder(
             scan.errors.append(f"{folder} 正文{_problem(exc)}")
         _check_location(page, url, course_id)
     else:
-        wait_for_content(page, "a[href*='bbcswebdav']", 1000)
+        wait_for_content(page, "a[href*='bbcswebdav']", _FILE_LINK_READY_MS)
     if collect_files:
         files = page.eval_on_selector_all("a[href*='bbcswebdav']", _LINKS)
         for href, name in files:
@@ -359,9 +365,9 @@ def collect_menu_links(page: Page, course: Course) -> list[tuple[str, str]]:
     page.goto(
         f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}",
         wait_until="domcontentloaded",
-        timeout=30000,
+        timeout=NAVIGATION_MS,
     )
-    wait_for_content(page, "a[href*='listContent.jsp']", 2500)
+    wait_for_content(page, "a[href*='listContent.jsp']", _MENU_READY_MS)
     pairs = page.eval_on_selector_all("a[href*='listContent.jsp']", _LINKS)
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
@@ -428,8 +434,8 @@ def _read_menu(
             return None
         return menu
 
-    settled = wait_for_content(page, "a[href*='listContent.jsp']", 2500, settle_ms=0)
-    menu = stable_view(page, sample, settled, attempts=12)
+    settled = wait_for_content(page, "a[href*='listContent.jsp']", _MENU_READY_MS, settle_ms=0)
+    menu = stable_view(page, sample, settled, attempts=LIST_SNAPSHOT_ATTEMPTS)
     check_menu_location()
     return menu
 

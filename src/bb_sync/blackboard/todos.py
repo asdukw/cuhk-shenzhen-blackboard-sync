@@ -19,6 +19,14 @@ from bb_sync.blackboard.retry import TransientReadError, http_error, read_covera
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.deadline_time import extract_times, has_unparsed_clock, resolve_deadline
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import NAVIGATION_MS
+
+_TODO_READY_MS = 1_200
+_GROUP_ACTION_MS = 500
+_HOVER_SETTLE_MS = 100
+_TODO_SNAPSHOT_ATTEMPTS = 16
+# 共用主页时，To Do 还要覆盖菜单的异步刷新。
+_SHARED_HOME_SNAPSHOT_ATTEMPTS = 21
 
 
 def parse_due_entries(entries: list[dict[str, str]], course: Course) -> list[DueItem]:
@@ -218,10 +226,10 @@ def _expand_due_group(page: Page, course: Course, section: str, attempted: set[s
             ):
                 check_module_location(page, course)
                 attempted.add(target)
-                button.hover(timeout=500)
+                button.hover(timeout=_GROUP_ACTION_MS)
                 # 仅候选按钮等待悬停触发的异步重绘。真正的保护在点击当帧的同步复核。
-                page.wait_for_timeout(100)
-                button.wait_for_element_state("stable", timeout=500)
+                page.wait_for_timeout(_HOVER_SETTLE_MS)
+                button.wait_for_element_state("stable", timeout=_GROUP_ACTION_MS)
                 check_module_location(page, course)
                 expanded = page.evaluate(_COLLAPSED_GROUP, [*args, original])
                 # 变更后的目标也不能在下一帧作为新按钮重试。
@@ -244,13 +252,13 @@ def scrape_due_items(
         check_module_location(page, course)
     else:
         home_url = f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}"
-        resp = page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
+        resp = page.goto(home_url, wait_until="domcontentloaded", timeout=NAVIGATION_MS)
         check_module_location(page, course)
         if resp and resp.status >= 400:
             raise http_error(resp.status)
     # 共用主页时从 DOMContentLoaded 开始取样，不先盲等网络空闲。多确认一帧。
     settled = observe_menu is None and wait_for_content(
-        page, "#pastDueView li, #dueView li", 1200, settle_ms=0
+        page, "#pastDueView li, #dueView li", _TODO_READY_MS, settle_ms=0
     )
 
     # 同一次 DOM 取样读取分组计数与叶子行。已折叠但加载齐全的行也可直接读。
@@ -304,7 +312,10 @@ def scrape_due_items(
         ):
             return parsed
         tracker.todo_snapshot = stable_view(
-            page, read, settled, attempts=21 if observe_menu else 16
+            page,
+            read,
+            settled,
+            attempts=_SHARED_HOME_SNAPSHOT_ATTEMPTS if observe_menu else _TODO_SNAPSHOT_ATTEMPTS,
         )
     except TransientReadError as exc:
         raise IncompleteDueError(problem or exc.message, preview) from exc

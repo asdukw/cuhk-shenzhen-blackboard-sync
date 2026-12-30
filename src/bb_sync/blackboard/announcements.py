@@ -15,8 +15,17 @@ from bb_sync.blackboard.announcement_tasks import announcement_evidence
 from bb_sync.blackboard.announcement_text import clean_announcement_text, plain_announcement_text
 from bb_sync.blackboard.models import ANNOUNCEMENT_URL, Course
 from bb_sync.blackboard.page_state import check_module_location, snapshot_script, wait_for_content
-from bb_sync.blackboard.retry import TransientReadError, http_error, read_coverage, stable_view
+from bb_sync.blackboard.retry import (
+    LIST_SNAPSHOT_ATTEMPTS,
+    TransientReadError,
+    http_error,
+    read_coverage,
+    stable_view,
+)
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import NAVIGATION_SHORT_MS
+
+_ANNOUNCEMENT_LIST_TIMEOUT_MS = 1_000
 
 
 def build_announcements_markdown(course_title: str, entries: list[dict[str, str]]) -> str:
@@ -77,11 +86,13 @@ def announcement_keys(
 
 def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
     """抓取「我的公告」全局页的结构化条目（不落盘；失败抛异常，由调用方处理）。"""
-    resp = page.goto(ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=20000)
+    resp = page.goto(ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=NAVIGATION_SHORT_MS)
     check_module_location(page)
     if resp and resp.status >= 400:
         raise http_error(resp.status)
-    settled = wait_for_content(page, "#announcementList > li", 1000, settle_ms=0)
+    settled = wait_for_content(
+        page, "#announcementList > li", _ANNOUNCEMENT_LIST_TIMEOUT_MS, settle_ms=0
+    )
     # 经典版公告页的 li 本身没有 announcement class；唯一可靠的容器是列表本身。
     script = snapshot_script("announcement_entries.js")
     tracker = read_coverage()
@@ -117,7 +128,7 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
         return entries
 
     try:
-        return stable_view(page, read, settled, attempts=12)
+        return stable_view(page, read, settled, attempts=LIST_SNAPSHOT_ATTEMPTS)
     except TransientReadError as exc:
         raise TransientReadError(problem or "公告内容持续变化，无法确认读取完整") from exc
 

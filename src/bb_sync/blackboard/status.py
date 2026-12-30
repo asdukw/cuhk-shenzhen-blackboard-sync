@@ -21,12 +21,19 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync.blackboard import content, submitter
 from bb_sync.blackboard.models import BASE, AssignmentLink, Course, SubmissionItem
+from bb_sync.blackboard.page_state import CONTENT_SETTLE_MS
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import status as status_core
 from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import NAVIGATION_MS, NAVIGATION_SLOW_MS, POLL_INTERVAL_MS
 
 GRADEBOOK_PATH = "/webapps/gradebook/do/student/viewGrades"
+
+_GRADE_ROWS_TIMEOUT_MS = 8_000
+_FILTER_SETTLE_MS = 1_200
+_GRADE_COUNT_ATTEMPTS = 12
+_RECEIPT_SETTLE_MS = 600
 
 #: Blackboard 内部 ID 形如 ``_691169_1``
 _ID_RE = re.compile(r"content_id=(_[0-9A-Za-z]+_1)")
@@ -76,13 +83,13 @@ def _check_login(page: Page) -> None:
 def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[SubmissionItem]:
     """读取一门课的 My Grades 表格。"""
     url = f"{BASE}{GRADEBOOK_PATH}?course_id={course.bb_id}"
-    resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    resp = page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_SLOW_MS)
     _check_login(page)
     if resp and resp.status >= 400:
         raise RuntimeError(f"My Grades 返回 HTTP {resp.status}")
 
     with contextlib.suppress(PWTimeout):
-        page.wait_for_selector(".sortable_item_row, .gradeTableNew", timeout=8000)
+        page.wait_for_selector(".sortable_item_row, .gradeTableNew", timeout=_GRADE_ROWS_TIMEOUT_MS)
     # 站点可能记住上次的 Graded / Upcoming 过滤；先切回 All，再等表格分批渲染完。
     try:
         page.evaluate(
@@ -91,16 +98,16 @@ def scrape_grade_rows(page: Page, course: Course, console: Console) -> list[Subm
     except Exception as exc:
         if is_target_closed(exc):
             raise
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(_FILTER_SETTLE_MS)
     last_count = -1
     stable = 0
-    for _ in range(12):
+    for _ in range(_GRADE_COUNT_ATTEMPTS):
         count = page.locator(".sortable_item_row").count()
         stable = stable + 1 if count == last_count else 0
         last_count = count
         if count and stable >= 2:
             break
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(POLL_INTERVAL_MS)
     raw = page.eval_on_selector_all(".sortable_item_row", _GRADE_ROW_JS)
     items = status_core.parse_grade_rows(raw, course)
     console.debug(f"[status] {course.code or course.title}: {len(items)} 行")
@@ -123,11 +130,11 @@ def _collect_area_links(
         return
     visited.add(url)
     try:
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_MS)
         _check_login(page)
         if resp and resp.status >= 400:
             return
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(CONTENT_SETTLE_MS)
     except AuthError:
         raise
     except PWTimeout:
@@ -219,9 +226,9 @@ def enrich_receipt(
     """打开提交页，补上已有提交的回执时间与文件名。"""
     target = submitter.build_target(course.bb_id, link.content_id)
     try:
-        page.goto(target.upload_url, wait_until="domcontentloaded", timeout=60000)
+        page.goto(target.upload_url, wait_until="domcontentloaded", timeout=NAVIGATION_SLOW_MS)
         _check_login(page)
-        page.wait_for_timeout(600)
+        page.wait_for_timeout(_RECEIPT_SETTLE_MS)
     except PWTimeout:
         return replace(item, content_id=link.content_id)
 

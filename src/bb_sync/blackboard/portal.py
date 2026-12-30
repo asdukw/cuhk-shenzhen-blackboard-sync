@@ -11,9 +11,21 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync.blackboard.models import BASE, PORTAL_COURSES, PORTAL_HOME, Course
 from bb_sync.blackboard.page_state import list_snapshot
-from bb_sync.blackboard.retry import TransientReadError, http_error, read_coverage, stable_view
+from bb_sync.blackboard.retry import (
+    LIST_SNAPSHOT_ATTEMPTS,
+    TransientReadError,
+    http_error,
+    read_coverage,
+    stable_view,
+)
 from bb_sync.core.errors import NetworkError
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import NAVIGATION_MS
+
+# 首屏观察受总时间和次数双重限制，单次等待不超过剩余时间。
+_PORTAL_SETTLE_S = 3.5
+_PORTAL_POLL_MS = 250
+_PORTAL_POLL_ATTEMPTS = 14
 
 _STOP_WORDS = {
     "THE",
@@ -152,10 +164,10 @@ def _course_links(page: Page, console: Console) -> dict[str, str]:
 
     def settle() -> bool:
         # 等网络空闲本身需要至少 500 毫秒。先记录首屏，再在原等待预算内分段观察。
-        deadline = time.monotonic() + 3.5
-        for _ in range(14):
+        deadline = time.monotonic() + _PORTAL_SETTLE_S
+        for _ in range(_PORTAL_POLL_ATTEMPTS):
             read()
-            timeout = min(250, int((deadline - time.monotonic()) * 1000))
+            timeout = min(_PORTAL_POLL_MS, int((deadline - time.monotonic()) * 1000))
             if timeout <= 0:
                 break
             if not seen:
@@ -170,7 +182,7 @@ def _course_links(page: Page, console: Console) -> dict[str, str]:
 
     for portal in (PORTAL_COURSES, PORTAL_HOME):
         try:
-            resp = page.goto(portal, wait_until="domcontentloaded", timeout=30000)
+            resp = page.goto(portal, wait_until="domcontentloaded", timeout=NAVIGATION_MS)
         except PWTimeout as exc:
             raise TransientReadError("课程列表门户加载超时") from exc
         _check_portal_location(page, portal)
@@ -179,7 +191,7 @@ def _course_links(page: Page, console: Console) -> dict[str, str]:
         if resp.status != 200:
             raise http_error(resp.status)
         try:
-            titles = stable_view(page, read, settle(), attempts=12)
+            titles = stable_view(page, read, settle(), attempts=LIST_SNAPSHOT_ATTEMPTS)
         except (PWTimeout, TransientReadError) as exc:
             raise TransientReadError("课程列表加载不完整，无法确认扫描范围") from exc
         if titles:

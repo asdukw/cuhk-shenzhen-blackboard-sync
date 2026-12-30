@@ -14,8 +14,12 @@ from playwright.sync_api import TimeoutError as PWTimeout
 from bb_sync.blackboard.models import ANNOUNCEMENT_URL, BASE, Course
 from bb_sync.core.errors import NetworkError
 
+CONTENT_SETTLE_MS = 300
 
-def wait_for_content(page: Page, selector: str, timeout_ms: int, *, settle_ms: int = 300) -> bool:
+
+def wait_for_content(
+    page: Page, selector: str, timeout_ms: int, *, settle_ms: int = CONTENT_SETTLE_MS
+) -> bool:
     """等待关键内容渲染，最多不超过原来的固定等待时间。
 
     原实现用固定 ``wait_for_timeout`` 盲等：快页面浪费时间，慢页面又可能不够。

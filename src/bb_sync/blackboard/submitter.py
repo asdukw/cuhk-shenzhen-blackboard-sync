@@ -22,6 +22,18 @@ from bb_sync.blackboard.models import BASE
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import BbSyncError, NotFoundError, UsageError
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import NAVIGATION_MS, NAVIGATION_SLOW_MS
+
+_UPLOAD_PAGE_SETTLE_MS = 1_500
+_TERMS_SETTLE_MS = 300
+_NEW_ATTEMPT_SETTLE_MS = 800
+_FILE_CONTROL_TIMEOUT_MS = 15_000
+_ATTACHMENT_SETTLE_MS = 500
+
+# 创建新提交或提交作业后的导航时限与回执轮询独立于只读页面的重试策略。
+_SUBMIT_NAVIGATION_MS = 60_000
+_RECEIPT_POLL_MS = 1_000
+_RECEIPT_ATTEMPTS = 12
 
 #: 作业提交页路径
 UPLOAD_PATH = "/webapps/assignment/uploadAssignment"
@@ -230,7 +242,7 @@ def _accept_terms_if_needed(page: Page) -> bool:
         button = page.locator(_TERMS_OK_SELECTOR).first
         if button.count() and button.is_visible():
             button.click()
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(_TERMS_SETTLE_MS)
             return True
     except Exception as exc:
         if is_target_closed(exc):
@@ -249,15 +261,15 @@ def _start_new_attempt(page: Page, console: Console) -> None:
 
     console.step("[submit] 已有提交，点击 Start New 创建追加提交")
     try:
-        with page.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=_SUBMIT_NAVIGATION_MS):
             page.click(selector)
     except PWTimeout:
-        page.wait_for_load_state("domcontentloaded", timeout=30000)
+        page.wait_for_load_state("domcontentloaded", timeout=NAVIGATION_MS)
 
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(_NEW_ATTEMPT_SETTLE_MS)
     _accept_terms_if_needed(page)
     try:
-        page.wait_for_selector(_FILE_INPUT, state="attached", timeout=15000)
+        page.wait_for_selector(_FILE_INPUT, state="attached", timeout=_FILE_CONTROL_TIMEOUT_MS)
     except PWTimeout as exc:
         raise BbSyncError(
             "点击 Start New 后没有进入新的上传表单",
@@ -285,7 +297,7 @@ def _attach_files(page: Page, files: list[Path]) -> None:
             f"也可以到 {ISSUES_URL} 反馈",
         )
 
-    with page.expect_file_chooser(timeout=15000) as chooser_info:
+    with page.expect_file_chooser(timeout=_FILE_CONTROL_TIMEOUT_MS) as chooser_info:
         page.click(selector)
     chooser_info.value.set_files([str(p) for p in files])
 
@@ -312,7 +324,7 @@ def _click_submit(page: Page) -> None:
     page.on("dialog", lambda dialog: dialog.accept())
     click_attempted = False
     try:
-        with page.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=_SUBMIT_NAVIGATION_MS):
             # 点击本身也可能在请求发出后才超时。之后只能核对回执，不能再点。
             click_attempted = True
             page.click(selector)
@@ -328,7 +340,7 @@ def _wait_confirmation(page: Page, console: Console, before: str) -> str:
     """只认点击后新增的回执，不能把原表单里的说明当作提交成功。"""
     previous = before.lower()
     # 当前页可能由表单 POST 返回，刷新可能再次提交。只读取当前页面的回执。
-    for _ in range(12):
+    for _ in range(_RECEIPT_ATTEMPTS):
         text = _body_text(page)
         lowered = text.lower()
         for marker in _FAILURE_MARKERS:
@@ -343,7 +355,7 @@ def _wait_confirmation(page: Page, console: Console, before: str) -> str:
                 console.success("站点已返回提交回执")
                 return " ".join(text.split())[:400]
 
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(_RECEIPT_POLL_MS)
 
     raise BbSyncError(
         "点击提交后没有等到回执页",
@@ -362,8 +374,8 @@ def submit_assignment(
 ) -> SubmitResult:
     """在已登录的页面上完成一次作业提交。"""
     console.step(f"[submit] 打开作业页 {target.upload_url}")
-    page.goto(target.upload_url, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(1500)
+    page.goto(target.upload_url, wait_until="domcontentloaded", timeout=NAVIGATION_SLOW_MS)
+    page.wait_for_timeout(_UPLOAD_PAGE_SETTLE_MS)
     _accept_terms_if_needed(page)
 
     if "adfs" in page.url.lower() or "/webapps/login" in page.url.lower():
@@ -384,7 +396,7 @@ def submit_assignment(
     console.step(f"[submit] 挂载 {len(files)} 个文件")
     _attach_files(page, files)
     _fill_comment(page, comment)
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(_ATTACHMENT_SETTLE_MS)
 
     console.step("[submit] 点击提交")
     before = _body_text(page)

@@ -18,6 +18,12 @@ from bb_sync.blackboard.models import DueItem
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.deadline_time import clock_coverage
 from bb_sync.core.errors import NetworkError
+from bb_sync.core.timeouts import POLL_INTERVAL_MS
+
+_READ_RETRY_DELAY_MS = 500
+_DEFAULT_SNAPSHOT_ATTEMPTS = 6
+# 门户、课程菜单、目录和公告使用相同的列表取样上限。
+LIST_SNAPSHOT_ATTEMPTS = 12
 
 _NETWORK_FAILURE = re.compile(
     r"net::ERR_(?:CONNECTION_(?:RESET|CLOSED|TIMED_OUT|ABORTED)|TIMED_OUT|NETWORK_CHANGED|EMPTY_RESPONSE)\b"
@@ -108,7 +114,7 @@ class PageReader:
             except Exception as exc:
                 if not self.allow_retry or not is_transient(exc):
                     raise
-            self.page.wait_for_timeout(500)
+            self.page.wait_for_timeout(_READ_RETRY_DELAY_MS)
             self.retries += 1
             return fn(self.page, True, *args, **kwargs)
         finally:
@@ -135,14 +141,18 @@ def is_transient(exc: Exception) -> bool:
 
 
 def stable_view(
-    page: Page, read: Callable[[], _T | None], settled: bool, *, attempts: int = 6
+    page: Page,
+    read: Callable[[], _T | None],
+    settled: bool,
+    *,
+    attempts: int = _DEFAULT_SNAPSHOT_ATTEMPTS,
 ) -> _T:
     """等待连续一致的完整快照。网络未空闲时多确认一帧，未就绪的帧打断连续计数。"""
     previous = None
     consecutive = 0
     for attempt in range(attempts):
         if attempt:
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(POLL_INTERVAL_MS)
         current = read()
         if current is not None:
             consecutive = consecutive + 1 if previous == current else 1

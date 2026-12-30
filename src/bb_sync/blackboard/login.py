@@ -26,6 +26,7 @@ from bb_sync.blackboard.models import (
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import AuthError
 from bb_sync.core.output import Console
+from bb_sync.core.timeouts import NAVIGATION_MS, NAVIGATION_SHORT_MS
 from bb_sync.creds import Credentials, load_credentials, save_credentials
 
 #: Blackboard 主机名；用于判断当前页面是否已回到站点
@@ -34,6 +35,14 @@ BB_HOST = "bb.cuhk.edu.cn"
 #: 登录态 URL 检查的最长等待与轮询间隔（原实现无条件盲等 2s）
 _LOGIN_CHECK_TIMEOUT_MS = 2000
 _LOGIN_CHECK_POLL_MS = 100
+_DEBUG_SCREENSHOT_MS = 5_000
+_LOGIN_FORM_MS = 10_000
+_ADFS_FIELD_MS = 20_000
+_ADFS_CLICK_MS = 8_000
+_REDIRECT_POLL_MS = 1_000
+_REDIRECT_ATTEMPTS = 30
+_MFA_POLL_MS = 2_000
+_MFA_ATTEMPTS = 60
 
 
 def _on_blackboard(page: Page) -> bool:
@@ -67,7 +76,7 @@ def is_logged_in(page: Page) -> bool:
     导致多跑一遍登录流程、点完登录按钮又回到门户，最后卡在 ADFS 选择器上。
     """
     try:
-        page.goto(PORTAL_HOME, wait_until="domcontentloaded", timeout=30000)
+        page.goto(PORTAL_HOME, wait_until="domcontentloaded", timeout=NAVIGATION_MS)
         return _wait_for_blackboard_url(page)
     except PWTimeout:
         return False
@@ -87,7 +96,9 @@ def _dump_login_debug(page: Page) -> Path:
     with contextlib.suppress(OSError):
         home.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(Exception):
-        page.screenshot(path=str(home / "debug_login.png"), full_page=True, timeout=5000)
+        page.screenshot(
+            path=str(home / "debug_login.png"), full_page=True, timeout=_DEBUG_SCREENSHOT_MS
+        )
     with contextlib.suppress(Exception):
         (home / "debug_login.html").write_text(page.content(), encoding="utf-8")
     return home
@@ -123,8 +134,8 @@ def _perform_login(page: Page, username: str, password: str) -> None:
     """实际登录流程（由 :func:`do_login` 统一兜底与落现场）。"""
     page.goto(LOGIN_URL, wait_until="domcontentloaded")
     # 主按钮跳转 ADFS OAuth2
-    page.wait_for_selector("input[name='login'], #login input.submit", timeout=10000)
-    with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+    page.wait_for_selector("input[name='login'], #login input.submit", timeout=_LOGIN_FORM_MS)
+    with page.expect_navigation(wait_until="domcontentloaded", timeout=NAVIGATION_MS):
         page.click("input[name='login']")
 
     # 点「登录」后有两种走向：
@@ -132,28 +143,28 @@ def _perform_login(page: Page, username: str, password: str) -> None:
     #  2) 未登录 → 跳 ADFS，需要填账号 / 密码
     if not _on_blackboard(page):
         # ADFS 登录页（分页式：先账号 → 提交 → 再密码；少数配置同页显示）
-        page.wait_for_selector(ADFS_USER, timeout=20000)
+        page.wait_for_selector(ADFS_USER, timeout=_ADFS_FIELD_MS)
         page.fill(ADFS_USER, username)
 
         if not page.locator(ADFS_PASS).first.is_visible():
             # 第一页只有账号：点「下一步」翻到密码页
             try:
-                page.click(ADFS_NEXT, timeout=8000)
+                page.click(ADFS_NEXT, timeout=_ADFS_CLICK_MS)
             except PWTimeout:
                 page.press(ADFS_USER, "Enter")
-            page.wait_for_selector(ADFS_PASS, state="visible", timeout=20000)
+            page.wait_for_selector(ADFS_PASS, state="visible", timeout=_ADFS_FIELD_MS)
 
         page.fill(ADFS_PASS, password)
         try:
-            with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                page.click(ADFS_SUBMIT, timeout=8000)
+            with page.expect_navigation(wait_until="domcontentloaded", timeout=NAVIGATION_MS):
+                page.click(ADFS_SUBMIT, timeout=_ADFS_CLICK_MS)
         except PWTimeout:
             page.press(ADFS_PASS, "Enter")
-            page.wait_for_load_state("domcontentloaded", timeout=20000)
+            page.wait_for_load_state("domcontentloaded", timeout=NAVIGATION_SHORT_MS)
 
     # 等待回到 Blackboard
-    for _ in range(30):
-        page.wait_for_timeout(1000)
+    for _ in range(_REDIRECT_ATTEMPTS):
+        page.wait_for_timeout(_REDIRECT_POLL_MS)
         if _on_blackboard(page):
             break
 
@@ -198,8 +209,8 @@ def ensure_login(page: Page, console: Console, *, headed: bool = False) -> None:
             raise  # 静默模式失败就直接报错，提示改用 --headed
         # 有头模式：可能需要人工过 MFA，留时间给用户在窗口里操作
         console.step("[login] 等待人工完成 MFA / 验证码（最多 120 秒）...")
-        for _ in range(60):
-            page.wait_for_timeout(2000)
+        for _ in range(_MFA_ATTEMPTS):
+            page.wait_for_timeout(_MFA_POLL_MS)
             if is_logged_in(page):
                 console.success("检测到登录成功")
                 return

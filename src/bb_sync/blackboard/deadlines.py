@@ -18,6 +18,10 @@ from bb_sync.blackboard.retry import http_error, read_coverage, stable_view
 from bb_sync.core.deadline_time import extract_time, extract_times
 from bb_sync.core.due_identity import grade_title_keys
 from bb_sync.core.errors import AuthError, NetworkError, UsageError
+from bb_sync.core.timeouts import NAVIGATION_MS
+
+_DEADLINE_READY_MS = 5_000
+_GRADE_SNAPSHOT_ATTEMPTS = 10
 
 # 按行限制在作业名称这一格。相邻的最后活动时间和成绩都不是截止时间。
 _GRADES = r"""() => {
@@ -91,11 +95,11 @@ def _check_location(page: Page, url: str) -> None:
 
 
 def _visit(page: Page, url: str, selector: str) -> bool:
-    response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    response = page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_MS)
     _check_location(page, url)
     if response and response.status >= 400:
         raise http_error(response.status)
-    return wait_for_content(page, selector, 5000, settle_ms=0)
+    return wait_for_content(page, selector, _DEADLINE_READY_MS, settle_ms=0)
 
 
 def _evidence(source: str, text: str, url: str) -> DeadlineEvidence:
@@ -159,7 +163,9 @@ def read_grade_deadlines(page: Page, course: Course) -> list[tuple[str, Deadline
         return snapshot if coverage.covers(keys) and ready else None
 
     results = []
-    for title, text, duplicate in stable_view(page, read, settled, attempts=10):
+    for title, text, duplicate in stable_view(
+        page, read, settled, attempts=_GRADE_SNAPSHOT_ATTEMPTS
+    ):
         label = _DUE.match(text)
         if not label or _NO_DATE.fullmatch(text[label.end() :]):
             continue

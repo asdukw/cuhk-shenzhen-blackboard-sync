@@ -20,6 +20,7 @@ _TIMESTAMP = re.compile(
 )
 _BEIJING = timezone(timedelta(hours=8))
 _LIMIT = 100
+_COLUMNS_TIMEOUT_MS = 10_000
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,7 @@ def read_columns(page: Page, course: Course) -> list[GradeColumn]:
             params={"limit": _LIMIT},
             headers={"Accept": "application/json", "Referer": f"{BASE}/"},
             max_redirects=0,
-            timeout=10_000,
+            timeout=_COLUMNS_TIMEOUT_MS,
         )
         try:
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
