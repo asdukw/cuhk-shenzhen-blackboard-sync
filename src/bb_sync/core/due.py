@@ -7,9 +7,12 @@ from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from bb_sync.blackboard.models import BASE, Course, DueItem
+from bb_sync.core.errors import BbSyncError
 
 #: 分组顺序就是学生处理任务的优先级；「已过期事件」只是留档回看，所以排最后。
 _BUCKET_ORDER = ("overdue", "today", "tomorrow", "next_7_days", "future", "unknown", "past_events")
@@ -263,6 +266,17 @@ _ALIAS_NOTE_RE = re.compile(r"（公告称 [^）]*）")
 _BLOCK_BEGIN = "<!-- bb-sync:begin -->"
 _BLOCK_END = "<!-- bb-sync:end -->"
 _MANUAL_NOTE = "<!-- 以下为手动维护内容，bb-sync 同步时不会覆盖 -->"
+_COURSES_MARKER_RE = re.compile(r"^<!-- bb-sync:courses (.*?) -->$", re.MULTILINE)
+_COURSE_ID_LINK_RE = re.compile(r"\?type=Course&id=(_[0-9A-Za-z]+_1)\)")
+
+
+class DueWriteStatus(StrEnum):
+    """``due.md`` 写入结果，区分实际更新、内容未变与防覆盖保护跳过。"""
+
+    WRITTEN = "written"
+    UNCHANGED = "unchanged"
+    SKIPPED_SCOPE = "skipped_scope"
+    SKIPPED_INCOMPLETE = "skipped_incomplete"
 
 
 def _item_signature(item: DueItem) -> str:
@@ -509,42 +523,108 @@ def _legacy_manual_content(previous: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
-def _manual_content(previous: str) -> str:
-    """取出上一版 due.md 里生成区之外、需要原样保留的内容。"""
+def _split_manual_content(previous: str) -> tuple[str, str]:
+    """拆分上一版 due.md 中生成区之前与之后的手写内容。"""
     if not previous.strip():
-        return ""
+        return "", ""
     begin = previous.find(_BLOCK_BEGIN)
     end = previous.find(_BLOCK_END)
     if begin != -1 and end > begin:
         before = previous[:begin].rstrip()
-        after = previous[end + len(_BLOCK_END) :].strip()
-        manual = f"{before}\n\n{after}".strip()
-    else:
-        manual = _legacy_manual_content(previous)
-    manual = manual.replace(_MANUAL_NOTE, "").strip()
-    return manual
+        after = previous[end + len(_BLOCK_END) :].replace(_MANUAL_NOTE, "").strip()
+        return before, after
+    manual = _legacy_manual_content(previous).replace(_MANUAL_NOTE, "").strip()
+    return "", manual
 
 
-def write_due_markdown(
+def covers_previous_courses(
+    previous: str,
+    course_ids: Collection[str],
+    *,
+    ignored_course_ids: Collection[str] = (),
+) -> bool:
+    """判断本次扫描课程范围是否覆盖原 ``due.md`` 中的课程，避免缩小范围时误删其他课程待办。
+
+    ``ignored_course_ids`` 用于放行已被用户显式退役的课程，避免退役课程后无法更新清单。
+    """
+    if not previous.strip():
+        return True
+    _, begin, tail = previous.partition(_BLOCK_BEGIN)
+    managed = tail.partition(_BLOCK_END)[0] if begin else previous
+    allowed = set(course_ids) | set(ignored_course_ids)
+
+    marker = _COURSES_MARKER_RE.search(managed)
+    if marker is not None:
+        previous_ids = set(marker.group(1).split())
+        return previous_ids <= allowed
+
+    count_match = re.search(r"^> 已检查 (\d+) 门课程", managed, re.MULTILINE)
+    if count_match and int(count_match.group(1)) > len(allowed):
+        return False
+    for line in managed.splitlines():
+        if _LEGACY_MANAGED_LINE_RE.match(line.strip()):
+            course_match = _COURSE_ID_LINK_RE.search(line)
+            if not course_match or course_match.group(1) not in allowed:
+                return False
+    return True
+
+
+def _read_previous(path: Path) -> str:
+    """读取现有 ``due.md``；文件不存在返回空串，读取失败直接报错避免误覆盖。"""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as exc:
+        raise BbSyncError(f"无法读取原待办，未写入 {path}（{exc}）") from exc
+
+
+def _replace_file(path: Path, content: str) -> None:
+    """同目录写完临时文件再原子替换，避免写入中断留下残缺 ``due.md``。"""
+    resolved = path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    pending: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", dir=resolved.parent, encoding="utf-8", delete=False
+        ) as tmp:
+            pending = Path(tmp.name)
+            tmp.write(content)
+        if resolved.exists():
+            pending.chmod(resolved.stat().st_mode)
+        pending.replace(resolved)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def update_due_markdown(
     path: Path,
     courses: list[Course],
     items: list[DueItem],
     *,
     failed: int = 0,
+    retired_course_ids: Collection[str] = (),
     today: date | None = None,
     generated_at: datetime | None = None,
-) -> bool:
-    """写入 ``due.md``；父目录不存在时自动创建。返回是否真的写了文件。
+) -> DueWriteStatus:
+    """带防覆盖保护地更新 ``due.md``。
 
-    内容（除更新时间外）和现有文件一样时保持原样：每次运行都重写会把「更新时间」
-    一起改掉，即使待办一条没变，git 里也多出一份只有时间戳的 diff。
+    保护两条原则：
+    1. 若已有 ``due.md`` 且本次课程范围未覆盖原清单中的其他课程（如 ``--course`` 单课同步），
+       跳过写入以保留其他课程条目、已勾选 ``- [x]`` 与手写备忘；
+    2. 若已有 ``due.md`` 且本次扫描存在真实的页面/网络读取失败，跳过写入不破坏原清单。
     """
-    previous = ""
-    if path.exists():
-        try:
-            previous = path.read_text(encoding="utf-8")
-        except OSError:
-            previous = ""
+    if not courses:
+        return DueWriteStatus.SKIPPED_INCOMPLETE
+    previous = _read_previous(path)
+    if failed and previous.strip():
+        return DueWriteStatus.SKIPPED_INCOMPLETE
+
+    course_ids = {course.bb_id for course in courses}
+    if not covers_previous_courses(previous, course_ids, ignored_course_ids=retired_course_ids):
+        return DueWriteStatus.SKIPPED_SCOPE
+
     checked = _checked_entries(previous)
     content = build_due_markdown(
         courses,
@@ -556,23 +636,57 @@ def write_due_markdown(
         done=checked.signatures,
         completed=checked.tasks,
     )
-    managed = f"{_BLOCK_BEGIN}\n{content.rstrip()}\n{_BLOCK_END}"
-    manual = _manual_content(previous)
-    if manual:
-        managed = f"{managed}\n\n{_MANUAL_NOTE}\n\n{manual}"
+    scope_line = f"<!-- bb-sync:courses {' '.join(sorted(course_ids))} -->"
+    managed = f"{_BLOCK_BEGIN}\n{content.rstrip()}\n{scope_line}\n{_BLOCK_END}"
+    before, after = _split_manual_content(previous)
+    if before:
+        managed = f"{before}\n\n{managed}"
+    if after:
+        managed = f"{managed}\n\n{_MANUAL_NOTE}\n\n{after}"
     managed += "\n"
     if previous and _without_timestamp(previous) == _without_timestamp(managed):
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(managed, encoding="utf-8")
-    return True
+        return DueWriteStatus.UNCHANGED
+    try:
+        _replace_file(path, managed)
+    except OSError as exc:
+        raise BbSyncError(f"无法更新待办 {path}（{exc}）") from exc
+    return DueWriteStatus.WRITTEN
+
+
+def write_due_markdown(
+    path: Path,
+    courses: list[Course],
+    items: list[DueItem],
+    *,
+    failed: int = 0,
+    retired_course_ids: Collection[str] = (),
+    today: date | None = None,
+    generated_at: datetime | None = None,
+) -> bool:
+    """写入 ``due.md``；父目录不存在时自动创建。返回是否真的写了文件。
+
+    内容（除更新时间外）和现有文件一样，或触发防覆盖保护跳过时返回 False。
+    """
+    status = update_due_markdown(
+        path,
+        courses,
+        items,
+        failed=failed,
+        retired_course_ids=retired_course_ids,
+        today=today,
+        generated_at=generated_at,
+    )
+    return status == DueWriteStatus.WRITTEN
 
 
 __all__ = [
+    "DueWriteStatus",
     "build_due_markdown",
+    "covers_previous_courses",
     "kind_label",
     "merge_due_items",
     "relative_due",
     "sort_due_items",
+    "update_due_markdown",
     "write_due_markdown",
 ]

@@ -473,18 +473,19 @@ def run_sync(options: SyncOptions) -> SyncStats:
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
-        courses = scraper.scrape_courses(page, include, console)
-        if not courses:
+        all_courses = scraper.scrape_courses(page, include, console)
+        if not all_courses:
             raise NotFoundError(
                 "未发现课程",
                 "确认已登录且账号下有课程；也可用 bb-sync course list 先看看",
             )
         courses = _apply_retired_filter(
-            courses,
+            all_courses,
             settings.retired,
             include_retired=options.include_retired,
             console=console,
         )
+        retired_ids = {c.bb_id for c in all_courses} - {c.bb_id for c in courses}
 
         # 先算出每门课的落盘目录并整体打印，再逐门开始下载
         for course in courses:
@@ -536,21 +537,38 @@ def run_sync(options: SyncOptions) -> SyncStats:
         elif scan.both_failed == len(courses):
             console.warn("[due] 所有课程待办抓取失败，保留现有 due.md")
         else:
-            changed = due.write_due_markdown(due_path, courses, due_items, failed=scan.incomplete)
-            tail = _due_write_tail(changed)
-            if due_items:
-                console.line(("[due] ", STYLE_ACCENT), (f"{len(due_items)} 项{tail}", STYLE_TEXT))
-            elif scan.incomplete:
-                console.line(
-                    ("[due] ", STYLE_ACCENT),
-                    (f"未读取到待办（部分课程失败）{tail}", STYLE_MUTED),
+            write_status = due.update_due_markdown(
+                due_path,
+                courses,
+                due_items,
+                failed=scan.incomplete,
+                retired_course_ids=retired_ids,
+            )
+            if write_status == due.DueWriteStatus.SKIPPED_SCOPE:
+                console.warn(f"[due] 本次课程范围未覆盖原清单中的其他课程，已保留现有 {due_path}")
+            elif write_status == due.DueWriteStatus.SKIPPED_INCOMPLETE:
+                console.warn(
+                    f"[due] 有 {scan.incomplete} 门课程待办或公告读取失败，已保留现有 {due_path}"
                 )
             else:
-                console.line(
-                    ("[due] ", STYLE_ACCENT), (f"Congratulations! 没有待办{tail}", STYLE_SUCCESS)
-                )
-            if note := due.conflict_note(due_items):
-                console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
+                changed = write_status == due.DueWriteStatus.WRITTEN
+                tail = _due_write_tail(changed)
+                if due_items:
+                    console.line(
+                        ("[due] ", STYLE_ACCENT), (f"{len(due_items)} 项{tail}", STYLE_TEXT)
+                    )
+                elif scan.incomplete:
+                    console.line(
+                        ("[due] ", STYLE_ACCENT),
+                        (f"未读取到待办（部分课程失败）{tail}", STYLE_MUTED),
+                    )
+                else:
+                    console.line(
+                        ("[due] ", STYLE_ACCENT),
+                        (f"Congratulations! 没有待办{tail}", STYLE_SUCCESS),
+                    )
+                if note := due.conflict_note(due_items):
+                    console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
 
         due_by_course: dict[str, list[DueItem]] = {}
         for item in due_items:
@@ -712,18 +730,19 @@ def run_due(options: DueOptions) -> DueStats:
     with launcher.open_page(console, headed=options.headed, keep_open=options.keep_open) as page:
         ensure_login(page, console, headed=options.headed)
 
-        courses = scraper.scrape_courses(page, include, console)
-        if not courses:
+        all_courses = scraper.scrape_courses(page, include, console)
+        if not all_courses:
             raise NotFoundError(
                 "未发现课程",
                 "确认已登录且账号下有课程；也可用 bb-sync course list 先看看",
             )
         courses = _apply_retired_filter(
-            courses,
+            all_courses,
             settings.retired,
             include_retired=options.include_retired,
             console=console,
         )
+        retired_ids = {c.bb_id for c in all_courses} - {c.bb_id for c in courses}
 
         stats.courses = [course.code or course.title for course in courses]
         announcements = _load_announcements(page, courses, console)
@@ -738,20 +757,31 @@ def run_due(options: DueOptions) -> DueStats:
             )
 
         stats.items = scan.items
-        changed = due.write_due_markdown(
+        write_status = due.update_due_markdown(
             options.root / "due.md",
             courses,
             scan.items,
             failed=scan.incomplete,
+            retired_course_ids=retired_ids,
         )
 
     console.rule("待办汇总")
+    if write_status == due.DueWriteStatus.SKIPPED_SCOPE:
+        summary_tail = f"本次课程范围未覆盖原清单，已保留现有 {stats.path}"
+    elif write_status == due.DueWriteStatus.SKIPPED_INCOMPLETE:
+        summary_tail = f"部分课程读取失败，已保留现有 {stats.path}"
+    elif write_status == due.DueWriteStatus.WRITTEN:
+        summary_tail = f"已写入 {stats.path}"
+    else:
+        summary_tail = f"{stats.path} 内容未变，未重写"
     console.line(
         ("发现 ", STYLE_TEXT),
         (str(stats.total), f"{STYLE_HEADING} {STYLE_WARN if stats.total else STYLE_SUCCESS}"),
         (" 项待办，", STYLE_TEXT),
-        (f"已写入 {stats.path}" if changed else f"{stats.path} 内容未变，未重写", STYLE_MUTED),
+        (summary_tail, STYLE_MUTED),
     )
+    if write_status == due.DueWriteStatus.SKIPPED_SCOPE:
+        console.warn(f"[due] 本次课程范围未覆盖原清单中的其他课程，已保留现有 {stats.path}")
     problems = []
     if stats.failed:
         problems.append(f"{stats.failed} 门课程 To Do 抓取失败")
@@ -760,7 +790,12 @@ def run_due(options: DueOptions) -> DueStats:
     if note := due.conflict_note(stats.items):
         console.line(("[due] ", STYLE_ACCENT), (note, STYLE_WARN))
     if problems:
-        console.warn("；".join(problems) + "，due.md 可能不完整")
+        tail = (
+            "已保留现有 due.md"
+            if write_status == due.DueWriteStatus.SKIPPED_INCOMPLETE
+            else "due.md 可能不完整"
+        )
+        console.warn("；".join(problems) + f"，{tail}")
     return stats
 
 

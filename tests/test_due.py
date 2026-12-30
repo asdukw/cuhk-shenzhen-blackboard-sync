@@ -1847,3 +1847,242 @@ def test_print_due_details_empty_writes_congratulations() -> None:
     # 没有待办时不打印空的明细标题
     assert fake.rules == []
     assert fake.messages == ["[due] Congratulations! 没有待办。"]
+
+
+# ---------------------------------------------------------------- due.md 防覆盖保护
+
+
+def test_update_due_markdown_skips_overwrite_when_scope_narrowed(tmp_path: Path) -> None:
+    """缩小课程范围（如 --course 单课）时必须保留原 due.md 中的其他课程、勾选与手写备忘。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import DueWriteStatus, update_due_markdown
+
+    path = tmp_path / "due.md"
+    c1 = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    c2 = Course(bb_id="_2_1", title="MDS5110: NLP")
+    i1 = DueItem("_1_1", "CSC5010", c1.title, "Homework 1", date(2026, 11, 10))
+    i2 = DueItem("_2_1", "MDS5110", c2.title, "Project Proposal", date(2026, 11, 15))
+
+    status = update_due_markdown(
+        path,
+        [c1, c2],
+        [i1, i2],
+        today=date(2026, 11, 1),
+        generated_at=datetime(2026, 11, 1, 9, 0),
+    )
+    assert status == DueWriteStatus.WRITTEN
+
+    # 手工勾选两项并在标记区前后添加备忘
+    original = (
+        "# 顶部手写备忘\n\n"
+        + path.read_text(encoding="utf-8").replace("- [ ] ", "- [x] ")
+        + "\n## 底部手写计划\n\n- 周末复习。\n"
+    )
+    path.write_text(original, encoding="utf-8")
+
+    # 1. 同范围重复同步：顶部/底部备忘与两处勾选均完整保留
+    same = update_due_markdown(
+        path,
+        [c1, c2],
+        [i1, i2],
+        today=date(2026, 11, 1),
+        generated_at=datetime(2026, 11, 1, 10, 0),
+    )
+    assert same in (DueWriteStatus.WRITTEN, DueWriteStatus.UNCHANGED)
+    after_same = path.read_text(encoding="utf-8")
+    assert "# 顶部手写备忘" in after_same
+    assert "## 底部手写计划" in after_same
+    assert after_same.count("- [x] ") == 2
+
+    # 2. 仅同步 c1 单课：触发范围保护，文件字节级不变
+    before_narrow = path.read_bytes()
+    narrow = update_due_markdown(
+        path,
+        [c1],
+        [i1],
+        today=date(2026, 11, 1),
+        generated_at=datetime(2026, 11, 1, 11, 0),
+    )
+    assert narrow == DueWriteStatus.SKIPPED_SCOPE
+    assert path.read_bytes() == before_narrow
+
+
+def test_update_due_markdown_allows_update_when_missing_course_is_retired(tmp_path: Path) -> None:
+    """原清单里的课程被用户显式退役后，全量同步应正常更新 due.md。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import DueWriteStatus, update_due_markdown
+
+    path = tmp_path / "due.md"
+    c1 = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    c2 = Course(bb_id="_2_1", title="MDS5110: NLP")
+    i1 = DueItem("_1_1", "CSC5010", c1.title, "Homework 1", date(2026, 11, 10))
+    i2 = DueItem("_2_1", "MDS5110", c2.title, "Project Proposal", date(2026, 11, 15))
+
+    assert (
+        update_due_markdown(
+            path, [c1, c2], [i1, i2], today=date(2026, 11, 1), generated_at=datetime(2026, 11, 1)
+        )
+        == DueWriteStatus.WRITTEN
+    )
+
+    status = update_due_markdown(
+        path,
+        [c1],
+        [i1],
+        retired_course_ids={"_2_1"},
+        today=date(2026, 11, 1),
+        generated_at=datetime(2026, 11, 2),
+    )
+    assert status == DueWriteStatus.WRITTEN
+    text = path.read_text(encoding="utf-8")
+    assert "Homework 1" in text
+    assert "Project Proposal" not in text
+
+
+def test_update_due_markdown_protects_legacy_file_on_narrow_scope(tmp_path: Path) -> None:
+    """没有 bb-sync:courses 标记的旧版 due.md 也能识别课程范围缩小并拒绝覆盖。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import DueWriteStatus, update_due_markdown
+
+    path = tmp_path / "due.md"
+    legacy = (
+        "# Blackboard 待办\n\n"
+        "> 更新时间：2026-10-31 09:00（本地时间）\n"
+        "> 已检查 2 门课程，发现 2 项待办；按优先级和截止日期排列。\n\n"
+        "## 未来 7 天（2）\n\n"
+        "- [x] **2026-11-05**（还有 5 天） — "
+        "[CSC5010](https://bb.cuhk.edu.cn/webapps/blackboard/execute/launcher"
+        "?type=Course&id=_1_1) — Homework 1\n"
+        "- [ ] **2026-11-06**（还有 6 天） — "
+        "[MDS5110](https://bb.cuhk.edu.cn/webapps/blackboard/execute/launcher"
+        "?type=Course&id=_2_1) — Lab 2\n"
+    )
+    path.write_text(legacy, encoding="utf-8")
+    c1 = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    i1 = DueItem("_1_1", "CSC5010", c1.title, "Homework 1", date(2026, 11, 5))
+
+    status = update_due_markdown(
+        path, [c1], [i1], today=date(2026, 10, 31), generated_at=datetime(2026, 10, 31, 12, 0)
+    )
+    assert status == DueWriteStatus.SKIPPED_SCOPE
+    assert path.read_text(encoding="utf-8") == legacy
+
+
+def test_update_due_markdown_skips_overwrite_on_partial_read_failure(tmp_path: Path) -> None:
+    """扫描存在真实的页面/网络读取失败（failed > 0）时，不覆盖已有 due.md。"""
+    from datetime import date, datetime
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core.due import DueWriteStatus, update_due_markdown
+
+    path = tmp_path / "due.md"
+    c1 = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    c2 = Course(bb_id="_2_1", title="MDS5110: NLP")
+    i1 = DueItem("_1_1", "CSC5010", c1.title, "Homework 1", date(2026, 11, 10))
+    i2 = DueItem("_2_1", "MDS5110", c2.title, "Project Proposal", date(2026, 11, 15))
+
+    assert (
+        update_due_markdown(
+            path, [c1, c2], [i1, i2], today=date(2026, 11, 1), generated_at=datetime(2026, 11, 1)
+        )
+        == DueWriteStatus.WRITTEN
+    )
+    before = path.read_bytes()
+
+    status = update_due_markdown(
+        path,
+        [c1, c2],
+        [i1],
+        failed=1,
+        today=date(2026, 11, 1),
+        generated_at=datetime(2026, 11, 1, 12, 0),
+    )
+    assert status == DueWriteStatus.SKIPPED_INCOMPLETE
+    assert path.read_bytes() == before
+
+
+def test_run_sync_and_run_due_keep_existing_due_on_partial_failure_or_narrow_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """service 层在部分课程读取失败或单课范围缩小时均保护现有 due.md。"""
+    from datetime import date
+
+    from bb_sync.blackboard.models import Course, DueItem
+    from bb_sync.core import service
+    from bb_sync.core.config import Settings
+    from bb_sync.core.output import Console
+
+    class DummyPage:
+        request = None
+
+    c1 = Course(bb_id="_1_1", title="CSC5010: Artificial Intelligence")
+    c2 = Course(bb_id="_2_1", title="MDS5110: NLP")
+    i1 = DueItem("_1_1", "CSC5010", c1.title, "Homework 1", date(2026, 11, 10))
+    i2 = DueItem("_2_1", "MDS5110", c2.title, "Lab 1", date(2026, 11, 12))
+
+    monkeypatch.setattr(
+        service.launcher,
+        "open_page",
+        lambda *args, **kwargs: contextlib.nullcontext(DummyPage()),
+    )
+    monkeypatch.setattr(service, "ensure_login", lambda *args, **kwargs: None)
+    monkeypatch.setattr(service, "sync_course", lambda *args, **kwargs: None)
+    monkeypatch.setattr(service.scraper, "scrape_announcement_entries", lambda page: [])
+
+    def fake_courses(page, include, console):
+        if include == ["CSC5010"]:
+            return [c1]
+        return [c1, c2]
+
+    monkeypatch.setattr(service.scraper, "scrape_courses", fake_courses)
+    monkeypatch.setattr(
+        service.scraper,
+        "scrape_due_items",
+        lambda page, course, console: [i1] if course.bb_id == "_1_1" else [i2],
+    )
+
+    # 先全量生成 due.md
+    service.run_due(
+        service.DueOptions(
+            settings=Settings(root=str(tmp_path)),
+            root=tmp_path,
+            console=Console(quiet=True),
+        )
+    )
+    due_path = tmp_path / "due.md"
+    baseline = due_path.read_bytes()
+    assert b"Homework 1" in baseline and b"Lab 1" in baseline
+
+    # 单课 run --course CSC5010 不覆盖 due.md
+    service.run_sync(
+        service.SyncOptions(
+            settings=Settings(root=str(tmp_path), announcements=False),
+            config_path=tmp_path / "config.yaml",
+            root=tmp_path,
+            console=Console(quiet=True),
+            courses=["CSC5010"],
+        )
+    )
+    assert due_path.read_bytes() == baseline
+
+    # 模拟 1 门课 To Do 网络异常：run_due 仍保留原 due.md
+    def flaky_due(page, course, console):
+        if course.bb_id == "_2_1":
+            raise RuntimeError("network timeout")
+        return [i1]
+
+    monkeypatch.setattr(service.scraper, "scrape_due_items", flaky_due)
+    service.run_due(
+        service.DueOptions(
+            settings=Settings(root=str(tmp_path)),
+            root=tmp_path,
+            console=Console(quiet=True),
+        )
+    )
+    assert due_path.read_bytes() == baseline
