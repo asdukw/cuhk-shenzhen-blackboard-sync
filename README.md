@@ -287,7 +287,7 @@ bb-sync submit --url "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment
 bb-sync submit --url "<同上>" --file submission.zip --yes
 ```
 
-也可以不给整条 URL，直接用内部 ID：`--course _18482_1 --content _691169_1`。`--file` 可重复，一次挂多个附件；提交后以站点回执为准，没等到回执会报错提示你到页面确认，不会假装成功。
+也可以不给整条 URL，直接用内部 ID：`--course _18482_1 --content _691169_1`。`--file` 可重复，一次挂多个附件；确认提交后，命令最多点击一次提交按钮。等待跳转超时时只检查当前页的回执，不会刷新或再次点击。若结果未知，请先到 Blackboard 核对提交历史和文件名，避免重复提交。
 
 已有提交记录时，普通 `submit` 会停止，不会重复提交。确认该作业允许追加提交后，先加 `--resubmit` 预览追加计划，核对目标、附件和“追加提交”模式无误后，再加 `--resubmit --yes`：
 

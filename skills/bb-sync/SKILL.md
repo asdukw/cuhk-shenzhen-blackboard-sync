@@ -146,7 +146,7 @@ bb-sync submit --url "https://bb.cuhk.edu.cn/webapps/assignment/uploadAssignment
 bb-sync submit --url "<同上>" --file report.pdf --file code.zip --yes
 ```
 
-也可以用 `--course _18482_1 --content _691169_1` 代替整条 URL。可选 `--comment "备注"`。命令只有在站点返回回执后才输出 `submitted: true`；等不到回执会报错，不要把它当成成功。
+也可以用 `--course _18482_1 --content _691169_1` 代替整条 URL。可选 `--comment "备注"`。命令只有在站点返回回执后才输出 `submitted: true`；点击后跳转超时只检查当前页。结果未知时先核对 Blackboard 提交历史与附件，禁止自动重试或改用 `--resubmit`。
 
 已有提交时，默认不要重复提交。用户明确确认要重交且作业允许追加后，先加 `--resubmit` 预览，再在确认目标与附件无误后运行 `--resubmit --yes`。该流程会在回执页点击 `Start New` 创建新 attempt，并保留旧 attempt；它不是覆盖或删除历史提交。
 

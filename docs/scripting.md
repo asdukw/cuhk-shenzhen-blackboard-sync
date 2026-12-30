@@ -58,6 +58,10 @@ bb-sync --json doctor       | jq '.ok'
 | `config init` | 对象：`{"path","created": bool}` |
 | `config path` | 纯文本路径（此命令恒为文本，不带 JSON 包装） |
 
+### 提交结果未知
+
+`submit --yes` 最多点击一次提交按钮。导航超时后只检查当前页面，收到新增回执才报告成功。没有回执或浏览器断线时，非零退出码无法说明站点是否已接收文件。脚本应停止并提示核对 Blackboard 提交历史，不要自动重试。
+
 ### OCTE 部分失败
 
 `bb-sync --json cte` 只在成功时输出 JSON。旧脚本如果在部分失败时读取 stdout 中的 `items`，需改为先检查退出码。

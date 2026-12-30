@@ -40,9 +40,11 @@ uv run pyright
 
 ## 测试分层
 
-- `tests/test_units.py`：纯逻辑单元测试，覆盖配置分层与行级编辑、文件名和分类推断、异常与退出码映射等。
+- 配置分层和行级编辑见 `tests/test_config.py`、`tests/test_config_store.py`。抓取解析、下载与输出分别在 `test_scraper_parsing.py`、`test_downloader.py`、`test_output.py`。
+- 待办保护按范围、复查、勾选与来源拆分，见[待办测试地图](docs/testing.md#待办同步)。共用夹具放在 `tests/conftest.py`，普通辅助函数放在对应的辅助模块。
+- `tests/test_service_errors.py` 经真实 CLI 入口验证错误处理。模拟外部读取故障时请使用对应的 Playwright、网络或文件系统异常。
 - `tests/test_cli_e2e.py`：把完整命令链跑在进程内的端到端测试，覆盖命令行契约、退出码、stdout/stderr 分流和配置读写。
-- `tests/test_sis.py`：SIS 课程查询的纯解析与 CLI 契约。
+- `tests/test_sis.py`、`tests/test_sis_client.py` 和 `tests/test_octe.py` 覆盖 SIS 与 OCTE 的解析、换帧和提交边界。
 - `tests/test_update_e2e.py`：自动更新提示的通道行为。
 
 测试环境通过 `tests/conftest.py` 隔离 `BB_SYNC_HOME`、工作目录、系统钥匙串和浏览器 profile 路径，

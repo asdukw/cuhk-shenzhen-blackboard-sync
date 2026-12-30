@@ -22,11 +22,25 @@ Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
 
 ## 测试分层
 
-通用逻辑放在 `tests/test_units.py`。命令行契约、退出码、输出分流与冷启动由
-`tests/test_cli_e2e.py` 验证。SIS、提交、状态查询、技能安装与更新提示各有独立测试。
+测试按职责划分。以下路径均相对于 `tests/`。共享的浏览器模拟和待办构造函数分别放在
+`browser_helpers.py` 与 `due_protection_helpers.py`，避免测试文件相互导入。
+
+| 核对重点 | 测试文件 |
+| --- | --- |
+| 配置分层、行级编辑、凭据、环境检查 | `test_config.py`、`test_config_store.py`、`test_credentials.py`、`test_doctor.py` |
+| 浏览器生命周期、租约、登录 | `test_browser_launcher.py`、`test_browser_leases.py`、`test_login.py` |
+| 目录、分类、To Do 与公告 | `test_scraper_parsing.py`、`test_todos.py`、`test_announcements.py`、`test_announcement_parsing.py` |
+| 下载索引、落盘和同步 | `test_download_index.py`、`test_downloader.py`、`test_sync.py` |
+| 输出、退出码、断线与命令契约 | `test_output.py`、`test_errors.py`、`test_service_disconnect.py`、`test_service_errors.py`、`test_cli_e2e.py` |
+| 提交、状态查询、SIS、OCTE | `test_submit.py`、`test_status.py`、`test_sis.py`、`test_sis_client.py`、`test_octe.py` |
+| 技能安装与更新提示 | `test_skill.py`、`test_update.py`、`test_update_e2e.py` |
+
+`test_service_errors.py` 经真实的 `cli.main` 验证内部错误、认证失败、网络故障和断线。测试中的站点和文件响应均由模拟对象提供。冷启动测试会清掉命令模块缓存，替换命令入口时务必在用例中取当前模块。
 
 `tests/test_sis_client.py` 用模拟时钟和可替换的帧检查旧课程、延迟加载、永久超时与购物车单次写入。
 `tests/test_octe.py` 用模拟客户端检查评教预览、筛课、多教师、背景字段提示和部分失败后的输出。
+
+五个 Blackboard 命令共用登录会话。`test_service_disconnect.py` 验证登录失败时的参数传递、退出码及标签页、Playwright、浏览器会话的释放顺序。测试替换实际调用的模块属性。例如，使用 `scan_notices.load_announcements` 同时覆盖首读和复查，使用 `content_tasks.parse_content_tasks` 模拟正文解析故障。
 
 ### 待办同步
 
@@ -34,7 +48,11 @@ Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
 
 | 文件 | 核对重点 |
 | --- | --- |
-| `test_due_protection.py` | `due` 与 `run` 的扫描范围、缺项复查、多来源冲突与迁移、勾选与手写笔记保留 |
+| `test_task_merge.py`、`test_task_markdown.py`、`test_task_write.py` | 任务合并、Markdown 渲染与写入 |
+| `test_due_scope.py`、`test_due_checkboxes.py` | 扫描范围、预览与失败写入、勾选归属、手写笔记保留 |
+| `test_due_missing_content.py`、`test_due_missing_todos.py`、`test_due_delivery.py` | 写前复核、目录缺项、未勾选任务、交付步骤与时间丢失 |
+| `test_due_grades.py`、`test_due_recheck.py`、`test_due_announcement_changes.py` | 评分日期、跨课程复查、公告改期 |
+| `test_due_mixed_sources.py`、`test_due_projects.py` | 多来源冲突、项目阶段、交付物迁移与连续同步 |
 | `test_content_scan.py` | 课程发现、目录深度、附件、共用主页、分批加载与局部重试 |
 | `test_content_tasks.py` | 正文、VeriGuide 与公告里的作业、交付步骤、免交范围和资料误判 |
 | `test_deadline_time.py` | 截止日期与时刻、跨年区间、真实延期与否定表达、多来源冲突 |
@@ -65,7 +83,7 @@ uv run pyright
 ```
 
 涉及 CLI 契约、配置或输出通道的改动必须跑完整四件套；纯文档改动至少自查命令示例。
-只跑子集时用 `uv run pytest tests/test_units.py -k <pattern>`。
+例如，单独验证提交超时可运行 `uv run pytest tests/test_submit.py -k submit_unknown_result`。
 
 ## CI
 
@@ -89,7 +107,7 @@ SIS 查询的真实站点验证使用只读命令，例如
 
 ### 验证待办保护
 
-离线测试运行 `uv run pytest tests/test_due_protection.py -v`。如需在 Blackboard 试用，请新建一个专用输出目录，避免改动日常清单。以下命令在 PowerShell 和 zsh / bash 中通用，请将课程代码替换成实际选修的课程。
+用 `uv run pytest -k "test_due_" -v` 运行待办保护测试及名称匹配的其他用例。只核对写入与范围时，可运行 `uv run pytest tests/test_due_scope.py tests/test_due_missing_content.py -v`。如需在 Blackboard 试用，请新建一个专用输出目录，避免改动日常清单。以下命令在 PowerShell 和 zsh / bash 中通用，请将课程代码替换成实际选修的课程。
 
 1. 用 `bb-sync --json due --root ./due-trial` 扫描至少两门课。完整扫描后应看到 `written`。如果出现 `skipped_incomplete`，先核对提示中缺失的课程或来源，此时不会生成清单。
 2. 在测试清单中勾选一项，并在 `<!-- bb-sync:end -->` 后加一行笔记。运行 `bb-sync --json due --course CSC5010 --root ./due-trial`。单课扫描正常时应返回 `skipped_scope`，原文件和修改时间保持不变。
