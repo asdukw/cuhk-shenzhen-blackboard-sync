@@ -31,22 +31,31 @@ from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync.blackboard import events
+from bb_sync.blackboard.content import collect_menu_links, find_files
+from bb_sync.blackboard.content_text import (
+    body_evidence,
+    categorize,
+    content_id,
+    match_category,
+    parse_due_date,
+    sanitize_filename,
+)
 from bb_sync.blackboard.models import (
-    _PORTAL_COURSES,
-    _PORTAL_HOME,
+    ANNOUNCEMENT_URL,
     BASE,
     PAST_EVENT_RETENTION_DAYS,
+    PORTAL_COURSES,
+    PORTAL_HOME,
     Course,
     DeadlineEvidence,
     DueItem,
     EventChange,
-    FileItem,
 )
+from bb_sync.blackboard.page_state import check_module_location, list_snapshot, wait_for_content
 from bb_sync.blackboard.retry import TransientReadError, http_error, read_coverage, stable_view
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.deadline_text import (
     CLOSING_RE,
-    DATE_CHANGE_RE,
     DEADLINE_LIST_HEADING,
     DEADLINE_LIST_ITEM,
     deadline_clauses,
@@ -88,41 +97,6 @@ from bb_sync.core.submission import (
 # ---------------------------------------------------------------- 文本工具
 
 
-@lru_cache(maxsize=512)
-def _keyword_pattern(keyword: str) -> re.Pattern[str]:
-    """编译单个关键词的匹配规则。
-
-    英文关键词按「词」匹配（允许复数 ``-s`` / ``-es``，紧跟数字如 ``hw1``，以及
-    CamelCase 拼接如 ``PropLogicHomeWork2026``），避免 ``lab`` 命中 ``Syllabus``、
-    ``collaborate`` 这类单词内部子串；中文关键词仍按包含匹配。
-    """
-    escaped = re.escape(keyword)
-    if re.search(r"[A-Za-z]", keyword):
-        # 词边界之外也认 CamelCase 拼接（PropLogicHomeWork2026 里的 HomeWork），
-        # 但前一个字符是小写、当前字符是小写时不算边界（Syllabus 里的 lab）。
-        body = rf"(?i:{escaped}(?:e?s)?)"
-        return re.compile(rf"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z])){body}(?![A-Za-z])")
-    return re.compile(escaped, re.IGNORECASE)
-
-
-def match_category(text: str, keywords: dict) -> str | None:
-    """命中关键词返回分类，未命中返回 None（由调用方决定默认值）。"""
-    t = text or ""
-    for cat in ("assignments", "tutorials"):  # 优先级高的先匹配
-        for kw in keywords.get(cat, []):
-            if kw and _keyword_pattern(kw.casefold()).search(t):
-                return cat
-    for kw in keywords.get("lectures", []):
-        if kw and _keyword_pattern(kw.casefold()).search(t):
-            return "lectures"
-    return None
-
-
-def categorize(text: str, keywords: dict) -> str:
-    """分类兜底：未命中任何关键词归 lectures。"""
-    return match_category(text, keywords) or "lectures"
-
-
 _STOP_WORDS = {
     "THE",
     "AND",
@@ -143,16 +117,6 @@ _STOP_WORDS = {
     "TERM",
     "PART",
 }
-
-
-#: Blackboard 内容区 URL 里的 content_id，形如 ``_691169_1``
-_CONTENT_ID_RE = re.compile(r"content_id=(_\d+_1)")
-
-
-def content_id(href: str) -> str | None:
-    """从 ``listContent.jsp`` 链接提取 Blackboard content_id；提取不到返回 None。"""
-    match = _CONTENT_ID_RE.search(href or "")
-    return match.group(1) if match else None
 
 
 def make_slug(course: Course) -> str:
@@ -181,49 +145,6 @@ def make_slug(course: Course) -> str:
 
 
 # ---------------------------------------------------------------- 页面抓取
-
-
-def _wait_for_content(page: Page, selector: str, timeout_ms: int, *, settle_ms: int = 300) -> bool:
-    """等待关键内容渲染，最多不超过原来的固定等待时间。
-
-    原实现用固定 ``wait_for_timeout`` 盲等：快页面浪费时间，慢页面又可能不够。
-    改为等目标选择器出现，再等网络空闲以排除「只渲染了一半」的窗口；选择器未出现（空列表等）
-    时等满 ``timeout_ms`` 后继续。返回 False 表示未确认网络空闲，需要更谨慎地核对快照。
-    """
-    deadline = time.monotonic() + timeout_ms / 1000
-    try:
-        page.wait_for_selector(selector, timeout=timeout_ms, state="attached")
-    except PWTimeout:
-        return False
-    remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-    if not remaining_ms:
-        return False
-    try:
-        page.wait_for_load_state("networkidle", timeout=remaining_ms)
-    except PWTimeout:
-        return False
-    remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-    if remaining_ms and settle_ms:
-        page.wait_for_timeout(min(settle_ms, remaining_ms))
-    return bool(remaining_ms)
-
-
-# 列表可以在网络空闲后由定时器分批生成。以当前文档的 DOMContentLoaded 为起点，
-# 首两秒内继续记录已见内容，随后仍需连续一致的快照。只用于 BB 列表，不拖慢详情页。
-_LIST_STATE = """
-    const nav = performance.getEntriesByType('navigation')[0];
-    const initial = performance.now() - (nav?.domContentLoadedEventStart || 0) < 2000;
-    const visibleHint = node => {
-        if (node.closest('[hidden], [aria-hidden="true"]')) return false;
-        return node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible' &&
-            (!node.checkVisibility || node.checkVisibility({checkOpacity: true}));
-    };
-"""
-
-
-def list_snapshot(script: str) -> str:
-    """在同一次 DOM 取样中判断首屏和空提示，避免跨帧拼接。"""
-    return "arg => {" + _LIST_STATE + "return (" + script + ")(arg);}"
 
 
 _COURSE_LINK = "a[href*='launcher?']"
@@ -329,7 +250,7 @@ def _course_links(page: Page, console: Console) -> dict[str, str]:
                 continue
         return False
 
-    for portal in (_PORTAL_COURSES, _PORTAL_HOME):
+    for portal in (PORTAL_COURSES, PORTAL_HOME):
         try:
             resp = page.goto(portal, wait_until="domcontentloaded", timeout=30000)
         except PWTimeout as exc:
@@ -365,48 +286,6 @@ def scrape_courses(page: Page, include, console: Console) -> list[Course]:
     return courses
 
 
-def collect_menu_links(page: Page, course: Course) -> list[tuple[str, str]]:
-    """获取课程左侧菜单中的内容区链接，返回 ``[(url, 菜单名), ...]``。"""
-    page.goto(
-        f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}",
-        wait_until="domcontentloaded",
-        timeout=30000,
-    )
-    _wait_for_content(page, "a[href*='listContent.jsp']", 2500)
-    pairs = page.eval_on_selector_all(
-        "a[href*='listContent.jsp']", "els => els.map(e => [e.href, (e.innerText || '').trim()])"
-    )
-    seen: set[str] = set()
-    out: list[tuple[str, str]] = []
-    for href, name in pairs:
-        cid = content_id(href)
-        if not cid:
-            continue
-        if cid in seen:
-            continue
-        seen.add(cid)
-        out.append((href, name or cid))
-    return out
-
-
-def sanitize_filename(name: str) -> str:
-    """把标题转成合法文件名（去非法字符、截断到 150 字符）。"""
-    import unicodedata
-
-    name = unicodedata.normalize("NFKC", name).strip()
-    name = re.sub(r'[\\/:*?"<>|]+', "_", name)
-    return name[:150] or "untitled"
-
-
-def parse_due_date(text: str) -> date | None:
-    """系统截止栏只接受一个明确日期。缺年或出现不同日期时留给用户核对。"""
-    dates = find_dated_parts(text or "", date.today())
-    days = {day for _, day, _ in dates}
-    if len(days) != 1 or any(inferred for _, _, inferred in dates):
-        return None
-    return dates[0][1]
-
-
 def parse_due_entries(entries: list[dict[str, str]], course: Course) -> list[DueItem]:
     """把浏览器提取的原始 Due 行整理成领域对象，并去掉跨区块重复项。"""
     items: dict[tuple[str, str], DueItem] = {}
@@ -440,40 +319,6 @@ def parse_due_entries(entries: list[dict[str, str]], course: Course) -> list[Due
             stamps.pop(("", ""), None)
         items[key] = resolve_deadline(replace(items[key], deadline_evidence=tuple(stamps.values())))
     return list(items.values())
-
-
-def find_files(
-    page: Page,
-    url: str,
-    area_name: str,
-    depth: int,
-    max_depth: int,
-    keywords: dict,
-    visited: set[str],
-    *,
-    menu_ids: set[str] | None = None,
-) -> list[FileItem]:
-    """递归抓取内容页中的附件（bbcswebdav）与子文件夹。
-
-    ``area_name`` 可能是内容区路径（如 ``Assignments and Exams / Homework Solutions``）：
-    分类时标题优先，其次从最具体到最上层逐段匹配内容区名，子文件夹不会再丢掉父级语义。
-    ``menu_ids`` 是课程左侧顶层菜单的 content_id——每个内容页上都能看到这些链接，
-    递归时必须排除，否则第一个内容区会提前吞掉其它顶层区并耗尽 ``max_depth``。
-    """
-    # 兼容旧的附件接口。run / due 使用一次完整的 scan_content_tree。
-    from bb_sync.blackboard.content import _walk
-
-    return _walk(
-        page,
-        [(url, area_name)],
-        course_id=None,
-        max_depth=max_depth,
-        keywords=keywords,
-        collect_files=True,
-        visited=visited,
-        menu_ids=menu_ids or set(),
-        depth=depth,
-    ).files
 
 
 class _DueView(TypedDict):
@@ -562,26 +407,6 @@ def _due_view_problem(view: _DueView) -> str | None:
     return None
 
 
-def _check_module_location(page: Page, course: Course | None = None) -> None:
-    """课程主页允许从 launcher 跳到本课模块页。公告只接受「我的公告」全局页。"""
-    actual = urlsplit(page.url)
-    params = parse_qs(actual.query, keep_blank_values=True)
-    if course is None:
-        expected = urlsplit(_ANNOUNCEMENT_URL)
-        if actual[:3] != expected[:3] or params != parse_qs(expected.query):
-            raise NetworkError("页面离开了全局公告列表")
-        return
-    if actual[:2] == urlsplit(BASE)[:2]:
-        if actual.path == "/webapps/blackboard/execute/launcher":
-            if params.get("type") == ["Course"] and params.get("id") == [course.bb_id]:
-                return
-        elif actual.path == "/webapps/blackboard/execute/modulepage/view" and params.get(
-            "course_id"
-        ) == [course.bb_id]:
-            return
-    raise NetworkError("To Do 页面离开了当前课程主页")
-
-
 # 仅接受时间分组标题，悬停后在原节点上复核同一组。不要仅凭 aria-controls 推断动作。
 _COLLAPSED_GROUP = r"""([url, section, attempted, original]) => {
     const root = document.getElementById(section);
@@ -642,7 +467,7 @@ _COLLAPSED_GROUP = r"""([url, section, attempted, original]) => {
 
 def _expand_due_group(page: Page, course: Course, section: str, attempted: set[str]) -> None:
     """只对同一课、同一按钮和空列表尝试一次展开。未通过复核时保留缺项。"""
-    _check_module_location(page, course)
+    check_module_location(page, course)
     try:
         args = [page.url, section, list(attempted)]
         with ExitStack() as stack:
@@ -656,13 +481,13 @@ def _expand_due_group(page: Page, course: Course, section: str, attempted: set[s
                 and (target := button.get_attribute("aria-controls"))
                 and target not in attempted
             ):
-                _check_module_location(page, course)
+                check_module_location(page, course)
                 attempted.add(target)
                 button.hover(timeout=500)
                 # 仅候选按钮等待悬停触发的异步重绘。真正的保护在点击当帧的同步复核。
                 page.wait_for_timeout(100)
                 button.wait_for_element_state("stable", timeout=500)
-                _check_module_location(page, course)
+                check_module_location(page, course)
                 expanded = page.evaluate(_COLLAPSED_GROUP, [*args, original])
                 # 变更后的目标也不能在下一帧作为新按钮重试。
                 if not expanded and (changed := button.get_attribute("aria-controls")):
@@ -671,7 +496,7 @@ def _expand_due_group(page: Page, course: Course, section: str, attempted: set[s
         if is_target_closed(exc):
             raise
         # 遮罩、重绘或按钮失效均不强点，交给后续快照确认是否已自行补全。
-    _check_module_location(page, course)
+    check_module_location(page, course)
 
 
 def scrape_due_items(
@@ -681,15 +506,15 @@ def scrape_due_items(
     tracker = read_coverage()
     if observe_menu is not None or tracker.attempted_expansions:
         # 复查旧待办时保留已经展开的组。刷新会让它重新折叠，又不能重复点击。
-        _check_module_location(page, course)
+        check_module_location(page, course)
     else:
         home_url = f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}"
         resp = page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
-        _check_module_location(page, course)
+        check_module_location(page, course)
         if resp and resp.status >= 400:
             raise http_error(resp.status)
     # 共用主页时从 DOMContentLoaded 开始取样，不先盲等网络空闲。多确认一帧。
-    settled = observe_menu is None and _wait_for_content(
+    settled = observe_menu is None and wait_for_content(
         page, "#pastDueView li, #dueView li", 1200, settle_ms=0
     )
 
@@ -761,7 +586,7 @@ def scrape_due_items(
     def read(*, sample_menu: bool = True) -> list[_DueView] | None:
         nonlocal preview, previous, parsed, problem
         views: list[_DueView] = page.eval_on_selector_all("#pastDueView, #dueView", script)
-        _check_module_location(page, course)
+        check_module_location(page, course)
         if sample_menu and observe_menu is not None:
             observe_menu()
         entries = [row for view in views for row in view["entries"]]
@@ -1344,38 +1169,12 @@ def build_announcements_markdown(course_title: str, entries: list[dict[str, str]
     return "\n".join(lines).rstrip() + "\n"
 
 
-_ANNOUNCEMENT_URL = (
-    f"{BASE}/webapps/blackboard/execute/announcement?method=search&context=mybb&viewChoice=3"
-)
 _ANNOUNCEMENT_COURSE_CODE_RE = re.compile(r"[A-Z]{3,4}\d{4}[A-Z]?")
 
 
 class _PendingAnnouncements(TypedDict):
     entries: list[dict[str, str]]
     expected: int
-
-
-# 重绘时只跟踪交付线索的类型，不记录具体日期、时刻或句子。允许正常补全、改写与改期。
-_DELIVERY_SIGNALS = {
-    "printed": re.compile(r"\b(?:hard|printed|paper) cop(?:y|ies)\b|纸质版|纸本", re.I),
-    "digital": re.compile(r"\b(?:soft|digital|electronic) cop(?:y|ies)\b|电子版", re.I),
-    "format": re.compile(r"\b(?:pdf|docx?|latex|zip)\b|\d+\s*(?:字|页|words?|pages?)", re.I),
-    "report": PROJECT_REPORT,
-    "video": PROJECT_VIDEO,
-    "code": re.compile(r"\bsource code\b|源代码|源码", re.I),
-}
-
-
-def body_evidence(text: str) -> tuple[str, ...]:
-    """保留同一条目正文中曾出现的交付、日期和钟点，避免非空残页通过检查。"""
-    signals: list[str] = []
-    if ACTION.search(text) or DATE_CHANGE_RE.search(text):
-        signals.append("action")
-        signals.extend(key for key, pattern in _DELIVERY_SIGNALS.items() if pattern.search(text))
-    if any(char.isdigit() for char in text):
-        signals.extend("date" for _ in {day for _, day in find_dates(text, date.today())})
-    signals.extend("clock" for _ in extract_times(text))
-    return tuple(signals)
 
 
 def announcement_keys(
@@ -1409,11 +1208,11 @@ def announcement_keys(
 
 def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
     """抓取「我的公告」全局页的结构化条目（不落盘；失败抛异常，由调用方处理）。"""
-    resp = page.goto(_ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=20000)
-    _check_module_location(page)
+    resp = page.goto(ANNOUNCEMENT_URL, wait_until="domcontentloaded", timeout=20000)
+    check_module_location(page)
     if resp and resp.status >= 400:
         raise http_error(resp.status)
-    settled = _wait_for_content(page, "#announcementList > li", 1000, settle_ms=0)
+    settled = wait_for_content(page, "#announcementList > li", 1000, settle_ms=0)
     # 经典版公告页的 li 本身没有 announcement class；唯一可靠的容器是列表本身。
     script = """els => {
                 const root = document.querySelector('#announcementList') ||
@@ -1536,7 +1335,7 @@ def scrape_announcement_entries(page: Page) -> list[dict[str, str]]:
         entries: list[dict[str, str]] | _PendingAnnouncements | None = page.eval_on_selector_all(
             "#announcementList > li", script
         )
-        _check_module_location(page)
+        check_module_location(page)
         if isinstance(entries, dict):
             keys = Counter(announcement_keys(entries["entries"], evidence_for=evidence_for))
             keys[("row",)] = max(keys[("row",)], entries["expected"])

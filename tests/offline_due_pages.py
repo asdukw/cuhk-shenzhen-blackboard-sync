@@ -18,7 +18,7 @@ from playwright.sync_api import Browser, Page, Route, sync_playwright
 
 from bb_sync.blackboard import scraper
 from bb_sync.blackboard.content import scan_content_tree
-from bb_sync.blackboard.models import _PORTAL_COURSES, BASE, Course
+from bb_sync.blackboard.models import ANNOUNCEMENT_URL, BASE, PORTAL_COURSES, Course
 from bb_sync.blackboard.retry import TransientReadError
 from bb_sync.blackboard.scraper import scrape_courses, scrape_due_items
 from bb_sync.browser.launcher import detect_browser
@@ -337,7 +337,7 @@ def _insert_later(target: str, html: str, delay: int = 1900) -> str:
 def test_course_discovery(page: Page, pages: _Pages, late: bool, record_property: Callable) -> None:
     first = f'<a href="{_HOME}">TST1001</a>'
     second = f'<a href="{_HOME.replace("_1_1", "_2_1")}">TST1002</a>'
-    pages[_PORTAL_COURSES] = first + (
+    pages[PORTAL_COURSES] = first + (
         '<div id="next"></div>' + _insert_later("#next", second) if late else second
     )
     started = monotonic()
@@ -364,7 +364,7 @@ def test_course_discovery(page: Page, pages: _Pages, late: bool, record_property
 @pytest.mark.parametrize("delay", [280, 1220])
 def test_course_disappears_before_portal_settles(page: Page, pages: _Pages, delay: int):
     second = _HOME.replace("_1_1", "_2_1")
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <a href="{_HOME}">TST1001</a><a id="lost" href="{second}">TST1002</a>
         <script>setTimeout(() => document.querySelector('#lost').remove(), {delay});</script>"""
     with pytest.raises(TransientReadError, match="课程列表"):
@@ -376,7 +376,7 @@ def test_portal_waits_for_busy_module_before_first_link(page: Page, pages: _Page
     """导航栏已有一门课，课程模块在首屏稳定后才渲染全部课程。"""
     first = f'<a href="{_HOME}">TST1001</a>'
     second = f'<a href="{_HOME.replace("_1_1", "_2_1")}">TST1002</a>'
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <nav>{first}</nav>
         <section id="courses" aria-busy="true"><h3>My Courses</h3></section>
         <script>setTimeout(() => {{
@@ -397,7 +397,7 @@ def test_portal_waits_for_busy_module_before_first_link(page: Page, pages: _Page
     ],
 )
 def test_portal_busy_course_module_never_finishes(page: Page, pages: _Pages, module: str):
-    pages[_PORTAL_COURSES] = f'<nav><a href="{_HOME}">TST1001</a></nav>{module}'
+    pages[PORTAL_COURSES] = f'<nav><a href="{_HOME}">TST1001</a></nav>{module}'
     with pytest.raises(TransientReadError, match="课程列表"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
 
@@ -428,7 +428,7 @@ def test_portal_nested_loading_keeps_new_course(
     )
     first = f'<a href="{_HOME}">TST1001</a>'
     second = f'<a href="{_HOME.replace("_1_1", "_2_1")}">TST1002</a>'
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <nav>{first}</nav>
         <section id="courses"><h3>My Courses</h3>
             <div><div id="loading" aria-busy="true">Loading…</div></div>
@@ -451,7 +451,7 @@ def test_portal_nested_loading_keeps_new_course(
 
 @pytest.mark.parametrize("heading", ["<h3>My Courses</h3>", '<span role="heading">我的課程</span>'])
 def test_portal_nested_loading_never_finishes(page: Page, pages: _Pages, heading: str):
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <nav><a href="{_HOME}">TST1001</a></nav>
         <section>{heading}<div aria-busy="true">Loading…</div></section>"""
     with pytest.raises(TransientReadError, match="课程列表"):
@@ -463,7 +463,7 @@ def test_portal_busy_wrapper_without_box(page: Page, pages: _Pages, linked: bool
     """display:contents 不生成自身布局框，子节点仍可见，不能误认成隐藏模板。"""
     second = _HOME.replace("_1_1", "_2_1")
     child = f'<a href="{second}">TST1002</a>' if linked else "<span>Loading…</span>"
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <nav><a href="{_HOME}">TST1001</a></nav>
         <section id="courses"><div style="display:contents" aria-busy="true">
             {child}
@@ -477,7 +477,7 @@ def test_portal_hidden_busy_link_does_not_block_visible_copy(
     page: Page, pages: _Pages, hidden: str
 ):
     """隐藏的加载模板不能覆盖有效标题或混入额外课程。已加载的折叠学期仍须读取。"""
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <section {hidden}><div aria-busy="true" id="courses">
             <a href="{_HOME}">TST9999</a>
             <a href="{_HOME.replace("_1_1", "_3_1")}">TST1003</a>
@@ -494,7 +494,7 @@ def test_portal_hidden_busy_link_does_not_block_visible_copy(
 
 
 def test_portal_link_order_and_unrelated_sidebar(page: Page, pages: _Pages):
-    pages[_PORTAL_COURSES] = f"""
+    pages[PORTAL_COURSES] = f"""
         <a href="{_HOME}">打开课程</a><a href="{_HOME}">TST1001</a>
         <a href="/webapps/blackboard/execute/launcher?id=_2_1&amp;type=Course">TST1002</a>
         <section id="courseAnnouncements" aria-busy="true"><h3>Course Announcements</h3></section>
@@ -528,7 +528,7 @@ def _paper(number: int, body: str = "") -> str:
 )
 def test_notice_loses_one_same_day_task(page: Page, pages: _Pages, kept: str, lost: str) -> None:
     """同日的另一项仍留在公告里，日期和提交动作都不足以证明正文完整。"""
-    pages[scraper._ANNOUNCEMENT_URL] = f"""
+    pages[ANNOUNCEMENT_URL] = f"""
         <ul id="announcementList"><li><h3>Schedule</h3>
         <div class="details"><p>December 10, 2098</p>
         <div class="vtbegenerated">{kept} <span id="brief">{lost}</span></div></div>
@@ -574,7 +574,7 @@ def test_empty_hint(
         assert not result.errors, result.errors
         titles = [e.title for e in result.entries]
     else:
-        pages[scraper._ANNOUNCEMENT_URL] = html
+        pages[ANNOUNCEMENT_URL] = html
         titles = [entry["title"] for entry in scraper.scrape_announcement_entries(page)]
     elapsed = monotonic() - started
     if state != "empty":
@@ -796,7 +796,7 @@ def test_invisible_hint_alone_never_confirms_empty(page: Page, pages: _Pages, so
         with pytest.raises(scraper.IncompleteDueError, match="明确的空列表提示"):
             scrape_due_items(page, Course("_1_1", "TST1001"), Console(quiet=True))
     elif source == "announcement":
-        pages[scraper._ANNOUNCEMENT_URL] = f'<ul id="announcementList">{hint}</ul>'
+        pages[ANNOUNCEMENT_URL] = f'<ul id="announcementList">{hint}</ul>'
         with pytest.raises(TransientReadError, match="公告"):
             scraper.scrape_announcement_entries(page)
     else:

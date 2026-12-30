@@ -19,7 +19,7 @@ from dataclasses import replace
 from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from bb_sync.blackboard import scraper, submitter
+from bb_sync.blackboard import content, submitter
 from bb_sync.blackboard.models import BASE, AssignmentLink, Course, SubmissionItem
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core import status as status_core
@@ -181,7 +181,7 @@ def scrape_assignment_links(
 ) -> list[AssignmentLink]:
     """收集课程内容区里的全部作业提交入口。"""
     try:
-        menu = scraper.collect_menu_links(page, course)
+        menu = content.collect_menu_links(page, course)
     except AuthError:
         raise
     except Exception as exc:  # 内容区结构变化不应该让整条 status 失败

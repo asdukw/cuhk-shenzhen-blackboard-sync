@@ -30,8 +30,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote
 
+from bb_sync.blackboard.content_text import sanitize_filename
 from bb_sync.blackboard.models import FileItem
-from bb_sync.blackboard.scraper import sanitize_filename
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import NetworkError
 

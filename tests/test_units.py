@@ -3616,7 +3616,7 @@ def test_download_updates_index_for_same_run(tmp_path: Path) -> None:
 
 
 class _FakeWaitPage:
-    """只实现 ``_wait_for_content`` 会用到的三个方法，并记录调用顺序。"""
+    """只实现 ``wait_for_content`` 会用到的三个方法，并记录调用顺序。"""
 
     def __init__(self, *, has_selector: bool = True) -> None:
         self.calls: list[tuple] = []
@@ -3637,10 +3637,10 @@ class _FakeWaitPage:
 
 
 def test_wait_for_content_settles_after_selector() -> None:
-    from bb_sync.blackboard.scraper import _wait_for_content
+    from bb_sync.blackboard.page_state import wait_for_content
 
     page = _FakeWaitPage()
-    _wait_for_content(page, "a.x", 3500)  # type: ignore[arg-type]
+    wait_for_content(page, "a.x", 3500)  # type: ignore[arg-type]
 
     kinds = [call[0] for call in page.calls]
     assert kinds == ["selector", "load_state", "settle"]
@@ -3651,10 +3651,10 @@ def test_wait_for_content_settles_after_selector() -> None:
 
 
 def test_wait_for_content_missing_selector_does_not_wait_twice() -> None:
-    from bb_sync.blackboard.scraper import _wait_for_content
+    from bb_sync.blackboard.page_state import wait_for_content
 
     page = _FakeWaitPage(has_selector=False)
-    _wait_for_content(page, "a.x", 1000)  # type: ignore[arg-type]
+    wait_for_content(page, "a.x", 1000)  # type: ignore[arg-type]
 
     # 选择器未出现时 wait_for_selector 已耗尽 timeout，不能再叠加第二次等待
     assert [call[0] for call in page.calls] == ["selector"]

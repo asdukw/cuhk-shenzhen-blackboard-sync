@@ -313,7 +313,7 @@ def native_deadlines(courses, monkeypatch):
 @pytest.fixture
 def fixed_scan_day(monkeypatch):
     """公告发布、截止和清单更新均以同一天为参考。"""
-    from bb_sync.blackboard import scraper
+    from bb_sync.blackboard import content_text, scraper
     from bb_sync.core import due, service
 
     class ScanDay(date):
@@ -321,5 +321,5 @@ def fixed_scan_day(monkeypatch):
         def today(cls):
             return cls(2026, 12, 25)
 
-    for module in (scraper, due, service):
+    for module in (content_text, scraper, due, service):
         monkeypatch.setattr(module, "date", ScanDay)

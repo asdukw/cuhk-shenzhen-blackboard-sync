@@ -16,12 +16,12 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from bb_sync import ISSUES_URL, paths
 from bb_sync.blackboard.models import (
-    _PORTAL_HOME,
     ADFS_NEXT,
     ADFS_PASS,
     ADFS_SUBMIT,
     ADFS_USER,
     LOGIN_URL,
+    PORTAL_HOME,
 )
 from bb_sync.browser.errors import is_target_closed
 from bb_sync.core.errors import AuthError
@@ -67,7 +67,7 @@ def is_logged_in(page: Page) -> bool:
     导致多跑一遍登录流程、点完登录按钮又回到门户，最后卡在 ADFS 选择器上。
     """
     try:
-        page.goto(_PORTAL_HOME, wait_until="domcontentloaded", timeout=30000)
+        page.goto(PORTAL_HOME, wait_until="domcontentloaded", timeout=30000)
         return _wait_for_blackboard_url(page)
     except PWTimeout:
         return False

@@ -11,8 +11,14 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from bb_sync.blackboard import scraper
+from bb_sync.blackboard.content_text import (
+    body_evidence,
+    content_id,
+    match_category,
+    sanitize_filename,
+)
 from bb_sync.blackboard.models import BASE, ContentEntry, ContentScan, Course, FileItem
+from bb_sync.blackboard.page_state import check_module_location, list_snapshot, wait_for_content
 from bb_sync.blackboard.retry import (
     PageReader,
     http_error,
@@ -28,7 +34,7 @@ _ENTRY_ID = re.compile(r"contentListItem:(_\d+_1)")
 _MENU = "#courseMenuPalette_contents, #courseMenu, .courseMenu"
 _READY = "#content_listContainer > li[id^='contentListItem:'], #contentPanel .noItems, #content_listContainer > .noItems"
 _LINKS = """els => els.map(e => [e.href, (e.innerText || '').trim()])"""
-_MENU_SNAPSHOT = scraper.list_snapshot("""selector => {
+_MENU_SNAPSHOT = list_snapshot("""selector => {
     const root = document.querySelector(selector);
     if (!root) return null;
     const folders = [...root.querySelectorAll("a[href*='listContent.jsp']")]
@@ -40,7 +46,7 @@ _MENU_SNAPSHOT = scraper.list_snapshot("""selector => {
 
 # 一个条目中的要求、选题和附录常有多个 h3。只有条目本身的标题与图标标识入口。
 # 经典版会覆盖 Array.from 的映射行为，使用展开语法。
-_SNAPSHOT = scraper.list_snapshot(r"""() => {
+_SNAPSHOT = list_snapshot(r"""() => {
     const list = document.querySelector('#content_listContainer');
     const root = list || document.querySelector('#contentPanel');
     const empty = [...(root?.querySelectorAll(':scope > .noItems') || [])].some(visibleHint);
@@ -115,7 +121,7 @@ def _check_location(page: Page, url: str, course_id: str) -> None:
     params = parse_qs(urlsplit(page.url).query, keep_blank_values=True)
     if not path.startswith("/webapps/") or "login" in path.lower():
         raise NetworkError("页面离开课程，需检查登录状态")
-    expected = scraper.content_id(url)
+    expected = content_id(url)
     courses = params.get("course_id")
     if path == "/webapps/blackboard/execute/launcher":
         courses = params.get("id")
@@ -152,7 +158,7 @@ def _read_entries(
 ) -> list[tuple[str, str]]:
     """正文和子目录必须在同一帧读取并一起稳定，避免重绘时漏掉标题或正文里的链接。"""
     coverage = read_coverage()
-    evidence_for = lru_cache(maxsize=256)(scraper.body_evidence)
+    evidence_for = lru_cache(maxsize=256)(body_evidence)
 
     def read() -> tuple[list[dict[str, str]], list[tuple[str, str]]] | None:
         snapshot = page.evaluate(_SNAPSHOT)
@@ -182,7 +188,7 @@ def _read_entries(
             return None
         return snapshot["entries"], snapshot["folders"]
 
-    settled = scraper._wait_for_content(page, _READY, 3000, settle_ms=0)
+    settled = wait_for_content(page, _READY, 3000, settle_ms=0)
     rows, folders = stable_view(page, read, settled, attempts=12)
     for row in rows:
         match = _ENTRY_ID.fullmatch(row["id"])
@@ -238,20 +244,18 @@ def _read_folder(
             scan.errors.append(f"{folder} 正文{_problem(exc)}")
         _check_location(page, url, course_id)
     else:
-        scraper._wait_for_content(page, "a[href*='bbcswebdav']", 1000)
+        wait_for_content(page, "a[href*='bbcswebdav']", 1000)
     if collect_files:
         files = page.eval_on_selector_all("a[href*='bbcswebdav']", _LINKS)
         for href, name in files:
             if course_id and "bbcswebdav" not in _local_path(href).split("/"):
                 continue
             category = (
-                scraper.match_category(name, keywords)
-                or scraper.match_category(folder, keywords)
-                or "lectures"
+                match_category(name, keywords) or match_category(folder, keywords) or "lectures"
             )
             scan.files.append(
                 FileItem(
-                    scraper.sanitize_filename(name) if name else None,
+                    sanitize_filename(name) if name else None,
                     href,
                     category,
                     folder,
@@ -301,7 +305,7 @@ def _walk(
                 child = _folder_url(href, course_id, scan.errors) if course_id else href
                 if not child or child in visited:
                     continue
-                cid = scraper.content_id(child)
+                cid = content_id(child)
                 if not cid or cid in menu_ids:
                     continue
                 if level >= max_depth:
@@ -316,6 +320,60 @@ def _walk(
     if skipped := len(limited - visited):
         scan.errors.append(f"达到 max_depth={max_depth}，还有 {skipped} 个目录未扫描")
     return scan
+
+
+def find_files(
+    page: Page,
+    url: str,
+    area_name: str,
+    depth: int,
+    max_depth: int,
+    keywords: dict,
+    visited: set[str],
+    *,
+    menu_ids: set[str] | None = None,
+) -> list[FileItem]:
+    """递归抓取内容页中的附件（bbcswebdav）与子文件夹。
+
+    ``area_name`` 可能是内容区路径（如 ``Assignments and Exams / Homework Solutions``）：
+    分类时标题优先，其次从最具体到最上层逐段匹配内容区名，子文件夹不会再丢掉父级语义。
+    ``menu_ids`` 是课程左侧顶层菜单的 content_id——每个内容页上都能看到这些链接，
+    递归时必须排除，否则第一个内容区会提前吞掉其它顶层区并耗尽 ``max_depth``。
+    """
+    # 兼容旧的附件接口。run / due 使用一次完整的 scan_content_tree。
+    return _walk(
+        page,
+        [(url, area_name)],
+        course_id=None,
+        max_depth=max_depth,
+        keywords=keywords,
+        collect_files=True,
+        visited=visited,
+        menu_ids=menu_ids or set(),
+        depth=depth,
+    ).files
+
+
+def collect_menu_links(page: Page, course: Course) -> list[tuple[str, str]]:
+    """获取课程左侧菜单中的内容区链接，返回 ``[(url, 菜单名), ...]``。"""
+    page.goto(
+        f"{BASE}/webapps/blackboard/execute/launcher?type=Course&id={course.bb_id}",
+        wait_until="domcontentloaded",
+        timeout=30000,
+    )
+    wait_for_content(page, "a[href*='listContent.jsp']", 2500)
+    pairs = page.eval_on_selector_all("a[href*='listContent.jsp']", _LINKS)
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for href, name in pairs:
+        cid = content_id(href)
+        if not cid:
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append((href, name or cid))
+    return out
 
 
 # 首读返回是否可继续使用本页，以及菜单轮询时的 To Do 复核函数。
@@ -333,7 +391,7 @@ def _read_menu(
     def check_menu_location() -> None:
         # 课程可将目录设为首页。共享页面只接受原主页或本课已确认的目录。
         if on_home is not None and _local_path(page.url) != _LIST:
-            scraper._check_module_location(page, course)
+            check_module_location(page, course)
         else:
             _check_location(page, url, course.bb_id)
 
@@ -370,7 +428,7 @@ def _read_menu(
             return None
         return menu
 
-    settled = scraper._wait_for_content(page, "a[href*='listContent.jsp']", 2500, settle_ms=0)
+    settled = wait_for_content(page, "a[href*='listContent.jsp']", 2500, settle_ms=0)
     menu = stable_view(page, sample, settled, attempts=12)
     check_menu_location()
     return menu

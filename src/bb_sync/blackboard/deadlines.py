@@ -10,11 +10,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, Route
 
-from bb_sync.blackboard import scraper, status, submitter
+from bb_sync.blackboard import status, submitter
+from bb_sync.blackboard.content_text import parse_due_date
 from bb_sync.blackboard.models import BASE, Course, DeadlineEvidence
+from bb_sync.blackboard.page_state import wait_for_content
 from bb_sync.blackboard.retry import http_error, read_coverage, stable_view
 from bb_sync.core.deadline_time import extract_time, extract_times
-from bb_sync.core.due import grade_title_keys
+from bb_sync.core.due_identity import grade_title_keys
 from bb_sync.core.errors import AuthError, NetworkError, UsageError
 
 # 按行限制在作业名称这一格。相邻的最后活动时间和成绩都不是截止时间。
@@ -93,12 +95,12 @@ def _visit(page: Page, url: str, selector: str) -> bool:
     _check_location(page, url)
     if response and response.status >= 400:
         raise http_error(response.status)
-    return scraper._wait_for_content(page, selector, 5000, settle_ms=0)
+    return wait_for_content(page, selector, 5000, settle_ms=0)
 
 
 def _evidence(source: str, text: str, url: str) -> DeadlineEvidence:
     """仅接受能确定年份的日期。无法解析时保留原文供人工核对。"""
-    day = scraper.parse_due_date(text)
+    day = parse_due_date(text)
     return DeadlineEvidence(source=source, day=day, text=text, time=extract_time(text), url=url)
 
 
@@ -109,7 +111,7 @@ def _deadline_keys(
     if not text or _NO_DATE.fullmatch(text):
         return
     yield title, "value"
-    day = scraper.parse_due_date(text)
+    day = parse_due_date(text)
     if day:
         yield title, "day"
         if duplicate:

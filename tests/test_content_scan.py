@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, timedelta
 from itertools import chain, cycle, repeat
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,6 +20,8 @@ from bb_sync.blackboard import scraper
 from bb_sync.blackboard.content import scan_content_tree
 from bb_sync.blackboard.models import (
     BASE,
+    PORTAL_COURSES,
+    PORTAL_HOME,
     ContentEntry,
     ContentScan,
     Course,
@@ -45,6 +50,29 @@ _PAPER = {
     "href": f"{BASE}/webapps/blackboard/content/contentWrapper.jsp?content_id=_4_1&extra=ignore",
     "body_text": "交电子版\n参考主题一\n参考主题二",
 }
+
+
+@pytest.mark.parametrize("content_first", [True, False])
+def test_content_scraper_import_order(content_first: bool) -> None:
+    """两个入口都可以独立先导入，读取目录和状态时不加载抓取门面。"""
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+if sys.argv[2] == "True":
+    from bb_sync.blackboard import content, deadlines, downloader, status
+    assert "bb_sync.blackboard.scraper" not in sys.modules
+    from bb_sync.blackboard import scraper
+else:
+    from bb_sync.blackboard import scraper, content
+assert scraper.find_files is content.find_files
+assert scraper.collect_menu_links is content.collect_menu_links
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", code, str(src), str(content_first)],
+        check=True,
+        timeout=30,
+    )
 
 
 def _visiting_page():
@@ -776,7 +804,7 @@ def test_portal_waits_for_all_ids_and_keeps_nonempty_titles():
     ]
     courses = scraper.scrape_courses(page, "all", Console(quiet=True))
     assert [c.code for c in courses] == ["TST1001", "TST1002"]
-    assert page.visits == [scraper._PORTAL_COURSES]
+    assert page.visits == [PORTAL_COURSES]
 
 
 @pytest.mark.parametrize("disappears", ["before_idle", "during_idle"])
@@ -796,7 +824,7 @@ def test_portal_keeps_ids_seen_while_waiting_for_network(disappears):
     page.eval_on_selector_all.side_effect = lambda *_: {"busy": False, "links": list(links)}
     with pytest.raises(TransientReadError, match="课程列表"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
-    assert page.visits == [scraper._PORTAL_COURSES]
+    assert page.visits == [PORTAL_COURSES]
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -826,7 +854,7 @@ def test_portal_losing_course_code_cannot_return_a_generic_link():
     )
     with pytest.raises(TransientReadError, match="课程列表"):
         scraper.scrape_courses(page, ["TST1001"], Console(quiet=True))
-    assert page.visits == [scraper._PORTAL_COURSES]
+    assert page.visits == [PORTAL_COURSES]
 
 
 @pytest.mark.parametrize("status", [206, 403, 503])
@@ -834,7 +862,7 @@ def test_portal_error_response_does_not_accept_a_partial_list(status):
     page = _visiting_page()
     page.goto.side_effect = None
     page.goto.return_value = SimpleNamespace(status=status)
-    page.url = scraper._PORTAL_COURSES
+    page.url = PORTAL_COURSES
     page.eval_on_selector_all.return_value = {"busy": False, "links": [(_HOME, "TST1001")]}
     with pytest.raises(NetworkError, match=f"HTTP {status}"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
@@ -846,7 +874,7 @@ def test_unconfirmed_portal_load_is_not_an_empty_list(failure):
     page = _visiting_page()
     page.goto.side_effect = PWTimeout("加载超时") if failure == "timeout" else None
     page.goto.return_value = None
-    page.url = scraper._PORTAL_COURSES
+    page.url = PORTAL_COURSES
     with pytest.raises(TransientReadError, match="门户"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
     page.goto.assert_called_once()
@@ -857,9 +885,9 @@ def test_unconfirmed_portal_load_is_not_an_empty_list(failure):
     "destination",
     [
         BASE + "/webapps/login/",
-        scraper._PORTAL_HOME,
-        scraper._PORTAL_COURSES + "&tab_tab_group_id=_1_1",
-        scraper._PORTAL_COURSES.replace(BASE, "https://example.invalid"),
+        PORTAL_HOME,
+        PORTAL_COURSES + "&tab_tab_group_id=_1_1",
+        PORTAL_COURSES.replace(BASE, "https://example.invalid"),
     ],
 )
 def test_portal_redirect_while_reading_cannot_return_courses(destination):
@@ -872,7 +900,7 @@ def test_portal_redirect_while_reading_cannot_return_courses(destination):
     page.eval_on_selector_all.side_effect = change
     with pytest.raises(NetworkError, match="门户"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
-    assert page.visits == [scraper._PORTAL_COURSES]
+    assert page.visits == [PORTAL_COURSES]
 
 
 @pytest.mark.parametrize("other", ["", "_2_1extra", "_2_1&id=_3_1", "_2_1&id="])
@@ -884,7 +912,7 @@ def test_invalid_course_id_never_silently_narrows_the_list(other):
     }
     with pytest.raises(TransientReadError, match="课程列表"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
-    assert page.visits == [scraper._PORTAL_COURSES]
+    assert page.visits == [PORTAL_COURSES]
 
 
 @pytest.mark.parametrize("link", [_HOME, _HOME.replace("_1_1", "")])
@@ -896,18 +924,18 @@ def test_portal_partial_list_cannot_be_replaced_by_homepage(link):
     )
     with pytest.raises(TransientReadError, match="课程列表"):
         scraper.scrape_courses(page, "all", Console(quiet=True))
-    assert page.visits == [scraper._PORTAL_COURSES]
+    assert page.visits == [PORTAL_COURSES]
 
 
 def test_empty_portal_allows_homepage_fallback():
     page = _visiting_page()
     page.eval_on_selector_all.side_effect = lambda *_: {
         "busy": False,
-        "links": [(_HOME, "TST1001")] if page.url == scraper._PORTAL_HOME else [],
+        "links": [(_HOME, "TST1001")] if page.url == PORTAL_HOME else [],
     }
     courses = scraper.scrape_courses(page, "all", Console(quiet=True))
     assert [c.code for c in courses] == ["TST1001"]
-    assert page.visits == [scraper._PORTAL_COURSES, scraper._PORTAL_HOME]
+    assert page.visits == [PORTAL_COURSES, PORTAL_HOME]
 
 
 # To Do 和公告的加载状态

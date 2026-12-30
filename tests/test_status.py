@@ -365,7 +365,7 @@ def test_scrape_assignment_links_propagates_target_closed(monkeypatch) -> None:
 
     error = _fake_target_closed()
     monkeypatch.setattr(
-        status_scraper.scraper,
+        status_scraper.content,
         "collect_menu_links",
         lambda page, course: (_ for _ in ()).throw(error),
     )
@@ -378,7 +378,7 @@ def test_scrape_assignment_links_propagates_target_closed(monkeypatch) -> None:
     assert got.value is error
 
     monkeypatch.setattr(
-        status_scraper.scraper,
+        status_scraper.content,
         "collect_menu_links",
         lambda page, course: (_ for _ in ()).throw(RuntimeError("structure changed")),
     )

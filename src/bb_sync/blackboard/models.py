@@ -19,8 +19,11 @@ ADFS_NEXT = "#nextButton, #submitButton"  # 第一页「下一步」
 ADFS_SUBMIT = "#submitButton, #nextButton, span.submit"  # 密码页「登录」
 LOGIN_URL = f"{BASE}/webapps/login/"
 
-_PORTAL_HOME = f"{BASE}/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
-_PORTAL_COURSES = f"{BASE}/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_25_1"
+PORTAL_HOME = f"{BASE}/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
+PORTAL_COURSES = f"{BASE}/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_25_1"
+ANNOUNCEMENT_URL = (
+    f"{BASE}/webapps/blackboard/execute/announcement?method=search&context=mybb&viewChoice=3"
+)
 
 
 @dataclass
@@ -501,10 +504,13 @@ __all__ = [
     "ADFS_PASS",
     "ADFS_SUBMIT",
     "ADFS_USER",
+    "ANNOUNCEMENT_URL",
     "AssignmentLink",
     "BASE",
     "LOGIN_URL",
     "PAST_EVENT_RETENTION_DAYS",
+    "PORTAL_COURSES",
+    "PORTAL_HOME",
     "ContentEntry",
     "ContentScan",
     "ContentSnapshot",
