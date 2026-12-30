@@ -163,7 +163,9 @@ bb-sync cte
 
 需要改背景题时传同名参数（`--school` / `--level` / `--year` / `--course-type` / `--gender` /
 `--language` / `--attendance` / `--hours` / `--grade`），满意度档位用 `--satisfaction 5`。
-提交后用 `bb-sync --json cte --dry-run` 复查，`pending` 应为 `0`。
+正式提交前的提示只列出使用默认值或未匹配选项的背景参数名，不会暂停命令。
+提交后用 `bb-sync --json cte --dry-run` 复查。若指定了课程，复查时沿用相同的 `--course`。
+部分失败时 stdout 为空，按 stderr 的已完成和待核对班次核实。不要自动重试提交。
 
 注意：`cte` 直接走 `/admin-api/cte/**` 接口，评教页面本身有反调试拦截，不要退回去用浏览器点页面；
 提交不可撤回，多教师小班课（问卷含 `composite_list`）会先取 SIS 教师名单再逐人填。

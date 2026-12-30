@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import typer
 from playwright.sync_api import sync_playwright
@@ -10,8 +11,9 @@ from playwright.sync_api import sync_playwright
 from bb_sync.browser.launcher import browser_session, connect
 from bb_sync.context import Context
 from bb_sync.core.errors import BbSyncError
+from bb_sync.core.output import Console
 from bb_sync.octe.client import CteClient
-from bb_sync.octe.survey import SurveyProfile, build_answer, build_payload
+from bb_sync.octe.survey import BACKGROUND_FIELDS, SurveyProfile, build_answer, build_payload
 
 SUBCOMMAND = "cte"
 HELP = """一键完成 OCTE（课程与教学评估）里所有待评教问卷。
@@ -39,11 +41,95 @@ def _profile_from_options(**overrides: str) -> SurveyProfile:
         raise BbSyncError(f"评教背景信息不合法：{exc}") from exc
 
 
-def _label(item: dict) -> str:
+def _label(item: dict[str, Any]) -> str:
     return (
         f"{item.get('subjectNo')}-{item.get('section')} "
         f"{item.get('subjectName')}（{item.get('teachers')}）"
     )
+
+
+def _warn_background(
+    console: Console, profile: SurveyProfile, answers: dict[str, Any], course: str
+) -> None:
+    """只提示问卷实际用到的背景字段，正式提交时不列出个人取值。"""
+    defaults: set[str] = set()
+    unmatched: set[str] = set()
+    for name, field in BACKGROUND_FIELDS.items():
+        if name not in answers:
+            continue
+        option = {"hours_per_week": "hours", "expected_grade": "grade"}.get(field, field)
+        flag = "--" + option.replace("_", "-")
+        if answers[name] != profile.for_question(name):
+            unmatched.add(flag)
+        elif field not in profile.model_fields_set:
+            defaults.add(flag)
+    notices: list[str] = []
+    if defaults:
+        notices.append("使用默认值 " + "、".join(sorted(defaults)))
+    if unmatched:
+        notices.append("未匹配问卷选项，沿用首项或留空 " + "、".join(sorted(unmatched)))
+    if notices:
+        console.warn(f"[cte] {course} 背景题{'，'.join(notices)}。可用 --dry-run 预览作答。")
+
+
+def _answer_course(
+    client: CteClient,
+    item: dict[str, Any],
+    profile: SurveyProfile,
+    console: Console,
+    *,
+    satisfaction: str,
+    dry_run: bool,
+) -> None:
+    config = client.config_content(item["configId"])
+    questions = json.loads(config["jsonContent"])
+    answers = build_answer(questions, profile, satisfaction=satisfaction)
+
+    # 前端会用 SIS 里的教师名单覆盖问卷配置里的 teachers（配置里是账号名）
+    rows = client.instructors(item["id"], item["configId"])
+    if rows:
+        config = dict(config)
+        config["teachers"] = ",".join(
+            row.get("instrNameZhs") or row.get("instrNameEng") or "" for row in rows
+        ).strip(",")
+
+    teacher_info = None
+    if any(q.get("type") == "composite_list" for q in questions):
+        teacher_info = {"data": [{**row, "comments": row.get("comments") or ""} for row in rows]}
+        answers.pop("teacherInfo", None)
+
+    payload = build_payload(item, config, answers, teacher_info=teacher_info)
+    if dry_run:
+        console.log(f"[预览] {_label(item)}")
+        for key in sorted(answers):
+            console.log(f"  {key} = {answers[key]!r}")
+        return
+
+    _warn_background(console, profile, answers, item.get("subjectNo", "?"))
+    client.submit(payload)
+    console.success(f"[cte] 已提交：{_label(item)}")
+
+
+def _report_incomplete(
+    console: Console, targets: list[dict[str, Any]], results: list[dict[str, str]], *, dry_run: bool
+) -> None:
+    """失败或中途断线时保留已处理的班次。未收到回执的提交需要到站点核对。"""
+    completed: list[str] = []
+    pending: list[str] = []
+    for index, item in enumerate(targets):
+        done = index < len(results) and results[index]["status"] != "failed"
+        label = f"{item.get('subjectNo', '?')}-{item.get('section', '?')}"
+        if done:
+            completed.append(label)
+        else:
+            pending.append(label)
+    if not pending:
+        return
+    action = "已预览" if dry_run else "已提交"
+    console.warn(f"[cte] {action} {len(completed)} 门（{'、'.join(completed) or '无'}）")
+    console.warn(f"[cte] 待核对 {len(pending)} 门（{'、'.join(pending)}）")
+    if not dry_run:
+        console.hint("先用 bb-sync cte --dry-run 核对仍待评教的课程，避免重复提交")
 
 
 @app.command("cte")
@@ -86,7 +172,7 @@ def cte(
     )
 
     wanted = {code.upper() for code in (course or [])}
-    results: list[dict[str, object]] = []
+    results: list[dict[str, str]] = []
 
     with (
         browser_session(console, headed=headed, keep_open=keep_open) as session,
@@ -98,50 +184,29 @@ def cte(
 
         pending = client.list_pending()
         targets = [item for item in pending if not wanted or item["subjectNo"].upper() in wanted]
-        if not targets:
-            console.log("[cte] 没有待评教的课程")
-            console.emit({"pending": 0, "submitted": 0, "failed": 0, "items": []})
-            return
+        try:
+            for item in targets:
+                label = _label(item)
+                try:
+                    _answer_course(
+                        client, item, profile, console, satisfaction=satisfaction, dry_run=dry_run
+                    )
+                    status = "preview" if dry_run else "submitted"
+                except BbSyncError as exc:
+                    console.warn(f"[cte] 失败：{label} —— {exc}")
+                    status = "failed"
+                results.append({"course": label, "status": status})
+        finally:
+            _report_incomplete(console, targets, results, dry_run=dry_run)
 
-        for item in targets:
-            label = _label(item)
-            try:
-                config = client.config_content(item["configId"])
-                questions = json.loads(config["jsonContent"])
-                answers = build_answer(questions, profile, satisfaction=satisfaction)
-
-                # 前端会用 SIS 里的教师名单覆盖问卷配置里的 teachers（配置里是账号名）
-                rows = client.instructors(item["id"], item["configId"])
-                if rows:
-                    config = dict(config)
-                    config["teachers"] = ",".join(
-                        row.get("instrNameZhs") or row.get("instrNameEng") or "" for row in rows
-                    ).strip(",")
-
-                teacher_info = None
-                if any(q.get("type") == "composite_list" for q in questions):
-                    teacher_info = {
-                        "data": [{**row, "comments": row.get("comments") or ""} for row in rows]
-                    }
-                    answers.pop("teacherInfo", None)
-
-                payload = build_payload(item, config, answers, teacher_info=teacher_info)
-                if dry_run:
-                    console.log(f"[预览] {label}")
-                    for key in sorted(answers):
-                        console.log(f"  {key} = {answers[key]!r}")
-                    results.append({"course": label, "status": "preview"})
-                    continue
-
-                client.submit(payload)
-                console.success(f"[cte] 已提交：{label}")
-                results.append({"course": label, "status": "submitted"})
-            except BbSyncError as exc:
-                console.warn(f"[cte] 失败：{label} —— {exc}")
-                results.append({"course": label, "status": "failed", "error": str(exc)})
-
+    if not targets:
+        console.log("[cte] 没有待评教的课程")
+        console.emit({"pending": 0, "submitted": 0, "failed": 0, "items": []})
+        return
     submitted = sum(1 for row in results if row["status"] == "submitted")
     failed = sum(1 for row in results if row["status"] == "failed")
+    if failed:
+        raise BbSyncError(f"{failed} 门课评教失败", "可加 --dry-run --headed --keep-open 排查")
     console.emit(
         {
             "pending": len(targets),
@@ -151,8 +216,6 @@ def cte(
             "items": results,
         }
     )
-    if failed:
-        raise BbSyncError(f"{failed} 门课评教失败，可加 --headed --keep-open 排查")
 
 
 __all__ = ["HELP", "SUBCOMMAND", "app", "cte"]

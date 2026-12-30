@@ -25,6 +25,9 @@ Chrome 或 Edge 和真实凭据；测试与质量检查完全离线。
 通用逻辑放在 `tests/test_units.py`。命令行契约、退出码、输出分流与冷启动由
 `tests/test_cli_e2e.py` 验证。SIS、提交、状态查询、技能安装与更新提示各有独立测试。
 
+`tests/test_sis_client.py` 用模拟时钟和可替换的帧检查旧课程、延迟加载、永久超时与购物车单次写入。
+`tests/test_octe.py` 用模拟客户端检查评教预览、筛课、多教师、背景字段提示和部分失败后的输出。
+
 ### 待办同步
 
 按下表选择 `tests/` 下的测试文件。`conftest.py` 提供模拟课程（`courses`）、带勾选与笔记的旧清单（`previous`）、原生作业及评分列（`native_deadlines`）和固定扫描日（`fixed_scan_day`）。

@@ -14,6 +14,22 @@ LIKERT_PREFIX = "q"
 SPECIAL = {"q12a", "q14a"}
 
 
+# 同一份映射供生成答案和提示默认字段使用。不同授课语言对应不同的比例题。
+BACKGROUND_FIELDS = {
+    "b1": "school",
+    "b2": "level",
+    "b3": "year",
+    "b4": "course_type",
+    "b5": "gender",
+    "b6": "language",
+    "be1": "attendance",
+    "bp1": "attendance",
+    "bo1": "attendance",
+    "b7": "hours_per_week",
+    "b8": "expected_grade",
+}
+
+
 class SurveyProfile(BaseModel):
     """评教里的个人背景题（每门课都要填，跨课程复用）。"""
 
@@ -33,21 +49,12 @@ class SurveyProfile(BaseModel):
     comment: str = ""
 
     def for_question(self, name: str) -> str | None:
-        return {
-            "b1": self.school,
-            "b2": self.level,
-            "b3": self.year,
-            "b4": self.course_type,
-            "b5": self.gender,
-            "b6": self.language,
-            "be1": self.attendance,
-            "bp1": self.attendance,
-            "bo1": self.attendance,
-            "b7": self.hours_per_week,
-            "b8": self.expected_grade,
-            "q12a": self.workload,
-            "q14a": self.difficulty,
-        }.get(name)
+        if name == "q12a":
+            return self.workload
+        if name == "q14a":
+            return self.difficulty
+        field = BACKGROUND_FIELDS.get(name)
+        return getattr(self, field) if field else None
 
 
 def _options(question: dict[str, Any]) -> list[dict[str, Any]]:

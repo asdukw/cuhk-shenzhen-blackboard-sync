@@ -43,6 +43,7 @@ bb-sync --json doctor       | jq '.ok'
 | `due` | 对象：`{"path","total","failed","announcement_failed","courses","items","due_complete","due_file_status","content_failed","grades_failed","detail_failed","date_conflicts","due_coverage","review_count"}`；`items` 含课程、标题、类型（`task` / `assignment` / `quiz` / `exam`）、ISO 日期与 `aliases`（来源分歧时公告里的另一种叫法，否则为空数组） |
 | `submit` | 对象：`{"course_id","content_id","url","files","resubmit","submitted","page_url","message"}`；`resubmit` 表示是否启用 Start New 追加提交流程；预览（未加 `--yes`）时 `submitted` 为 `false`，真正提交成功后才为 `true` |
 | `status` | 对象：`{"courses","failed","total","items"}`；`items` 含 `course_id`、`course_code`、`title`、`status`（`submitted` / `graded` / `grading` / `upcoming` / `unknown`）、`due_text`、`last_activity`、`grade`、`points_possible`、`content_id`、`submitted_at`、`files`。默认省略 `upcoming`，加 `--all` 才包含 |
+| `cte` | `{"pending","submitted","failed","dry_run","items"}`。`items` 包含 `course` 和 `status`（`preview` 或 `submitted`）。无匹配问卷时沿用 `{"pending":0,"submitted":0,"failed":0,"items":[]}` |
 | `sis course` | 对象：`{"term":{"code","label"},"career":{"code","label"},"courses"}`；每门课含 `code`、`title`、`units`、`grading_basis`、`description`、`textbook`、`sections`；每个教学班含 `section`、`component`、`class_number`、`status`、`campus`、`instruction_mode`、`capacity`、`enrolled`、`available_seats`、`waitlist_capacity`、`waitlist_total`、`consent`、`meetings`（`days_times` / `room` / `instructor` / `dates`） |
 | `sis cart` | 对象：`{"term","count","items"}`；`items` 每项含 `course_code`、`title`、`section`、`class_number`、`days_times`、`room`、`instructor`、`units`、`status` |
 | `sis add` / `sis remove` | 对象：`{"action","term","message","hint","count","items"}`；`action` 为 `add` / `remove`，`message` 是 SIS 的提示或拒绝原因，`hint` 是中文可操作建议，`items` 结构同 `sis cart`。SIS 拒绝时命令以退出码 1 结束、stdout 为空，`message` 与 `hint` 走 stderr |
@@ -56,6 +57,14 @@ bb-sync --json doctor       | jq '.ok'
 | `config set/unset` | 对象：`{"path","action","key","value"?,"synced_path"?}`（同步 root 时有 `synced_path`） |
 | `config init` | 对象：`{"path","created": bool}` |
 | `config path` | 纯文本路径（此命令恒为文本，不带 JSON 包装） |
+
+### OCTE 部分失败
+
+`bb-sync --json cte` 只在成功时输出 JSON。旧脚本如果在部分失败时读取 stdout 中的 `items`，需改为先检查退出码。
+失败时 stdout 为空。进入逐门处理后，stderr 会列出已完成和待核对的课程及班次，包括使用 `--quiet` 的情况。
+待核对的问卷可能已经被站点接收，也可能尚未处理。先运行 `bb-sync --json cte --dry-run` 查看尚待评教的问卷，避免整批重试。
+
+正式提交时，stderr 只列出使用默认背景值或未匹配选项的参数名。预览会在 stderr 展示实际答案，保存日志时请注意个人信息。
 
 ### 待办扫描状态
 
