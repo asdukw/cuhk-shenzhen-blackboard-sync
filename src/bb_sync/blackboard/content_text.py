@@ -61,7 +61,7 @@ def sanitize_filename(name: str) -> str:
     import unicodedata
 
     name = unicodedata.normalize("NFKC", name).strip()
-    name = re.sub(r'[\\/:*?"<>|]+', "_", name)
+    name = re.sub(r'[\x00\\/:*?"<>|]+', "_", name)
     return name[:150] or "untitled"
 
 

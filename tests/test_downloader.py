@@ -437,3 +437,16 @@ def test_downloader_propagates_target_closed_at_all_boundaries() -> None:
     assert name == "Tutorial 1" and size is None
     assert ordinary._peek_head(item.url) == b""
     assert ordinary._try_buffered(item.url, Path("unused3.part")) is False
+
+
+def test_download_sanitizes_encoded_nul_and_continues(tmp_path: Path) -> None:
+    from bb_sync.blackboard.downloader import DownloadSession
+
+    body = b"%PDF-1.7 data"
+    disposition = "attachment; filename*=UTF-8''bad%00name.pdf"
+    request = _FakeRequestContext(head=_head_response(len(body), disposition=disposition))
+    session = DownloadSession(_FakePage(download=_FakeDownload(body)), request)
+    for label, expected in (("Download", "bad_name.pdf"), ("next.pdf", "next.pdf")):
+        result = session.download_item(_file_item(label), tmp_path, dry_run=False)
+        assert result == ("downloaded", expected)
+        assert (tmp_path / "lectures" / expected).read_bytes() == body
