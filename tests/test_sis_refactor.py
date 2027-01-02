@@ -932,3 +932,361 @@ def test_wait_for_cart_timeout_reports_enrollment_window_hint() -> None:
     with pytest.raises(SisError) as exc_info:
         cart.wait_for_cart(timeout_ms=0)
     assert "选课开放窗口" in exc_info.value.hint
+
+
+# ------------------------------------------------------------ 购物车两步加车、删除与一致性校验
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: str, *, ok: bool = True, status: int = 200) -> None:
+        self._body = body
+        self.ok = ok
+        self.status = status
+
+    def text(self) -> str:
+        return self._body
+
+
+class _ScriptedRequest:
+    """按顺序返回预设响应并记录每次表单 POST 的 URL 与载荷。"""
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.posts: list[tuple[str, dict[str, str]]] = []
+
+    def post(self, url: str, *, form: dict[str, str], **_: Any) -> _FakeHttpResponse:
+        self.posts.append((url, dict(form)))
+        assert self._responses, f"收到超出预期的 POST: {form.get('ICAction')}"
+        return _FakeHttpResponse(self._responses.pop(0))
+
+
+class _CartWorkflowPage(_FakePage):
+    """可控的购物车交互页面，支持模拟 fill、POST、reload 后行变化与行删除状态。"""
+
+    def __init__(
+        self,
+        *,
+        responses: list[str],
+        rows_sequence: list[list[list[str]]],
+        row_state: dict[str, Any] | None = None,
+        initial_form: dict[str, str] | None = None,
+    ) -> None:
+        from bb_sync.sis.cart import CART_DELETE_ANCHOR, CART_TERM_TEXT
+
+        self.scripted_request = _ScriptedRequest(responses)
+        self._rows_sequence = list(rows_sequence)
+        self._current_rows: list[list[str]] = self._rows_sequence[0]
+        self._row_state = row_state
+        self._form = dict(
+            initial_form
+            or {
+                "ICStateNum": "90",
+                "ICSID": "tok-90",
+                "ICAction": "None",
+                "DERIVED_REGFRM1_CLASS_NBR": "",
+            }
+        )
+        self.goto_urls: list[str] = []
+        super().__init__(
+            url="https://vpn.cuhk.edu.cn/psc/SSR_SSENRL_CART.GBL?STRM=2620",
+            request=cast(_FakeRequest, self.scripted_request),
+            locators={
+                CART_INPUT: _FakeLocator(count=1),
+                CART_TERM_TEXT: _FakeLocator(
+                    count=1, text="2026-27 Term 2 | Postgraduate Taught | CUHK(SZ)"
+                ),
+                CART_ADD_ANCHOR: _FakeLocator(
+                    count=1, attr_id="DERIVED_REGFRM1_SSR_PB_ADDTOLIST2$9$"
+                ),
+                CART_DELETE_ANCHOR: _FakeLocator(count=1, attr_id="DERIVED_REGFRM1_SSR_PB_DELETE"),
+                "body": _FakeLocator(count=1, text="2026-27 Term 2 Shopping Cart"),
+            },
+        )
+
+    def fill(self, selector: str, value: str) -> None:
+        if selector == CART_INPUT:
+            self._form["DERIVED_REGFRM1_CLASS_NBR"] = value
+
+    def goto(self, url: str, **_: Any) -> None:
+        self.goto_urls.append(url)
+        if len(self._rows_sequence) > 1:
+            self._rows_sequence.pop(0)
+            self._current_rows = self._rows_sequence[0]
+
+    def eval_on_selector_all(self, selector: str, expression: str, *_: Any) -> Any:
+        from bb_sync.sis.cart import CART_ROW
+
+        if selector == CART_ROW:
+            return self._current_rows
+        return []
+
+    def evaluate(self, expression: str, *args: Any) -> Any:
+        if "FormData" in expression:
+            return dict(self._form)
+        if "deleteLink" in expression:
+            return self._row_state
+        return {}
+
+
+_ENROLLMENT_PREFS_HTML = (
+    "<form id='SSR_SSENRL_CART' name='win0' method='post'>"
+    "<input type='hidden' name='ICStateNum' value='91'>"
+    "<input type='hidden' name='ICSID' value='tok-91'>"
+    "<input type='hidden' name='ICAction' value='None'>"
+    "<input type='hidden' name='DERIVED_CLS_DTL_WAIT_LIST_OKAY$125$$chk' value='N'>"
+    "<input type='checkbox' name='DERIVED_CLS_DTL_WAIT_LIST_OKAY$125$' value='Y'>"
+    "<span id='DERIVED_CLS_DTL_NEXT_PB$280$$span'>"
+    "<a name='DERIVED_CLS_DTL_NEXT_PB$280$' id='DERIVED_CLS_DTL_NEXT_PB$280$'>Next</a>"
+    "</span></form>"
+)
+
+_ADD_SUCCESS_HTML = (
+    "<table class='SSSMSGSUCCESSFRAME'>"
+    "<span id='DERIVED_SASSMSG_ERROR_TEXT$0'>"
+    "MDS 5112 has been added to your Shopping Cart."
+    "</span></table>"
+)
+
+_ROW_1065 = [
+    "",
+    "DDA 5001-L02\n(1065)",
+    "Fr 09:30 - 12:20",
+    "XILI CAMPUS 6E506",
+    "Z. LIU",
+    "3.00",
+    "Open",
+    "",
+]
+
+_ROW_1200 = [
+    "",
+    "MDS 5112-L01\n(1200)",
+    "Mo 14:30 - 17:20",
+    "TBA",
+    "L. JIANG",
+    "3.00",
+    "Open",
+    "",
+]
+
+
+def test_sis_cart_add_follows_enrollment_preferences_next_step() -> None:
+    """Enter 返回 Enrollment Preferences 时应自动补发 Next 确认，且成功日志不走 warn。"""
+    logs: list[tuple[str, str]] = []
+
+    class _SpyConsole(Console):
+        def success(self, message: str) -> None:
+            logs.append(("success", message))
+
+        def warn(self, message: str) -> None:
+            logs.append(("warn", message))
+
+    page = _CartWorkflowPage(
+        responses=[_ENROLLMENT_PREFS_HTML, _ADD_SUCCESS_HTML],
+        rows_sequence=[[_ROW_1065], [_ROW_1065, _ROW_1200]],
+    )
+    session = SisSession(cast(Page, page), _SpyConsole(), credentials=_creds())
+    cart = SisCart(session)
+    cart._cart_url = page.url
+    cart.open_cart = lambda: None  # type: ignore[method-assign]
+
+    change = cart.add("1200")
+    assert change.action == "add"
+    assert change.message == "MDS 5112 has been added to your Shopping Cart."
+    assert change.hint == ""
+    assert [item.class_number for item in change.cart.items] == ["1065", "1200"]
+    assert change.cart.items[1].days_times == "Mo 14:30 - 17:20"
+    assert change.cart.items[1].room == "TBA"
+    assert change.cart.items[1].units == "3.00"
+    assert change.cart.items[1].status == "Open"
+
+    assert len(page.scripted_request.posts) == 2
+    first_form = page.scripted_request.posts[0][1]
+    second_form = page.scripted_request.posts[1][1]
+    assert first_form["ICAction"] == "DERIVED_REGFRM1_SSR_PB_ADDTOLIST2$9$"
+    assert first_form["DERIVED_REGFRM1_CLASS_NBR"] == "1200"
+    assert second_form["ICAction"] == "DERIVED_CLS_DTL_NEXT_PB$280$"
+    assert second_form["ICStateNum"] == "91"
+    assert second_form["ICSID"] == "tok-91"
+    assert logs == [("success", "[sis] 加入 1200：MDS 5112 has been added to your Shopping Cart.")]
+
+
+def test_sis_cart_add_handles_duplicate_and_rejected_messages() -> None:
+    """重复加车保留 SIS 警告原文不报错；学期不匹配时返回中文建议且走 warn。"""
+    dup_html = (
+        "<table class='SSSMSGWARNINGFRAME'>"
+        "<span id='DERIVED_SASSMSG_ERROR_TEXT$0'>"
+        "This class is already in your Shopping Cart.&nbsp; Try another."
+        "</span></table>"
+    )
+    dup_page = _CartWorkflowPage(
+        responses=[dup_html],
+        rows_sequence=[[_ROW_1065, _ROW_1200], [_ROW_1065, _ROW_1200]],
+    )
+    dup_cart = SisCart(_session(dup_page))
+    dup_cart._cart_url = dup_page.url
+    dup_cart.open_cart = lambda: None  # type: ignore[method-assign]
+
+    dup = dup_cart.add("1200")
+    assert dup.message == "This class is already in your Shopping Cart. Try another."
+    assert dup.hint == ""
+    assert len(dup_page.scripted_request.posts) == 1
+
+    inv_html = (
+        "<table class='SSSMSGWARNINGFRAME'>"
+        "<span id='DERIVED_SASSMSG_ERROR_TEXT$0'>"
+        "The class number entered is not valid for this term.&nbsp; Try another."
+        "</span></table>"
+    )
+    inv_page = _CartWorkflowPage(
+        responses=[inv_html],
+        rows_sequence=[[_ROW_1065], [_ROW_1065]],
+    )
+    inv_cart = SisCart(_session(inv_page))
+    inv_cart._cart_url = inv_page.url
+    inv_cart.open_cart = lambda: None  # type: ignore[method-assign]
+    inv_cart.enrollment_window = lambda: "2027-01-05 09:00 - 17:00"  # type: ignore[method-assign]
+
+    inv = inv_cart.add("99999")
+    assert inv.message == "The class number entered is not valid for this term. Try another."
+    assert "不属于该学期" in inv.hint
+    assert "2027-01-05 09:00 - 17:00" in inv.hint
+
+
+def test_sis_cart_add_rejects_silent_failure_and_manual_selection_pages() -> None:
+    """目标未入车且无任何提示、或遇到需手动选择的关联班次页/死循环时必须抛 SisError。"""
+    # 1) 异常静默：未入车且无提示
+    silent_page = _CartWorkflowPage(
+        responses=["<html><body>Shopping Cart</body></html>"],
+        rows_sequence=[[_ROW_1065], [_ROW_1065]],
+    )
+    silent_cart = SisCart(_session(silent_page))
+    silent_cart._cart_url = silent_page.url
+    silent_cart.open_cart = lambda: None  # type: ignore[method-assign]
+    with pytest.raises(SisError, match="未生效，且 SIS 未返回提示信息"):
+        silent_cart.add("1200")
+
+    # 2) 关联教学班需手动选择：遇到未勾选/多选 radio 立即停止，不发 Next
+    related_html = (
+        "<form><input type='hidden' name='ICStateNum' value='91'>"
+        "<input type='radio' name='SSR_CLS_TBL_R1$sels$0' value='0'>"
+        "<input type='radio' name='SSR_CLS_TBL_R1$sels$0' value='1'>"
+        "<a id='DERIVED_CLS_DTL_NEXT_PB$280$'>Next</a></form>"
+    )
+    rel_page = _CartWorkflowPage(
+        responses=[related_html],
+        rows_sequence=[[_ROW_1065]],
+    )
+    rel_cart = SisCart(_session(rel_page))
+    rel_cart._cart_url = rel_page.url
+    rel_cart.open_cart = lambda: None  # type: ignore[method-assign]
+    with pytest.raises(SisError, match="手动选择关联教学班"):
+        rel_cart.add("1200")
+    assert len(rel_page.scripted_request.posts) == 1
+
+    # 3) 中间页超过最大确认步数（3 步）仍带 Next：报明确错误不死循环
+    loop_page = _CartWorkflowPage(
+        responses=[_ENROLLMENT_PREFS_HTML] * 4,
+        rows_sequence=[[_ROW_1065]],
+    )
+    loop_cart = SisCart(_session(loop_page))
+    loop_cart._cart_url = loop_page.url
+    loop_cart.open_cart = lambda: None  # type: ignore[method-assign]
+    with pytest.raises(SisError, match="停留在确认页未能完成"):
+        loop_cart.add("1200")
+    assert len(loop_page.scripted_request.posts) == 4
+
+    # 4) 确认页自身出现 SIS 错误消息（如缺少 Permission Nbr）时应立即中止循环并透出原文
+    pref_err_html = (
+        "<form><input type='hidden' name='ICStateNum' value='92'>"
+        "<span id='DERIVED_SASSMSG_ERROR_TEXT$0'>Permission Number is required.</span>"
+        "<a id='DERIVED_CLS_DTL_NEXT_PB$280$'>Next</a></form>"
+    )
+    err_page = _CartWorkflowPage(
+        responses=[_ENROLLMENT_PREFS_HTML, pref_err_html],
+        rows_sequence=[[_ROW_1065], [_ROW_1065]],
+    )
+    err_cart = SisCart(_session(err_page))
+    err_cart._cart_url = err_page.url
+    err_cart.open_cart = lambda: None  # type: ignore[method-assign]
+    err_change = err_cart.add("1200")
+    assert err_change.message == "Permission Number is required."
+    assert len(err_page.scripted_request.posts) == 2
+
+
+def test_sis_read_cart_requests_img_alt_fallback_for_status_column() -> None:
+    """read_cart 提取单元格时应包含 img[alt] 回退逻辑并正确映射真实 8 列结构。"""
+    seen_expr: list[str] = []
+
+    class _InspectRowsPage(_CartWorkflowPage):
+        def eval_on_selector_all(self, selector: str, expression: str, *args: Any) -> Any:
+            seen_expr.append(expression)
+            return super().eval_on_selector_all(selector, expression, *args)
+
+    page = _InspectRowsPage(responses=[], rows_sequence=[[_ROW_1065]])
+    cart = SisCart(_session(page))
+    cart_page = cart.read_cart(cast(Page, page))
+
+    assert any("img[alt]" in expr for expr in seen_expr)
+    assert cart_page.term_label == "2026-27 Term 2"
+    assert len(cart_page.items) == 1
+    item = cart_page.items[0]
+    assert item.course_code == "DDA5001"
+    assert item.title == ""
+    assert item.days_times == "Fr 09:30 - 12:20"
+    assert item.room == "XILI CAMPUS 6E506"
+    assert item.instructor == "Z. LIU"
+    assert item.units == "3.00"
+    assert item.status == "Open"
+
+
+def test_sis_cart_remove_syncs_hidden_chk_field_and_verifies_removal() -> None:
+    """删除行时必须同步把 P_SELECT$chk$<idx> 置为 Y，并在删除后核验条目已移出。"""
+    ok_page = _CartWorkflowPage(
+        responses=["<html><body>Shopping Cart</body></html>"],
+        rows_sequence=[[_ROW_1065, _ROW_1200], [_ROW_1065]],
+        row_state={
+            "fields": {"P_SELECT$chk$1": "N"},
+            "checkboxes": ["P_SELECT$1"],
+            "deleteLink": "",
+        },
+        initial_form={
+            "ICStateNum": "92",
+            "ICSID": "tok-92",
+            "P_SELECT$chk$0": "N",
+            "P_SELECT$chk$1": "N",
+        },
+    )
+    ok_cart = SisCart(_session(ok_page))
+    ok_cart._cart_url = ok_page.url
+    ok_cart.open_cart = lambda: None  # type: ignore[method-assign]
+
+    removed = ok_cart.remove("1200")
+    assert removed.action == "remove"
+    assert [item.class_number for item in removed.cart.items] == ["1065"]
+    posted = ok_page.scripted_request.posts[0][1]
+    assert posted["ICAction"] == "DERIVED_REGFRM1_SSR_PB_DELETE"
+    assert posted["P_SELECT$1"] == "Y"
+    assert posted["P_SELECT$chk$1"] == "Y"
+    assert posted["P_SELECT$chk$0"] == "N"
+
+    # 若 SIS 拒绝（如未选中任何课）导致条目仍在车内，必须抛 SisError
+    fail_html = (
+        "<table class='SSSMSGWARNINGFRAME'>"
+        "<span id='DERIVED_SASSMSG_ERROR_TEXT$0'>You must select at least one class.</span>"
+        "</table>"
+    )
+    fail_page = _CartWorkflowPage(
+        responses=[fail_html],
+        rows_sequence=[[_ROW_1065, _ROW_1200], [_ROW_1065, _ROW_1200]],
+        row_state={
+            "fields": {"P_SELECT$chk$1": "N"},
+            "checkboxes": ["P_SELECT$1"],
+            "deleteLink": "",
+        },
+    )
+    fail_cart = SisCart(_session(fail_page))
+    fail_cart._cart_url = fail_page.url
+    fail_cart.open_cart = lambda: None  # type: ignore[method-assign]
+    with pytest.raises(SisError, match="移除 1200 未生效：You must select at least one class"):
+        fail_cart.remove("1200")

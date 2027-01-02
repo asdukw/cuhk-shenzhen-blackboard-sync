@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from playwright.sync_api import Error as PWError
@@ -23,7 +23,11 @@ from bb_sync.sis.parsing import (
     cart_message_from_html,
     cart_row_index,
     clean_text,
+    extract_cart_next_action,
+    extract_form_fields_from_html,
     format_sis_date,
+    is_cart_success_message,
+    needs_manual_cart_selection,
     pick_latest_cart_term_index,
 )
 from bb_sync.sis.session import SIS_HOME, SisError, SisSession
@@ -37,6 +41,7 @@ CART_ROW = "tr[id^='trSSR_REGFORM_VW']"
 CART_ADD_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_ADDTOLIST2']"
 CART_DELETE_ANCHOR = "a[id^='DERIVED_REGFRM1_SSR_PB_DELETE']"
 ENROLL_APPT_ROW = "tr[id^='trSTDNT_ENRL_A_VW']"
+_MAX_ADD_CONFIRM_STEPS = 3
 
 
 @dataclass(frozen=True)
@@ -236,13 +241,37 @@ class SisCart:
         rows = target.eval_on_selector_all(
             CART_ROW,
             """
-            rows => rows.map(row => Array.from(row.querySelectorAll('td'))
-              .map(td => (td.innerText || '').trim()))
+            rows => rows.map(row => Array.from(row.querySelectorAll('td')).map(td => {
+              const text = (td.innerText || '').trim();
+              if (text) return text;
+              return Array.from(td.querySelectorAll('img[alt]'))
+                .map(img => (img.getAttribute('alt') || '').trim())
+                .filter(Boolean)
+                .join(' ');
+            }))
             """,
         )
         items = cart_items_from_rows(rows if isinstance(rows, list) else [])
         body = clean_text(target.locator("body").inner_text())
         return _CartPage(term_label=term, items=items, message=cart_message(body))
+
+    def _post_form_data(self, url: str, data: Mapping[str, str]) -> str:
+        """向当前帧 URL 提交 PeopleSoft 表单数据并返回响应 HTML。"""
+        if not url:
+            raise SisError("SIS 表单没有提交地址", "先加 --headed --keep-open 观察页面")
+        form_payload: dict[str, str | float | bool] = dict(data)
+        try:
+            response = self._session.page.request.post(url, form=form_payload, timeout=60000)
+        except PWError as exc:
+            if is_target_closed(exc):
+                raise
+            raise NetworkError(
+                "提交 SIS 表单失败",
+                "检查网络后重试；需要观察页面时加 --headed --keep-open",
+            ) from exc
+        if not response.ok:
+            raise NetworkError(f"SIS 表单提交返回 HTTP {response.status}")
+        return response.text()
 
     def post_form(
         self,
@@ -270,24 +299,12 @@ class SisCart:
         )
         if not isinstance(data, dict):
             raise SisError("无法读取 SIS 表单数据", "先加 --headed --keep-open 观察页面")
+        payload = {str(key): str(value) for key, value in data.items()}
         if extra:
-            data.update(extra)
-        data["ICAction"] = ic_action
+            payload.update(extra)
+        payload["ICAction"] = ic_action
         url = getattr(target, "url", "")
-        if not url:
-            raise SisError("SIS 表单没有提交地址", "先加 --headed --keep-open 观察页面")
-        try:
-            response = self._session.page.request.post(url, form=data, timeout=60000)
-        except PWError as exc:
-            if is_target_closed(exc):
-                raise
-            raise NetworkError(
-                "提交 SIS 表单失败",
-                "检查网络后重试；需要观察页面时加 --headed --keep-open",
-            ) from exc
-        if not response.ok:
-            raise NetworkError(f"SIS 表单提交返回 HTTP {response.status}")
-        return response.text()
+        return self._post_form_data(url if isinstance(url, str) else "", payload)
 
     @staticmethod
     def anchor_action_id(target: Page | Frame, selector: str, fallback: str) -> str:
@@ -317,15 +334,46 @@ class SisCart:
         ic_action: str,
         label: str,
     ) -> _CartPage:
-        """填写 class number 并提交购物车表单，随后重新加载确认最新状态。"""
+        """填写 class number 并提交购物车表单，必要时跟进 ``Enrollment Preferences`` 确认步。"""
         target = self.wait_for_cart()
         if target.locator(CART_INPUT).count():
             target.fill(CART_INPUT, class_number)
+        raw_url = getattr(target, "url", "")
+        post_url = raw_url if isinstance(raw_url, str) else ""
         html = self.post_form(target, ic_action=ic_action)
+        for _ in range(_MAX_ADD_CONFIRM_STEPS):
+            next_action = extract_cart_next_action(html)
+            if not next_action:
+                break
+            step_msg = cart_message_from_html(html)
+            if step_msg and not is_cart_success_message(html, step_msg):
+                break
+            if needs_manual_cart_selection(html):
+                raise SisError(
+                    f"加入 {class_number} 需要手动选择关联教学班或附加选项，无法自动确认",
+                    "请加 --headed --keep-open 在 SIS 页面中手动选择后完成加入",
+                )
+            next_data = extract_form_fields_from_html(html)
+            if not next_data:
+                raise SisError(
+                    f"无法解析 {class_number} 的 Enrollment Preferences 确认表单",
+                    "先加 --headed --keep-open 观察页面",
+                )
+            next_data["ICAction"] = next_action
+            html = self._post_form_data(post_url, next_data)
+        else:
+            if extract_cart_next_action(html):
+                raise SisError(
+                    f"加入 {class_number} 停留在确认页未能完成（超过 {_MAX_ADD_CONFIRM_STEPS} 步）",
+                    "先加 --headed --keep-open 观察 SIS 确认页面",
+                )
         page = self.reload_cart()
         message = cart_message_from_html(html) or page.message
         if message:
-            self._session.console.warn(f"[sis] {label}：{message}")
+            if is_cart_success_message(html, message):
+                self._session.console.success(f"[sis] {label}：{message}")
+            else:
+                self._session.console.warn(f"[sis] {label}：{message}")
         return _CartPage(term_label=page.term_label, items=page.items, message=message)
 
     def submit_row_action(self, fields: dict[str, str], *, ic_action: str, label: str) -> _CartPage:
@@ -335,7 +383,10 @@ class SisCart:
         page = self.reload_cart()
         message = cart_message_from_html(html) or page.message
         if message:
-            self._session.console.warn(f"[sis] {label}：{message}")
+            if is_cart_success_message(html, message):
+                self._session.console.success(f"[sis] {label}：{message}")
+            else:
+                self._session.console.warn(f"[sis] {label}：{message}")
         return _CartPage(term_label=page.term_label, items=page.items, message=message)
 
     def cart(self) -> Cart:
@@ -357,6 +408,11 @@ class SisCart:
             ),
             label=f"加入 {class_number}",
         )
+        if not any(item.class_number == class_number for item in page.items) and not page.message:
+            raise SisError(
+                f"加入 {class_number} 未生效，且 SIS 未返回提示信息",
+                "先加 --headed --keep-open 观察购物车页面确认是否需要额外确认步骤",
+            )
         window = ""
         if "not valid for this term" in page.message.casefold() or (
             "last day to enroll has passed" in page.message.casefold()
@@ -449,6 +505,10 @@ class SisCart:
                     "先加 --headed --keep-open 观察页面",
                 )
             fields.update({name: "Y" for name in checkboxes})
+            # PeopleSoft 依赖同行的隐藏伴随字段（如 P_SELECT$chk$1）判断是否勾选，必须同步置为 Y
+            for field_name in list(fields):
+                if "$chk$" in field_name or field_name.endswith("$chk"):
+                    fields[field_name] = "Y"
             page = self.submit_row_action(
                 fields,
                 ic_action=self.anchor_action_id(
@@ -457,6 +517,12 @@ class SisCart:
                     "DERIVED_REGFRM1_SSR_PB_DELETE",
                 ),
                 label=f"移除 {class_number}",
+            )
+        if any(item.class_number == class_number for item in page.items):
+            detail = f"：{page.message}" if page.message else ""
+            raise SisError(
+                f"从购物车移除 {class_number} 未生效{detail}",
+                "先加 --headed --keep-open 观察购物车页面",
             )
         cart = Cart(term_label=page.term_label, items=page.items)
         return CartChange(

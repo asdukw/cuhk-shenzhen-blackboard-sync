@@ -16,9 +16,13 @@ from bb_sync.sis.parsing import (
     cart_message_from_html,
     cart_row_index,
     course_title_from_detail,
+    extract_cart_next_action,
     extract_consent,
+    extract_form_fields_from_html,
     format_sis_date,
+    is_cart_success_message,
     meetings_from_rows,
+    needs_manual_cart_selection,
     parse_course_code,
     parse_optional_int,
     parse_section_label,
@@ -171,32 +175,45 @@ def test_meetings_from_rows_preserves_empty_room() -> None:
 
 
 def test_cart_item_from_cells_and_empty_cart() -> None:
+    """适配 CUHK(SZ) SIS 真实 8 列表头（无 Description 列，Status 为图片 alt 文本）。"""
     item = cart_item_from_cells(
         [
-            "Y",
-            "MDS 5111-L01 (1124)",
-            "Python Programming",
-            "Mo 18:00 - 20:50",
-            "Administration Bldg E210",
-            "Hongxuan CHEN",
+            "",
+            "DDA 5001-L02\n(1065)",
+            "Fr 09:30 - 12:20",
+            "XILI CAMPUS 6E506",
+            "Z. LIU,\n燕. 刘",
             "3.00",
-            "Enrolled",
+            "Open",
+            "",
         ]
     )
     assert item is not None
-    assert item.course_code == "MDS5111"
-    assert item.section == "L01"
-    assert item.class_number == "1124"
-    assert item.title == "Python Programming"
+    assert item.course_code == "DDA5001"
+    assert item.title == ""
+    assert item.section == "L02"
+    assert item.class_number == "1065"
+    assert item.days_times == "Fr 09:30 - 12:20"
+    assert item.room == "XILI CAMPUS 6E506"
+    assert item.instructor == "Z. LIU, 燕. 刘"
     assert item.units == "3.00"
-    assert item.status == "Enrolled"
+    assert item.status == "Open"
+
+    suffixed = cart_item_from_cells(
+        ["", "MDS 5111A-T01 (2048)", "Mo 14:30 - 17:20", "TBA", "L. JIANG", "3.00", "Wait List", ""]
+    )
+    assert suffixed is not None
+    assert suffixed.course_code == "MDS5111A"
+    assert suffixed.section == "T01"
+    assert suffixed.class_number == "2048"
+    assert suffixed.status == "Wait List"
 
     assert cart_item_from_cells(["Your enrollment shopping cart is empty."]) is None
     assert cart_items_from_rows([["Your enrollment shopping cart is empty."]]) == []
     rows = [
         ["Your enrollment shopping cart is empty."],
-        ["Y", "MDS 5111-L01 (1124)", "Python Programming"],
-        ["Y", "DDA 5001-L02 (4540)", "Machine Learning"],
+        ["", "MDS 5111-L01 (1124)", "Mo 18:00 - 20:50"],
+        ["", "DDA 5001-L02 (4540)", "Fr 09:30 - 12:20"],
     ]
     assert cart_row_index(rows, "1124") == 1
     assert cart_row_index(rows, "4540") == 2
@@ -211,15 +228,102 @@ def test_cart_message_parsing() -> None:
     assert cart_message(
         "You are unable to enroll in this class at this time.  The last day to enroll has passed."
     ) == ("You are unable to enroll in this class at this time. The last day to enroll has passed.")
+    assert (
+        cart_message("MDS 5112 has been added to your Shopping Cart.")
+        == "MDS 5112 has been added to your Shopping Cart."
+    )
+    assert (
+        cart_message("This class is already in your Shopping Cart. Try another.")
+        == "This class is already in your Shopping Cart. Try another."
+    )
     assert cart_message("Shopping Cart Your enrollment shopping cart is empty.") == ""
-    html = (
+
+    html_single = (
         "<DIV id='win0divDERIVED_SASSMSG_ERROR_TEXT$0'>"
         "<span class='SSSMSGWARNINGTEXT' id='DERIVED_SASSMSG_ERROR_TEXT$0'>"
         "You are unable to enroll in this class at this time.&nbsp; The last day to enroll has passed."
         "</span></DIV>"
     )
-    assert "last day to enroll has passed" in cart_message_from_html(html)
+    assert "last day to enroll has passed" in cart_message_from_html(html_single)
+
+    html_double_multi = (
+        '<table class="SSSMSGSUCCESSFRAME">'
+        '<span id="DERIVED_SASSMSG_ERROR_TEXT$0">MDS 5112 has been added to your Shopping Cart.</span>'
+        '<span id="DERIVED_SASSMSG_ERROR_TEXT$1">Units &amp; schedule updated.</span>'
+        "</table>"
+    )
+    msg = cart_message_from_html(html_double_multi)
+    assert msg == "MDS 5112 has been added to your Shopping Cart. Units & schedule updated."
+    assert is_cart_success_message(html_double_multi, msg) is True
+    assert is_cart_success_message(html_single, cart_message_from_html(html_single)) is False
     assert cart_message_from_html("<html></html>") == ""
+
+
+def test_extract_cart_next_action_and_form_fields_from_html() -> None:
+    """严格匹配 <a> 锚点上的 Next ID（忽略外层 $$span），并按 FormData 语义提取表单字段。"""
+    pref_html = (
+        "<form id='SSR_SSENRL_CART' name='win0' method='post'>"
+        "<input type='hidden' name='ICStateNum' value='91'>"
+        "<input type='hidden' name='ICSID' value='tok-91'>"
+        "<input type='hidden' name='ICAction' value='None'>"
+        "<input type='hidden' name='DERIVED_CLS_DTL_WAIT_LIST_OKAY$125$$chk' value='N'>"
+        "<input type='checkbox' name='DERIVED_CLS_DTL_WAIT_LIST_OKAY$125$' value='Y'>"
+        "<input type='checkbox' name='CHECKED_BOX' value='Y' checked>"
+        "<input type='text' name='DERIVED_CLS_DTL_CLASS_PRMSN_NBR$118$' value=''>"
+        "<input type='text' name='IGNORED_DISABLED' value='x' disabled>"
+        "<input type='submit' name='BTN' value='Go'>"
+        "<select name='#ICDataLang'>"
+        "  <option value='ENG' selected>English</option>"
+        "  <option value='ZHS'>Chinese</option>"
+        "</select>"
+        "<select name='DEFAULT_FIRST'>"
+        "  <option>Alpha</option>"
+        "  <option>Beta</option>"
+        "</select>"
+        "<textarea name='NOTE'>hi</textarea>"
+        "<span id='DERIVED_CLS_DTL_NEXT_PB$280$$span' class='SSSBUTTON_CONFIRMLINK'>"
+        "<a name='DERIVED_CLS_DTL_NEXT_PB$280$' id='DERIVED_CLS_DTL_NEXT_PB$280$'>Next</a>"
+        "</span>"
+        "</form>"
+        "<form name='second'><input type='hidden' name='OTHER' value='ignored'></form>"
+    )
+    assert extract_cart_next_action(pref_html) == "DERIVED_CLS_DTL_NEXT_PB$280$"
+    assert needs_manual_cart_selection(pref_html) is False
+    fields = extract_form_fields_from_html(pref_html)
+    assert fields == {
+        "ICStateNum": "91",
+        "ICSID": "tok-91",
+        "ICAction": "None",
+        "DERIVED_CLS_DTL_WAIT_LIST_OKAY$125$$chk": "N",
+        "CHECKED_BOX": "Y",
+        "DERIVED_CLS_DTL_CLASS_PRMSN_NBR$118$": "",
+        "#ICDataLang": "ENG",
+        "DEFAULT_FIRST": "Alpha",
+        "NOTE": "hi",
+    }
+
+    # 仅有外层 span 没有 <a> 时不得误匹配
+    span_only = "<span id='DERIVED_CLS_DTL_NEXT_PB$280$$span'>Next</span>"
+    assert extract_cart_next_action(span_only) is None
+
+    # 双引号 <a> 也能正常匹配
+    double_quoted = '<a id="DERIVED_CLS_DTL_NEXT_PB$281$">Next</a>'
+    assert extract_cart_next_action(double_quoted) == "DERIVED_CLS_DTL_NEXT_PB$281$"
+
+    # 未勾选或含多个关联教学班选项的单选组应判定为需人工选择
+    unselected_radio = "<form><input type='radio' name='SSR_CLS_TBL_R1$sels$0' value='0'></form>"
+    assert needs_manual_cart_selection(unselected_radio) is True
+
+    multi_radio = (
+        "<form>"
+        "<input type='radio' name='SSR_CLS_TBL_R1$sels$0' value='0' checked>"
+        "<input type='radio' name='SSR_CLS_TBL_R1$sels$0' value='1'>"
+        "</form>"
+    )
+    assert needs_manual_cart_selection(multi_radio) is True
+
+    single_checked_radio = "<form><input type='radio' name='ONLY_ONE' value='0' checked></form>"
+    assert needs_manual_cart_selection(single_checked_radio) is False
 
 
 def test_format_sis_date() -> None:

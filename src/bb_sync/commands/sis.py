@@ -129,7 +129,10 @@ def _print_cart(console: Console, cart: Cart) -> None:
         console.print_raw("  购物车为空")
         return
     for item in cart.items:
-        console.print_raw(f"  {item.course_code} {item.section}({item.class_number})  {item.title}")
+        heading = f"  {item.course_code} {item.section}({item.class_number})"
+        if item.title:
+            heading = f"{heading}  {item.title}"
+        console.print_raw(heading)
         console.print_raw(
             f"    {item.days_times} | {item.room} | {item.instructor} | "
             f"{item.units} | {item.status}"
