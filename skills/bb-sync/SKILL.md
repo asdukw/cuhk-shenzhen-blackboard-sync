@@ -1,6 +1,6 @@
 ---
 name: bb-sync
-description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态与成绩、预览或提交带附件的作业；经 VPN 只读查询 SIS（sis.cuhk.edu.cn）课程信息；以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、SIS、选课、课程信息、课程同步、due.md、成绩、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
+description: 用于通过 bb-sync CLI 操作港中深站点：Blackboard（bb.cuhk.edu.cn）同步课程文件、整理公告与待办、查询作业提交状态与成绩、预览或提交带附件的作业；经 VPN 只读查询 SIS（sis.cuhk.edu.cn）课程信息、官方课程大纲（考核方式与权重）及操作选课购物车；以及 OCTE（octe.cuhk.edu.cn）一键完成课程评教。用户提到 bb-sync、Blackboard、SIS、选课、课程信息、课程大纲、考核方式、课程同步、due.md、成绩、提交作业、评教、CTE/OCTE 或 CSC 课程任务时使用。
 ---
 
 # bb-sync
@@ -23,7 +23,7 @@ bb-sync --json <命令> ...
 - `run` / `due` 只写本地课程目录和 `due.md`，不改 Blackboard。
 - `status` 是只读查询，不会提交或修改成绩。
 - `grades` 只读查询成绩与总评；默认不写盘，只有显式 `--write` 才写本地课程目录的 `grades.md`，不改 Blackboard。总评数值一律以页面 Total / Weighted Total 原值为准，配置权重估算与 Total 一致性提示都只是提示，不要据此改写或纠偏分数。
-- `sis course` 只读查询课程目录，不会选课、退课或修改 SIS 数据。
+- `sis course` 与 `sis outline` 均为只读查询，不会选课、退课或修改 SIS 数据。
 - `sis cart` 只读；`sis add` / `sis remove` 只改购物车，不会正式选课或退课。
 - `submit` **默认只预览**。不带 `--yes` 不会上传；`--yes` 是不可逆提交，必须在用户明确确认目标作业和附件后才可以运行。
 - `cte` 会直接提交评教问卷，提交后不能撤回；先跑 `--dry-run` 让用户核对背景题与满意度取值。
@@ -44,6 +44,7 @@ bb-sync --json <命令> ...
 | 退役 / 恢复课程 | `bb-sync course retire CSC1001` / `bb-sync course unretire CSC1001` |
 | 临时包含已退役课程 | `bb-sync run --include-retired`（`due` / `status` / `grades` 同理） |
 | 查询 SIS 课程 | `bb-sync --json sis course MDS5111 --term next` |
+| 查询 SIS 课程大纲与考核方式 | `bb-sync --json sis outline DDA5001 MDS5111` |
 | 查看 SIS 购物车 | `bb-sync --json sis cart` |
 | 加入购物车 | `bb-sync --json sis add 1124` |
 | 移出购物车 | `bb-sync --json sis remove 1124` |
@@ -132,9 +133,19 @@ bb-sync --json sis course MDS5111 --term 2026-27-2
 默认 `TPG`（授课型研究生）。输出含课程简介、学分、Grading basis、教学班、教师、时间地点、
 容量、Waitlist 与选课限制。
 
-SIS 只提供 Grading basis（Graded / Pass-Fail），不提供平时作业 / 期中 / 期末的权重；
-不要把 Graded 写成具体考核占比。需要分项考核方式时，只能另查课程网站或课程大纲，并注明来源，
-不要把往年或其他课程的权重当作本学期课程要求。
+Class Search 的 `sis course` 只提供 Grading basis（Graded / Pass-Fail），不含平时作业 / 期中 / 期末的权重；不要把 Graded 写成具体考核占比。需要查官方考核方式与权重时，使用 `bb-sync sis outline`。
+
+### 查询 SIS 官方课程大纲与考核方式
+
+```shell
+bb-sync sis outline DDA5001 MDS5111
+bb-sync --json sis outline DDA5001 MDS5111
+bb-sync sis outline DDA5001 --career TPG
+```
+
+命令只读访问 SIS 的 Browse Catalog（`ESTABLISH_COURSES.SSS_BROWSE_CATLG.GBL`），返回课程的官方 Course Outline，包含 `has_outline`、授课语言、先修课 / 同修课、考核方式与权重（`assessment`）、周学时（`components`）、大纲摘要（`syllabus`）、参考书目（`readings`）、周次计划（`teaching_plan`）与等级评分标准（`grade_descriptors`）。部分课程暂无大纲时返回 `has_outline: false` 与 SIS 原文提示（`notice`），不报错中断。
+
+注意：**SIS Browse Catalog 的 Course Outline 是校级审批课程大纲（考核占比基准），具体到某一学期不同任课教师仍可能微调，最终以当学期 Blackboard Course Outline 为准**；汇报考核占比时应注明来源为 SIS 官方大纲。
 
 ### 操作 SIS 购物车
 

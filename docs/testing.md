@@ -26,6 +26,7 @@
 | `tests/test_units.py` | 纯逻辑单元测试：配置分层与行级编辑、文件名与分类推断、下载版本核验与冲突保护、公告与待办解析及 `due.md` 合并、浏览器租约锁与断线识别、异常与退出码映射 |
 | `tests/test_cli_e2e.py` | 进程内端到端 CLI 契约：退出码、stdout / stderr 分流、`--json` 纯净度、配置读写、入口冷启动防线与帮助样式 |
 | `tests/test_sis.py` | SIS 纯解析与 CLI 契约：课程代码与学期 / career 解析、教学班与购物车模型、拒收提示及 `--json` 结构 |
+| `tests/test_sis_outline.py` | SIS Course Outline 纯解析、嵌套表格课号匹配、多 offering 回退、防串课校验、断线传播与 `sis outline` CLI 契约 |
 | `tests/test_skill.py` | agent skill 管理：随包源发现、`install` / `update` / `status` 状态机、内容哈希防覆盖与首次运行自动同步 |
 | `tests/test_status.py` | My Grades 与提交回执的纯解析、`status` 默认过滤与 `--all` 行为及 `--json` 输出 |
 | `tests/test_grades.py` | My Grades 成绩与总评的纯解析、多种页面变体、`grades` CLI 契约、`--write` 落盘与默认不落盘、登录失效 / 断线退出码及 `grades --help` 冷启动 |
@@ -83,7 +84,7 @@ CI 不启动浏览器，也不访问真实 Blackboard、SIS 或 OCTE 站点。
 - Blackboard 同步与待办：`bb-sync run --course <课程代码> --dry-run` 或 `bb-sync --json due --course <课程代码>`，核对课程列表、文件分类与待办条目。
 - Blackboard 提交状态：`bb-sync --json status --course <课程代码>`，核对已提交作业的回执时间与文件名。
 - Blackboard 成绩与总评：`bb-sync --json grades --course <课程代码>`，核对评分项、Total / Weighted Total 与页面显示；需要本地留档时先备份课程目录再试 `bb-sync grades --course <课程代码> --write`。
-- SIS 课程查询：`bb-sync --json sis course MDS5111 --term 2026-27-2`，确认退出码为 0，且 `courses[0].code` 为 `MDS5111` 并包含至少一个 `sections` 项。避免用真实账号执行无意图的选课或退课操作。
+- SIS 课程查询与大纲：`bb-sync --json sis course MDS5111 --term 2026-27-2`（确认 `courses[0].code` 为 `MDS5111` 且包含 `sections`）与 `bb-sync --json sis outline DDA5001 MDS5111`（确认 `has_outline` 为 `true` 且返回 `assessment` 列表）。避免用真实账号执行无意图的选课或退课操作。
 - OCTE 评教预览：`bb-sync --json cte --dry-run`，确认仅预览而不提交。
 
 `scripts/debug_login.py`、`scripts/debug_courses.py` 与 `scripts/debug_course.py` 用于连接真实站点排查页面结构，不得纳入测试或 CI。

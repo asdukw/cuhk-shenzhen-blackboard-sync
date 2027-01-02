@@ -213,7 +213,31 @@ bb-sync sis course CSC3001 --term 2620 --career UG
 bb-sync --json sis course MDS5111 --term next
 ```
 
-`--term` 默认 `current`（SIS 当前选中学期），支持 `next`、`2026-27-2`、`2620` 或完整标签（如 `"2026-27 Term 2"`）；`--career` 默认 `TPG`（授课型研究生），可选 `UG`、`RPG` 等。SIS 的 `grading_basis` 仅区分 Graded 或 Pass-Fail，不含平时、期中、期末的具体权重占比。
+`--term` 默认 `current`（SIS 当前选中学期），支持 `next`、`2026-27-2`、`2620` 或完整标签（如 `"2026-27 Term 2"`）；`--career` 默认 `TPG`（授课型研究生），可选 `UG`、`RPG` 等。Class Search 中的 `grading_basis` 仅区分 Graded 或 Pass-Fail，查看官方考核方式与权重请使用下方的 `sis outline`。
+
+### 查询官方课程大纲（sis outline）
+
+`sis outline` 只读访问 SIS Browse Catalog，查询一门或多门课程的官方 Course Outline，重点展示课程代码与名称、授课语言、先修课、考核方式与权重（Assessment Scheme）、周学时（Course Components）与大纲摘要；`--json` 返回完整结构化字段（含 `assessment`、`prerequisites`、`components`、`syllabus`、`readings`、`teaching_plan`、`grade_descriptors` 与 `has_outline`）：
+
+Windows PowerShell：
+
+```powershell
+bb-sync sis outline DDA5001 MDS5111
+bb-sync sis outline DDA5001 --career TPG
+bb-sync --json sis outline DDA5001 MDS5111
+```
+
+macOS zsh / bash：
+
+```bash
+bb-sync sis outline DDA5001 MDS5111
+bb-sync sis outline DDA5001 --career TPG
+bb-sync --json sis outline DDA5001 MDS5111
+```
+
+多 offering 课程默认自动寻找包含 Course Outline 的 offering，也可用 `--career`（如 `TPG` / `UG`）限定优先匹配的层次。部分课程在 SIS 中尚未录入大纲时，命令正常返回课程基础信息并将 `has_outline` 设为 `false`。
+
+> SIS Browse Catalog 中的 Course Outline 为校级审批课程大纲（考核占比基准），具体到某一学期不同任课教师仍可能微调，最终以当学期 Blackboard Course Outline 为准。
 
 ### 操作选课购物车（sis cart / add / remove）
 
