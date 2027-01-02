@@ -22,7 +22,8 @@ from playwright.sync_api import Page
 from bb_sync.core.output import Console
 from bb_sync.creds import Credentials
 from bb_sync.sis.cart import SisCart
-from bb_sync.sis.models import Cart, CartChange, LookupResult
+from bb_sync.sis.models import Cart, CartChange, LookupResult, OutlineLookupResult
+from bb_sync.sis.outline import SisOutline
 from bb_sync.sis.parsing import CourseCode
 from bb_sync.sis.search import SisSearch
 from bb_sync.sis.session import SisError, SisSession
@@ -42,6 +43,7 @@ class SisClient:
         self._session = SisSession(page, console, credentials=credentials, headed=headed)
         self._search = SisSearch(self._session)
         self._cart = SisCart(self._session, on_open_class_search=self._search.wait_for_form)
+        self._outline = SisOutline(self._session)
 
     @property
     def session(self) -> SisSession:
@@ -57,6 +59,11 @@ class SisClient:
     def cart_client(self) -> SisCart:
         """Shopping Cart 与选课窗口组件。"""
         return self._cart
+
+    @property
+    def outline_client(self) -> SisOutline:
+        """Browse Catalog 与 Course Outline 只读抓取组件。"""
+        return self._outline
 
     def open(self) -> None:
         """登录 VPN 与 SIS，并停在 Class Search 表单。"""
@@ -79,6 +86,15 @@ class SisClient:
     ) -> LookupResult:
         """按课程代码查询 SIS，返回学期、层次和每门课的详情。"""
         return self._search.lookup(codes, term=term, career=career)
+
+    def outline(
+        self,
+        codes: Sequence[CourseCode],
+        *,
+        career: str = "",
+    ) -> OutlineLookupResult:
+        """按课程代码查询 SIS Browse Catalog 中的官方 Course Outline（只读）。"""
+        return self._outline.lookup(codes, career=career)
 
     def cart(self) -> Cart:
         """读取购物车当前内容（只读）。"""

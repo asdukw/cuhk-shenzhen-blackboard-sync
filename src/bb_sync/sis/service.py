@@ -12,7 +12,7 @@ from bb_sync.browser import launcher
 from bb_sync.core.errors import UsageError
 from bb_sync.core.output import Console
 from bb_sync.sis.client import SisClient
-from bb_sync.sis.models import Cart, CartChange, LookupResult
+from bb_sync.sis.models import Cart, CartChange, LookupResult, OutlineLookupResult
 from bb_sync.sis.parsing import CourseCode
 
 
@@ -29,6 +29,20 @@ def lookup_courses(
     with launcher.open_page(console, headed=headed, keep_open=keep_open) as page:
         client = SisClient(page, console, headed=headed)
         return client.lookup(codes, term=term, career=career)
+
+
+def lookup_outlines(
+    codes: Sequence[CourseCode],
+    *,
+    career: str,
+    console: Console,
+    headed: bool,
+    keep_open: bool,
+) -> OutlineLookupResult:
+    """启动隔离浏览器并按课程代码查询 SIS 官方 Course Outline（只读）。"""
+    with launcher.open_page(console, headed=headed, keep_open=keep_open) as page:
+        client = SisClient(page, console, headed=headed)
+        return client.outline(codes, career=career)
 
 
 def cart_action(
@@ -54,4 +68,4 @@ def cart_action(
         return client.remove(class_number)
 
 
-__all__ = ["cart_action", "lookup_courses"]
+__all__ = ["cart_action", "lookup_courses", "lookup_outlines"]

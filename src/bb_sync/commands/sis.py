@@ -10,28 +10,43 @@ from bb_sync.context import Context
 from bb_sync.core.errors import BbSyncError, UsageError
 from bb_sync.core.output import Console
 from bb_sync.sis import service as sis_service
-from bb_sync.sis.models import Cart, CartChange, Course, LookupResult
-from bb_sync.sis.parsing import CourseCode, parse_course_code
+from bb_sync.sis.models import (
+    AssessmentItem,
+    Cart,
+    CartChange,
+    Course,
+    CourseComponentItem,
+    CourseOutline,
+    LookupResult,
+    OutlineLookupResult,
+)
+from bb_sync.sis.parsing import CourseCode, clean_text, parse_course_code
 
-HELP = """查询 SIS（Student Information System）的课程信息与购物车。
+HELP = """查询 SIS（Student Information System）的课程信息、官方课程大纲与购物车。
 
-使用 bb-sync 已保存的凭据自动登录 vpn.cuhk.edu.cn，再经 ADFS 进入 SIS
-Class Search 或 Shopping Cart；查询课程代码的学期、学分、Grading basis、简介、
-上课安排、容量和选课限制，或把教学班加入 / 移出购物车。add 只写购物车，不会点
-最终的 Enroll；remove 不影响已正式选上的课。
+使用 bb-sync 已保存的凭据自动登录 vpn.cuhk.edu.cn，再经 ADFS 进入 SIS：
+- course：在 Class Search 查询学期教学班、教师、时间地点、容量与选课限制；
+- outline：在 Browse Catalog 查询校级审批 Course Outline（考核方式与权重、
+  先修课、授课语言、周学时、大纲、参考书目与周次计划）；
+- cart / add / remove：查看或修改 Shopping Cart（add 不会点最终 Enroll，
+  remove 不影响已正式选上的课）。
 
 示例：
   bb-sync sis course MDS5111                     查 SIS 当前学期的 Python Programming
   bb-sync sis course MDS5111 --term next         查下一个教学学期
   bb-sync sis course MDS5111 MDS5112 --term 2026-27-2
   bb-sync --json sis course MDS5111 --term next  机器可读 JSON
+  bb-sync sis outline DDA5001 MDS5111            查官方 Course Outline 与考核方式
+  bb-sync --json sis outline DDA5001 MDS5111     结构化大纲完整 JSON
   bb-sync sis cart                               查看购物车
   bb-sync sis add 1124                           把 class number 1124 加入购物车
   bb-sync sis remove 1124                        从购物车移除 class number 1124
 """
 
 app = typer.Typer(
-    help="查询 SIS 课程与购物车（经学校 VPN）", no_args_is_help=True, add_completion=False
+    help="查询 SIS 课程、课程大纲与购物车（经学校 VPN）",
+    no_args_is_help=True,
+    add_completion=False,
 )
 
 
@@ -48,6 +63,24 @@ def _lookup(
     return sis_service.lookup_courses(
         codes,
         term=term,
+        career=career,
+        console=console,
+        headed=headed,
+        keep_open=keep_open,
+    )
+
+
+def _outline(
+    codes: Sequence[CourseCode],
+    *,
+    career: str,
+    console: Console,
+    headed: bool,
+    keep_open: bool,
+) -> OutlineLookupResult:
+    """委托服务层执行一次课程大纲查询（保留薄包装便于离线 CLI 测试替换）。"""
+    return sis_service.lookup_outlines(
+        codes,
         career=career,
         console=console,
         headed=headed,
@@ -123,6 +156,108 @@ def _print_result(console: Console, result: LookupResult) -> None:
         _print_course(console, course, result)
 
 
+def _format_number(value: float) -> str:
+    rounded = round(value, 2)
+    if rounded.is_integer():
+        return str(int(rounded))
+    return f"{rounded:g}"
+
+
+def _format_weight(item: AssessmentItem) -> str:
+    if item.weight is not None:
+        return f"{_format_number(item.weight)}%"
+    return item.weight_text or "-"
+
+
+def _format_component(item: CourseComponentItem) -> str:
+    if item.hours_per_week is not None:
+        hours = f"{_format_number(item.hours_per_week)}h/周"
+    elif item.hours_text:
+        hours = f"{item.hours_text}h/周"
+    else:
+        hours = "-"
+    return f"{item.activity} {hours}" if item.activity else hours
+
+
+def _summarize(text: str, *, limit: int = 240) -> str:
+    single = clean_text(text)
+    if len(single) <= limit:
+        return single
+    return single[: limit - 1].rstrip() + "…"
+
+
+def _print_outline(console: Console, item: CourseOutline) -> None:
+    heading = f"{item.code}  {item.title}" if item.title else item.code
+    console.print_raw(heading)
+    meta: list[str] = []
+    if item.career:
+        meta.append(item.career)
+    if item.units:
+        units_label = item.units if "unit" in item.units.casefold() else f"{item.units} units"
+        meta.append(units_label)
+    if item.grading_basis:
+        meta.append(f"评分方式：{item.grading_basis}")
+    if item.language:
+        meta.append(f"授课语言：{item.language}")
+    if meta:
+        console.print_raw("  " + " | ".join(meta))
+
+    org_meta: list[str] = []
+    if item.academic_group:
+        org_meta.append(f"学院：{item.academic_group}")
+    if item.campus:
+        org_meta.append(f"校区：{item.campus}")
+    if org_meta:
+        console.print_raw("  " + " | ".join(org_meta))
+
+    if not item.has_outline:
+        detail = f"（{item.notice}）" if item.notice else ""
+        console.print_raw(f"  课程大纲：SIS 暂无官方 Course Outline{detail}")
+        if item.description_en:
+            console.print_raw(f"  简介：{_summarize(item.description_en)}")
+        return
+
+    if item.prerequisites:
+        console.print_raw(f"  先修课：{_summarize(item.prerequisites, limit=200)}")
+    if item.corequisites:
+        console.print_raw(f"  同修课：{_summarize(item.corequisites, limit=200)}")
+
+    if item.assessment:
+        console.print_raw("  考核方式（Assessment Scheme）：")
+        for row in item.assessment:
+            label = row.component or "(未命名)"
+            console.print_raw(f"    - {label}: {_format_weight(row)}")
+        console.print_raw(
+            "    （注：SIS 课程大纲为校级审批基准，当学期具体占比以 Blackboard Course Outline 为准）"
+        )
+    else:
+        console.print_raw("  考核方式（Assessment Scheme）：（未填写）")
+
+    if item.components:
+        comp_text = " | ".join(_format_component(comp) for comp in item.components)
+        console.print_raw(f"  周学时（Course Components）：{comp_text}")
+
+    summary = item.syllabus or item.description_en
+    if summary:
+        label = "大纲摘要" if item.syllabus else "课程简介"
+        console.print_raw(f"  {label}：{_summarize(summary)}")
+
+    extras: list[str] = []
+    if item.readings:
+        extras.append(f"参考书目 {len(item.readings)} 条")
+    if item.teaching_plan:
+        extras.append(f"周次计划 {len(item.teaching_plan)} 项")
+    if extras:
+        console.print_raw(f"  其他：{' | '.join(extras)}（完整内容见 --json）")
+
+
+def _print_outlines(console: Console, result: OutlineLookupResult) -> None:
+    for index, item in enumerate(result.courses):
+        if index:
+            console.print_raw("")
+        _print_outline(console, item)
+
+
 def _print_cart(console: Console, cart: Cart) -> None:
     console.print_raw(f"Shopping Cart  {cart.term_label or '(学期未知)'}")
     if not cart.items:
@@ -176,6 +311,39 @@ def course(
     console.emit(result.as_dict())
     if not console.json_mode:
         _print_result(console, result)
+
+
+@app.command("outline")
+def outline(
+    ctx: typer.Context,
+    codes: list[str] = typer.Argument(..., help="课程代码，如 DDA5001 MDS5111（可多个）"),
+    career: str = typer.Option(
+        "",
+        "--career",
+        help="多 offering 时优先匹配的 Career（如 TPG / UG；默认自动）",
+    ),
+    headed: bool = typer.Option(False, "--headed", help="有头模式（首次登录 / 观察页面）"),
+    keep_open: bool = typer.Option(
+        False, "--keep-open", help="跑完保留后台浏览器（连续运行 / 调试用）"
+    ),
+) -> None:
+    """只读查询 SIS Browse Catalog 中的官方 Course Outline（考核方式、大纲与学时）。"""
+    app_ctx: Context = ctx.obj
+    console = app_ctx.console
+    parsed = [parse_course_code(raw) for raw in codes]
+    if not parsed:
+        raise UsageError("至少提供一个课程代码", "示例：bb-sync sis outline DDA5001")
+
+    result = _outline(
+        parsed,
+        career=career,
+        console=console,
+        headed=headed,
+        keep_open=keep_open,
+    )
+    console.emit(result.as_dict())
+    if not console.json_mode:
+        _print_outlines(console, result)
 
 
 def _cart_command(
@@ -267,4 +435,4 @@ def remove(
     )
 
 
-__all__ = ["HELP", "add", "app", "cart", "course", "remove"]
+__all__ = ["HELP", "add", "app", "cart", "course", "outline", "remove"]

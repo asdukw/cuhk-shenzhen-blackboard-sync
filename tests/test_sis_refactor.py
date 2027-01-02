@@ -656,6 +656,7 @@ def test_importing_sis_parsing_does_not_pull_in_playwright(tmp_path: Path) -> No
         "import sys\n"
         "import bb_sync.sis\n"
         "import bb_sync.sis.models\n"
+        "import bb_sync.sis.outline_parsing\n"
         "import bb_sync.sis.parsing\n"
         "leaked = sorted(m for m in sys.modules if m == 'playwright' or m.startswith('playwright.'))\n"
         "print(','.join(leaked))\n"
